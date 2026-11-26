@@ -5,11 +5,17 @@ ROM Shelf - browse a ROM catalogue on the handheld, then install the game.
 Built for the Anbernic RG35XX-2024 running Knulli, as a game of Knulli's
 "Pygame" system (/userdata/roms/pygame). Runs anywhere pygame 2 is available.
 
-Browse and search happen on https://www.romsgames.net (its public search JSON
-and game/console pages). The ROM file itself comes from the Internet Archive
-"no-intro" sets: romsgames.net only hands out download links after an invisible
-reCAPTCHA, which an app on a handheld can neither solve nor should work around.
-Box art, description, region, size and rating come from the store's catalogue.
+Browse and search happen on https://www.romspedia.com (its public search and
+game/console pages), https://www.emu-land.net (its English catalogue) or
+https://www.romsgames.net; X on the home or consoles screen cycles between them.
+The ROM file itself comes from the Internet Archive "no-intro" sets: the stores
+only hand out their own download links after an invisible reCAPTCHA, which an
+app on a handheld can neither solve nor should work around. Box art,
+description, region, size and rating come from the store's catalogue.
+
+Only consoles the RG35XX build of Knulli ships an emulator for are listed. The
+set is read from the device's own /usr/share/emulationstation/es_systems.cfg,
+so a system appears exactly when Knulli has an emulator for it.
 
 Installing a game:
   * the matching no-intro zip/7z is downloaded to a temp folder,
@@ -25,6 +31,7 @@ Controls                     handheld            keyboard
   back / backspace           B                   X
   space (on-screen keyboard) X                   C
   clear the query            Y (keyboard)        V
+  switch catalogue           X (home)            C
   refresh menu & exit        Y (home / done)     V
   page up / down             L1 / R1             Q / E
   search (on-screen keyboard) Start              Enter / Esc
@@ -39,6 +46,7 @@ Command line:
   --demo                fill the screens with demo data
   --wait SECONDS        keep loading (images, details) before the screenshot
   --roms DIR            ROM root (default /userdata/roms)
+  --source NAME         catalogue: romspedia (default), emuland or romsgames
   --offline             never touch the network (demo/testing)
   --frames N            stop after N frames (headless smoke test)
 """
@@ -104,6 +112,197 @@ CONSOLES = [
 SLUGS = {slug: (label, system, short) for slug, label, system, short in CONSOLES}
 SYSTEM_LABEL = {system: (label, short) for _, label, system, short in CONSOLES}
 
+# romspedia.com console page (/roms/<slug>/) -> Knulli system folder. Slugs are
+# exactly as on https://www.romspedia.com/roms (note their "new-geo" spelling).
+ROMSPEDIA = "https://www.romspedia.com"
+ROMSPEDIA_CONSOLES = [
+    ("super-nintendo", "Super Nintendo", "snes", "SNES"),
+    ("nintendo", "Nintendo (NES)", "nes", "NES"),
+    ("famicom", "Famicom", "nes", "FAMI"),
+    ("nintendo-64", "Nintendo 64", "n64", "N64"),
+    ("gameboy", "Game Boy", "gb", "GB"),
+    ("gameboy-color", "Game Boy Color", "gbc", "GBC"),
+    ("gameboy-advance", "Game Boy Advance", "gba", "GBA"),
+    ("nintendo-ds", "Nintendo DS", "nds", "NDS"),
+    ("nintendo-3ds", "Nintendo 3DS", "3ds", "3DS"),
+    ("nintendo-gamecube", "GameCube", "gamecube", "GC"),
+    ("nintendo-wii", "Wii", "wii", "WII"),
+    ("nintendo-wii-u", "Wii U", "wiiu", "WIIU"),
+    ("nintendo-switch", "Switch", "switch", "SW"),
+    ("nintendo-virtual-boy", "Virtual Boy", "virtualboy", "VB"),
+    ("satellaview", "Satellaview", "satellaview", "BSX"),
+    ("sufami-turbo", "SuFami Turbo", "sufami", "SUFAMI"),
+    ("sega-genesis", "Genesis / Mega Drive", "megadrive", "MD"),
+    ("sega-cd", "Sega CD", "segacd", "SCD"),
+    ("sega-32x", "32X", "sega32x", "32X"),
+    ("sega-master-system", "Master System", "mastersystem", "SMS"),
+    ("sega-game-gear", "Game Gear", "gamegear", "GG"),
+    ("sg-1000", "SG-1000", "sg1000", "SG"),
+    ("sega-pico", "Sega Pico", "pico", "PICO"),
+    ("sega-saturn", "Sega Saturn", "saturn", "SAT"),
+    ("sega-dreamcast", "Dreamcast", "dreamcast", "DC"),
+    ("sega-naomi", "NAOMI", "naomi", "NAOMI"),
+    ("playstation-1", "PlayStation", "psx", "PS1"),
+    ("playstation-2", "PlayStation 2", "ps2", "PS2"),
+    ("playstation-3", "PlayStation 3", "ps3", "PS3"),
+    ("playstation-4", "PlayStation 4", "ps4", "PS4"),
+    ("playstation-vita", "PS Vita", "psvita", "VITA"),
+    ("playstation-portable", "PSP", "psp", "PSP"),
+    ("xbox", "Xbox", "xbox", "XBOX"),
+    ("xbox-one", "Xbox 360", "xbox360", "360"),
+    ("mame", "MAME", "mame", "MAME"),
+    ("capcom-play-system-1", "CPS I", "fbneo", "CPS1"),
+    ("capcom-play-system-2", "CPS II", "fbneo", "CPS2"),
+    ("capcom-play-system-3", "CPS III", "fbneo", "CPS3"),
+    ("new-geo", "Neo Geo", "neogeo", "NEO"),
+    ("turbografx16", "TurboGrafx-16", "pcengine", "PCE"),
+    ("turbo-duo", "Turbo Duo", "pcenginecd", "PCE-CD"),
+    ("pc-fx", "PC-FX", "pcfx", "PCFX"),
+    ("atari-2600", "Atari 2600", "atari2600", "2600"),
+    ("atari-5200", "Atari 5200", "atari5200", "5200"),
+    ("atari-7800", "Atari 7800", "atari7800", "7800"),
+    ("atari-8-bit", "Atari 800", "atari800", "A800"),
+    ("atari-lynx", "Atari Lynx", "lynx", "LYNX"),
+    ("atari-jaguar", "Atari Jaguar", "jaguar", "JAG"),
+    ("atari-st", "Atari ST", "atarist", "ST"),
+    ("wonderswan", "WonderSwan", "wswan", "WS"),
+    ("wonderswan-color", "WonderSwan Color", "wswanc", "WSC"),
+    ("neo-geo-pocket", "Neo Geo Pocket", "ngp", "NGP"),
+    ("intellivision", "Intellivision", "intellivision", "INTV"),
+    ("colecovision", "ColecoVision", "colecovision", "CV"),
+    ("magnavox-odissey-2", "Magnavox Odyssey 2", "o2em", "O2"),
+    ("gce-vectrex", "Vectrex", "vectrex", "VEC"),
+    ("amiga", "Amiga", "amiga500", "AMI"),
+    ("amstrad-cpc", "Amstrad CPC", "amstradcpc", "CPC"),
+    ("amstrad-gx4000", "GX4000", "gx4000", "GX4000"),
+    ("msx", "MSX", "msx1", "MSX"),
+    ("msx-2", "MSX2", "msx2", "MSX2"),
+    ("commodore-64-preservation", "Commodore 64", "c64", "C64"),
+    ("commodore-64-tapes", "Commodore 64 (tapes)", "c64", "C64"),
+    ("commodore-vic-20", "Commodore VIC-20", "c20", "VIC20"),
+    ("commodore-pet", "Commodore PET", "pet", "PET"),
+    ("zx-spectrum", "ZX Spectrum", "zxspectrum", "ZX"),
+    ("sinclair-zx81", "ZX81", "zx81", "ZX81"),
+    ("bbc-micro", "BBC Micro", "bbcmicro", "BBC"),
+    ("apple-2", "Apple II", "apple2", "A2"),
+    ("apple-2-gs", "Apple II GS", "apple2gs", "A2GS"),
+    ("sharp-x68000", "Sharp X68000", "x68000", "X68K"),
+    ("dos", "DOS", "dos", "DOS"),
+    ("scummvm", "ScummVM", "scummvm", "SCUMM"),
+    ("cd-i", "CD-i", "cdi", "CDI"),
+    ("3do", "3DO", "3do", "3DO"),
+    ("pokemon-mini", "Pokemon Mini", "pokemini", "PM"),
+    ("n-gage", "N-Gage", "ngage", "NGE"),
+    ("gamepark-32", "GP32", "gp32", "GP32"),
+    ("watara-supervision", "Watara Supervision", "supervision", "SUP"),
+    ("gamate", "Gamate", "gamate", "GAMATE"),
+    ("tiger-game-com", "Game.com", "gamecom", "G.COM"),
+    ("hartung-game-master", "Game Master", "gmaster", "GM"),
+    ("bally-astrocade", "Bally Astrocade", "astrocde", "ASTRO"),
+    ("fairchild-channel-f", "Channel F", "channelf", "CHF"),
+    ("entext-adventure-vision", "Adventure Vision", "advision", "AV"),
+    ("ti-99-4a", "TI-99/4A", "ti99", "TI99"),
+    ("acorn-atom", "Acorn Atom", "atom", "ATOM"),
+    ("acorn-electron", "Acorn Electron", "electron", "ELEC"),
+    ("acorn-archimedes", "Acorn Archimedes", "archimedes", "ARCH"),
+    ("fm-7", "FM-7", "fm7", "FM7"),
+    ("sam-coupe", "SAM Coupe", "samcoupe", "SAM"),
+    ("super-cassette-vision", "Super Cassette Vision", "scv", "SCV"),
+    ("videopac-g7400", "Videopac+ G7400", "videopacplus", "G7400"),
+    ("tangerine-oric", "Tangerine Oric", "oricatmos", "ORIC"),
+]
+ROMSPEDIA_SLUGS = {slug: (label, system, short)
+                   for slug, label, system, short in ROMSPEDIA_CONSOLES}
+for _slug, _label, _system, _short in ROMSPEDIA_CONSOLES:
+    SYSTEM_LABEL.setdefault(_system, (_label, _short))
+
+# emu-land.net section -> Knulli system folder. Its own catalogue is split into
+# consoles / handhelds / computers / arcade; the last field is the URL section.
+# Games live under /en/<section>/<slug>/games/<letter> or .../roms/<letter>,
+# which the catalogue discovers from the console page.
+EMULAND = "https://www.emu-land.net"
+EMULAND_CONSOLES = [
+    ("3do", "3DO", "3do", "3DO", "consoles"),
+    ("arcadia", "Arcadia 2001", "arcadia", "ARC", "consoles"),
+    ("2600", "Atari 2600", "atari2600", "2600", "consoles"),
+    ("5200", "Atari 5200", "atari5200", "5200", "consoles"),
+    ("7800", "Atari 7800", "atari7800", "7800", "consoles"),
+    ("jaguar", "Atari Jaguar", "jaguar", "JAG", "consoles"),
+    ("coleco", "ColecoVision", "colecovision", "CV", "consoles"),
+    ("chaf", "Fairchild Channel F", "channelf", "CHF", "consoles"),
+    ("famicom_disk_system", "Famicom Disk System", "fds", "FDS", "consoles"),
+    ("gamecube", "GameCube", "gamecube", "GC", "consoles"),
+    ("vectrex", "GCE Vectrex", "vectrex", "VEC", "consoles"),
+    ("intellivision", "Intellivision", "intellivision", "INTV", "consoles"),
+    ("neogeocd", "Neo-Geo CD", "neogeocd", "NEOCD", "consoles"),
+    ("dendy", "NES / Famicom", "nes", "NES", "consoles"),
+    ("n64", "Nintendo 64", "n64", "N64", "consoles"),
+    ("pce", "PC Engine", "pcengine", "PCE", "consoles"),
+    ("pcecd", "PC Engine CD", "pcenginecd", "PCE-CD", "consoles"),
+    ("32x", "Sega 32X", "sega32x", "32X", "consoles"),
+    ("segacd", "Sega CD", "segacd", "SCD", "consoles"),
+    ("dreamcast", "Dreamcast", "dreamcast", "DC", "consoles"),
+    ("sms", "Master System", "mastersystem", "SMS", "consoles"),
+    ("genesis", "Mega Drive / Genesis", "megadrive", "MD", "consoles"),
+    ("saturn", "Sega Saturn", "saturn", "SAT", "consoles"),
+    ("sg-1000", "SG-1000", "sg1000", "SG", "consoles"),
+    ("psx", "PlayStation", "psx", "PS1", "consoles"),
+    ("ps2", "PlayStation 2", "ps2", "PS2", "consoles"),
+    ("ps3", "PlayStation 3", "ps3", "PS3", "consoles"),
+    ("snes", "Super Nintendo", "snes", "SNES", "consoles"),
+    ("wii", "Wii", "wii", "WII", "consoles"),
+    ("wii_u", "Wii U", "wiiu", "WIIU", "consoles"),
+    ("xbox", "Xbox", "xbox", "XBOX", "consoles"),
+    ("xbox360", "Xbox 360", "xbox360", "360", "consoles"),
+    ("lynx", "Atari Lynx", "lynx", "LYNX", "portable"),
+    ("gb", "Game Boy", "gb", "GB", "portable"),
+    ("gbc", "Game Boy Color", "gbc", "GBC", "portable"),
+    ("gba", "Game Boy Advance", "gba", "GBA", "portable"),
+    ("ngp", "Neo-Geo Pocket", "ngp", "NGP", "portable"),
+    ("nds", "Nintendo DS", "nds", "NDS", "portable"),
+    ("nintendo-3ds", "Nintendo 3DS", "3ds", "3DS", "portable"),
+    ("psp", "PlayStation Portable", "psp", "PSP", "portable"),
+    ("pmini", "Pokemon Mini", "pokemini", "PM", "portable"),
+    ("gg", "Game Gear", "gamegear", "GG", "portable"),
+    ("vboy", "Virtual Boy", "virtualboy", "VB", "portable"),
+    ("sv", "Watara Supervision", "supervision", "SUP", "portable"),
+    ("ws", "WonderSwan", "wswan", "WS", "portable"),
+("cpc", "Amstrad CPC", "amstradcpc", "CPC", "computers"),
+    ("atari_8bit", "Atari 8-bit", "atari800", "A800", "computers"),
+    ("atari_st", "Atari ST", "atarist", "ST", "computers"),
+    ("amiga", "Amiga", "amiga500", "AMI", "computers"),
+    ("c64", "Commodore 64", "c64", "C64", "computers"),
+    ("mtx", "Memotech MTX", "mtx", "MTX", "computers"),
+    ("msx1", "MSX1", "msx1", "MSX", "computers"),
+    ("msx2", "MSX2", "msx2", "MSX2", "computers"),
+    ("zx81", "ZX81", "zx81", "ZX81", "computers"),
+    ("coco", "TRS-80 Color Computer", "coco", "COCO", "computers"),
+    ("oric", "Tangerine Oric", "oricatmos", "ORIC", "computers"),
+    ("x86", "x86 Computers", "dos", "DOS", "computers"),
+    ("zx_spectrum", "ZX Spectrum", "zxspectrum", "ZX", "computers"),
+    ("cps", "CPS-1/2/3", "fbneo", "CPS", "arcade"),
+    ("mame", "MAME", "mame", "MAME", "arcade"),
+    ("neogeo", "Neo-Geo", "neogeo", "NEO", "arcade"),
+    ("ki", "Killer Instinct", "mame", "KI", "arcade"),
+    ("n22", "Namco System 22", "mame", "N22", "arcade"),
+    ("zinc", "ZiNc", "mame", "ZINC", "arcade"),
+]
+EMULAND_SLUGS = {slug: (label, system, short, section)
+                 for slug, label, system, short, section in EMULAND_CONSOLES}
+for _slug, _label, _system, _short, _section in EMULAND_CONSOLES:
+    SYSTEM_LABEL.setdefault(_system, (_label, _short))
+
+# Knulli's generated es_systems.cfg only contains a <system> when at least one
+# of its emulators is part of the image, so it is the device's own answer to
+# "does this handheld have an emulator for it?".
+ES_SYSTEMS_CFG = "/usr/share/emulationstation/es_systems.cfg"
+# Present in Knulli, but no RG35XX (H700) build can emulate them. Never list
+# their games, even if an experimental package slipped into es_systems.cfg.
+UNSUPPORTED_ON_RG35XX = frozenset({
+    "ps2", "ps3", "ps4", "psvita", "gamecube", "wii", "wiiu", "switch",
+    "xbox", "xbox360", "3ds", "n3ds", "triforce",
+})
+
 # Knulli system folder -> Internet Archive item(s) with one file per game.
 # Verified by hand; a file at <cache>/sources.json can add or replace entries
 # without touching the code, which matters because archive.org items come and
@@ -120,10 +319,30 @@ SOURCES = {
     "mastersystem": ["no-intro_sms"],
     "gamegear": ["no-intro_gg"],
     "atari2600": ["nointro-2600"],
+    "segacd": ["rd-se-mcd"],
+    "sega32x": ["nointro.32x"],
+    "atari5200": ["nointro.atari-5200"],
+    "atari7800": ["nointro.atari-7800"],
+    "lynx": ["No-Intro_AAL-LYX"],
+    "jaguar": ["No-Intro_AAJ-J"],
+    "atarist": ["No-Intro_AAS"],
+    "c64": ["nointro.c64"],
+    "msx1": ["No-Intro_M-MSX"],
+    "msx2": ["No-Intro_M-MSX2"],
+    "pcengine": ["nointro.tg-16"],
+    "virtualboy": ["NoIntroVirtualBoy"],
+    "wswan": ["nointro.ws"],
+    "wswanc": ["nointro.wsc"],
+    "colecovision": ["NoIntro-Coleco"],
+    "intellivision": ["No-Intro_M-I"],
 }
 # Items that only exist as one .7z per game; skipped when the device has no
 # 7z/bsdtar to unpack them (zip is handled in Python).
-SEVEN_Z_SYSTEMS = {"gbc", "gba"}
+SEVEN_Z_SYSTEMS = {
+    "gbc", "gba", "segacd", "sega32x", "atari5200", "atari7800", "lynx",
+    "jaguar", "atarist", "c64", "msx1", "msx2", "pcengine", "wswan", "wswanc",
+    "intellivision",
+}
 
 SYSTEM_EXTS = {
     "snes": [".sfc", ".smc", ".fig", ".swc"],
@@ -137,16 +356,31 @@ SYSTEM_EXTS = {
     "megadrive": [".md", ".gen", ".bin", ".smd"],
     "mastersystem": [".sms"],
     "gamegear": [".gg"],
+    "segacd": [".cue", ".iso", ".chd", ".bin"],
+    "sega32x": [".32x", ".bin", ".md", ".smd"],
     "psx": [".cue", ".chd", ".iso", ".bin"],
     "saturn": [".cue", ".chd", ".iso"],
     "dreamcast": [".cdi", ".gdi", ".chd", ".dat"],
     "psp": [".iso", ".cso"],
     "atari2600": [".a26"],
+    "atari5200": [".a52", ".bin", ".rom", ".car", ".xex"],
+    "atari7800": [".a78", ".bin"],
+    "lynx": [".lnx", ".lyx", ".o", ".bll"],
+    "jaguar": [".j64", ".jag", ".rom", ".bin"],
+    "atarist": [".st", ".msa", ".stx", ".ipf", ".dim", ".img"],
+    "c64": [".d64", ".d71", ".d81", ".crt", ".prg", ".tap", ".t64", ".g64", ".nib"],
+    "msx1": [".rom", ".mx1", ".dsk", ".cas"],
+    "msx2": [".rom", ".mx2", ".dsk", ".cas"],
+    "pcengine": [".pce", ".bin"],
     "virtualboy": [".vb"],
+    "wswan": [".ws"],
+    "wswanc": [".wsc"],
     "wonderswan": [".ws"],
     "wonderswanc": [".wsc"],
     "ngp": [".ngp"],
     "ngpc": [".ngpc"],
+    "colecovision": [".col", ".bin", ".rom"],
+    "intellivision": [".int", ".bin", ".rom", ".itv"],
     "mame": [".zip"],
     "neogeo": [".zip"],
     "zxspectrum": [".tzx", ".tap", ".z80", ".scl", ".trd"],
@@ -154,7 +388,8 @@ SYSTEM_EXTS = {
 IGNORED_EXTS = {".txt", ".nfo", ".diz", ".md", ".xml", ".dat", ".sbi", ".jpg",
                 ".jpeg", ".png", ".gif", ".pdf", ".url", ".html", ".htm"}
 # Games made of several files (a cue sheet with its tracks, or several discs).
-MULTI_FILE = {"psx", "saturn", "dreamcast", "segacd", "psp", "mame", "neogeo"}
+MULTI_FILE = {"psx", "saturn", "dreamcast", "segacd", "psp", "mame", "neogeo",
+              "atarist"}
 MIN_ROM_SIZE = 512        # anything smaller is an empty or broken leftover
 
 # ---------------------------------------------------------------- colours ----
@@ -262,6 +497,40 @@ def system_for_url(url):
     return None
 
 
+def romspedia_system_for_url(url):
+    """/roms/super-nintendo/super-mario-world-usa -> 'snes'."""
+    path = urllib.parse.urlsplit(url).path
+    parts = [p for p in path.split("/") if p]
+    if len(parts) < 2 or parts[0] != "roms":
+        return None
+    entry = ROMSPEDIA_SLUGS.get(parts[1])
+    return entry[1] if entry else None
+
+
+def supported_systems(path=None):
+    """Knulli system folders this handheld has an emulator for.
+
+    Knulli generates /usr/share/emulationstation/es_systems.cfg from the
+    emulator packages that went into the image, so a <system> in there means
+    there is an emulator for it. Without that file (a desktop run or the
+    tests) the systems either catalogue knows form the baseline. Systems no
+    RG35XX (H700) build can emulate are removed in both cases.
+    """
+    systems = set()
+    try:
+        with open(path or ES_SYSTEMS_CFG, encoding="utf-8", errors="replace") as f:
+            for block in re.findall(r"<system>(.*?)</system>", f.read(), re.S):
+                name = re.search(r"<name>([^<]+)</name>", block)
+                if name:
+                    systems.add(name.group(1).strip())
+    except OSError:
+        pass
+    if not systems:
+        systems = {system for _, _, system, _ in CONSOLES + ROMSPEDIA_CONSOLES}
+        systems |= {system for _, _, system, _, _ in EMULAND_CONSOLES}
+    return systems - UNSUPPORTED_ON_RG35XX
+
+
 # ---------------------------------------------------------------- matching ---
 # The same title handling as tools/fetch_images.py, so a store title
 # ("Legend of Zelda, The: A Link to the Past") lines up with a no-intro file
@@ -305,6 +574,26 @@ def norm(name):
 def numbers(text):
     """Numbers in a normalized title, so 'Madden NFL 96' never matches '95'."""
     return sorted(float(n) for n in re.findall(r"\d+", text))
+
+
+STOPWORDS = {"the", "of", "a", "an", "and", "for"}
+
+
+def word_key(name):
+    """Order-free significant words, so renamed titles can still line up.
+
+    emu-land's "Adventures of Captain Comic, The" and the no-intro file
+    "Captain Comic - The Adventure" share {adventure, captain, comic} once the
+    stop words are dropped and plurals folded.
+    """
+    words = []
+    for word in norm(name).split():
+        if word in STOPWORDS:
+            continue
+        if len(word) > 3 and word.endswith("s") and not word.endswith("ss"):
+            word = word[:-1]
+        words.append(word)
+    return sorted(words)
 
 
 NOINTRO_TAGS_BAD = re.compile(r"beta|proto|demo|sample|hack|pirate|unl|kiosk")
@@ -363,6 +652,19 @@ def match_rom(wanted, names, fuzzy=True):
         return _best(wanted, next(iter(shorts.values())))
     if fuzzy:
         import difflib
+        # Same significant words in another order (a store may rename a game,
+        # e.g. "Adventures of Captain Comic, The" vs "Captain Comic - The
+        # Adventure"). Three words minimum keeps this from matching loosely.
+        want_words = word_key(wanted)
+        if len(want_words) >= 3:
+            same = {}
+            for n, k in entries:
+                if numbers(k) == want_nums and word_key(k) == want_words:
+                    same.setdefault(k, []).append(n)
+            if same:
+                best = max(same, key=lambda k: difflib.SequenceMatcher(
+                    None, key, k).ratio())
+                return _best(wanted, same[best])
         by_key = {}
         for n, k in entries:
             if numbers(k) == want_nums and len(k) >= 6:
@@ -450,6 +752,310 @@ def parse_game_page(page, card=None):
 def parse_max_page(page):
     pages = [int(p) for p in re.findall(r"[?&]page=(\d+)", page)]
     return max(pages) if pages else 1
+
+
+# ---------------------------------------------------------------- romspedia --
+ROMS_BLOCK = '<div class="single-rom">'
+
+
+def _strip_html(fragment):
+    s = re.sub(r"<br\s*/?>", " ", fragment, flags=re.I)
+    s = re.sub(r"</(?:p|h[1-6]|li|div)>", " ", s, flags=re.I)
+    s = re.sub(r"<[^>]+>", " ", s)
+    return htmllib.unescape(re.sub(r"\s+", " ", s)).strip()
+
+
+def _romspedia_image(block):
+    """The cover in a card, skipping lazy placeholders and legacy comments."""
+    for img in re.findall(r"<img\b[^>]*>", block, re.I):
+        for attr in ("data-src", "src"):
+            match = re.search(rf'{attr}="([^"]+)"', img, re.I)
+            if not match:
+                continue
+            src = re.sub(r"\s+", "", htmllib.unescape(match.group(1)))
+            if src.startswith("//"):
+                src = "https:" + src
+            if src.startswith(("http://", "https://")) and "spinner" not in src:
+                return src
+    for srcset in re.findall(r'(?:data-)?srcset="([^"]+)"', block, re.I):
+        for part in srcset.split(","):
+            src = re.sub(r"\s+", "", part)
+            if src.startswith(("http://", "https://")) and "spinner" not in src:
+                return src
+    return ""
+
+
+def _title_key(text):
+    """'Super Mario World ROM' and 'Super Mario World' compare equal."""
+    text = re.sub(r"\s+ROM\s*$", "", htmllib.unescape(text or ""), flags=re.I)
+    return re.sub(r"\s+", " ", text).strip().casefold()
+
+
+def _romspedia_links(context):
+    """(offset, path, console slug, title key) for every game link."""
+    links = []
+    for match in re.finditer(r"<a\b[^>]*>", context, re.I):
+        href = re.search(r'href="([^"]+)"', match.group(0), re.I)
+        if not href:
+            continue
+        path = urllib.parse.urlsplit(re.sub(r"\s+", "", htmllib.unescape(href.group(1)))).path
+        game = re.match(r"^/roms/([^/]+)/([^/]+)/?$", path)
+        if not game or game.group(1) not in ROMSPEDIA_SLUGS:
+            continue
+        title = re.search(r'title="([^"]*)"', match.group(0), re.I)
+        links.append((match.start(), path, game.group(1),
+                      _title_key(title.group(1) if title else "")))
+    return links
+
+
+def parse_romspedia_cards(page):
+    """Cards from a romspedia console (/roms/<slug>/page/N) or search page.
+
+    Both use <div class="single-rom"> blocks. Commented-out legacy <picture>
+    markup still contains image URLs, so comments are removed first. A search
+    card's link wraps the whole block, a console card's link sits inside it, so
+    the link is matched to the card by its title instead of by position.
+    """
+    page = re.sub(r"<!--.*?-->", "", page, flags=re.S)
+    starts = [match.end() for match in re.finditer(re.escape(ROMS_BLOCK), page)]
+    out, seen = [], set()
+    for n, start in enumerate(starts):
+        end = starts[n + 1] if n + 1 < len(starts) else len(page)
+        block = page[start:end]
+        heading = re.search(
+            r'<h2[^>]*class="[^"]*\broms-title\b[^"]*"[^>]*>(.*?)</h2>', block, re.S | re.I)
+        if not heading:
+            continue
+        name = _strip_html(heading.group(1))
+        if not name:
+            continue
+        heading_at = start + heading.start()
+        context_start = max(0, start - 700)
+        links = _romspedia_links(page[context_start:end])
+        if context_start:
+            links = [(at + context_start, path, slug, key)
+                     for at, path, slug, key in links]
+        wanted = _title_key(name)
+        exact = [link for link in links if link[3] == wanted and link[0] < heading_at]
+        if exact:
+            chosen = exact[-1]
+        else:
+            before = [link for link in links if link[0] < heading_at]
+            chosen = before[-1] if before else None
+        if not chosen:
+            continue
+        _at, url, slug, _key = chosen
+        if url in seen:
+            continue
+        seen.add(url)
+        _label, system, short = ROMSPEDIA_SLUGS[slug]
+        out.append({"name": name, "url": url, "image": _romspedia_image(block),
+                    "system": system, "console": short})
+    return out
+
+
+def parse_romspedia_max_page(page):
+    pages = [int(p) for p in re.findall(r'/roms/[^/"]+/page/(\d+)', page)]
+    return max(pages) if pages else 1
+
+
+def parse_romspedia_game_page(page, card=None):
+    """Detail fields from a romspedia game page."""
+    info = dict(card or {})
+    heading = re.search(r'<h1[^>]*class="[^"]*\bmain-title\b[^"]*"[^>]*>(.*?)</h1>',
+                        page, re.S | re.I)
+    if heading:
+        info["name"] = _strip_html(heading.group(1))
+    if not info.get("system"):
+        for anchor in re.findall(r"<a\b[^>]*>", page, re.I):
+            match = re.search(r'href="/roms/([^"/]+)"', anchor)
+            if 'btn btn-info' in anchor and match and match.group(1) in ROMSPEDIA_SLUGS:
+                info["system"] = ROMSPEDIA_SLUGS[match.group(1)][1]
+                break
+    fields = {}
+    for match in re.finditer(
+            r'<div class="view-emulator-detail-name">([^<]+)</div>\s*'
+            r'<div class="view-emulator-detail-value">(.*?)</div>', page, re.S):
+        fields[match.group(1).strip().rstrip(":").strip().lower()] = _strip_html(match.group(2))
+    info["size"] = fields.get("size", info.get("size", ""))
+    info["region"] = fields.get("region", info.get("region", ""))
+    info["filename"] = fields.get("file name", "")
+    if not info.get("system") and fields.get("console"):
+        for slug, entry in ROMSPEDIA_SLUGS.items():
+            if entry[2] == fields["console"]:
+                info["system"] = entry[1]
+                break
+    rating = (re.search(r'itemprop="ratingValue"\s+content="([0-9.]+)"', page)
+              or re.search(r'data-rating="([0-9.]+)"', page))
+    try:
+        info["rating"] = float(rating.group(1)) if rating else 0.0
+    except ValueError:
+        info["rating"] = 0.0
+    if info["rating"] <= 0:
+        info["rating"] = None
+    votes = re.search(r'itemprop="reviewCount"\s+content="(\d+)"', page)
+    info["votes"] = int(votes.group(1)) if votes else None
+    desc = re.search(r'<article[^>]*itemprop="description"[^>]*>(.*?)</article>', page, re.S)
+    info["desc"] = _strip_html(desc.group(1)) if desc else info.get("desc", "")
+    img = re.search(r'<img[^>]*itemprop="image"[^>]*>', page, re.I)
+    if img:
+        src = re.search(r'src="([^"]+)"', img.group(0))
+        if src:
+            info["image"] = abs_url(src.group(1), ROMSPEDIA)
+    info["console"] = (SYSTEM_LABEL.get(info.get("system"), ("", ""))[1]
+                       or info.get("console", ""))
+    return info
+
+
+# ---------------------------------------------------------------- emu-land ---
+EMULAND_GAME_URL = re.compile(
+    r"^/en/(consoles|portable|computers|arcade)/([^/]+)/(?:roms|games)/([^/]+)$")
+
+
+def _emuland_image(src):
+    """Absolute, percent-encoded image URL (emu-land puts spaces in filenames)."""
+    src = htmllib.unescape(src or "").strip()
+    if src.startswith("//"):
+        src = "https:" + src
+    if not src.startswith(("http://", "https://")):
+        return ""
+    return urllib.parse.quote(src, safe=":/?&=#%+~")
+
+
+def _emuland_guard(text):
+    """Anubis lets the app's user agent through, but say so clearly if it does not."""
+    if "anubis_challenge" in text or "Making sure you're not a bot" in text:
+        raise HttpError("emu-land.net asked for a browser check")
+    return text
+
+
+def _emuland_system(url):
+    match = EMULAND_GAME_URL.match(urllib.parse.urlsplit(url).path)
+    entry = EMULAND_SLUGS.get(match.group(2)) if match else None
+    return entry[1] if entry else None
+
+
+def _emuland_alt_titles(fragment):
+    """Alternate titles emu-land lists for a game (<div class="atitles">)."""
+    alts = []
+    for match in re.finditer(r'<div class="atitles">', fragment):
+        window = fragment[match.end():match.end() + 800]
+        window = re.split(
+            r'<div class="(?:description|ftext|finfo|ss-area|romlist-area|fbottom)"',
+            window)[0]
+        for text in re.findall(r"<div[^>]*>(.*?)</div>", window, re.S):
+            title = _strip_html(text)
+            if title and title not in alts:
+                alts.append(title)
+    return alts
+
+
+def _emuland_alt_from_desc(desc):
+    alts = []
+    for alt in re.findall(r"\bAlt:\s*([^.;]+)", desc or ""):
+        alt = alt.strip()
+        if alt and alt not in alts:
+            alts.append(alt)
+    return alts
+
+
+def parse_emuland_cards(page, info):
+    """Game cards from an emu-land letter page (/en/<section>/<slug>/games/<x>)."""
+    out, seen = [], set()
+    for block in re.split(r'<div class="fcontainer"', page)[1:]:
+        heading = re.search(r'<h4 class="rheader">(.*?)</h4>', block, re.S)
+        if not heading:
+            continue
+        link = re.search(r'<a\b[^>]*href="([^"]+)"[^>]*>(.*?)</a>', heading.group(1), re.S)
+        if not link:
+            continue
+        url = urllib.parse.urlsplit(htmllib.unescape(link.group(1))).path
+        name = _strip_html(link.group(2))
+        picture = re.search(r'<div class="[^"]*\bpicture\b[^"]*"[^>]*>(.*?)</div>', block, re.S)
+        src = re.search(r'src="([^"]+)"', picture.group(1)) if picture else None
+        desc = re.search(r'<div class="ftext"[^>]*>(.*?)</div>', block, re.S)
+        if not name or url in seen:
+            continue
+        seen.add(url)
+        out.append({"name": name, "url": url,
+                    "image": _emuland_image(src.group(1) if src else ""),
+                    "system": info[1], "console": info[2],
+                    "desc": _strip_html(desc.group(1)) if desc else "",
+                    "alts": _emuland_alt_titles(block)})
+    return out
+
+
+def parse_emuland_search(page):
+    """Cards from /en/search_games?q=... (grouped per console, <p> per game)."""
+    out, seen = [], set()
+    for block in re.split(r'<div class="fcontainer">', page)[1:]:
+        header = re.search(r'<div class="fheader">(.*?)</div>', block, re.S)
+        match = re.search(r'href="/en/(?:consoles|portable|computers|arcade)/([^/"]+)"',
+                          header.group(1)) if header else None
+        entry = EMULAND_SLUGS.get(match.group(1)) if match else None
+        if not entry:
+            continue
+        for item in re.findall(r"<p>(.*?)</p>", block, re.S):
+            link = re.search(r'<a\b[^>]*href="([^"]+)"[^>]*>(.*?)</a>', item, re.S)
+            if not link:
+                continue
+            url = urllib.parse.urlsplit(htmllib.unescape(link.group(1))).path
+            found = EMULAND_GAME_URL.match(url)
+            if not found or found.group(2) != match.group(1) or url in seen:
+                continue
+            name = _strip_html(link.group(2))
+            if not name:
+                continue
+            seen.add(url)
+            img = re.search(r'<img\b[^>]*src="([^"]+)"', item)
+            out.append({"name": name, "url": url,
+                        "image": _emuland_image(img.group(1) if img else ""),
+                        "system": entry[1], "console": entry[2]})
+    return out
+
+
+def parse_emuland_game_page(page, card=None):
+    info = dict(card or {})
+    heading = re.search(r"<h1[^>]*>(.*?)</h1>", page, re.S)
+    if heading:
+        info["name"] = _strip_html(heading.group(1))
+    if not info.get("system"):
+        info["system"] = _emuland_system(info.get("url", ""))
+    picture = re.search(r'<div class="[^"]*\bpicture\b[^"]*"[^>]*>(.*?)</div>', page, re.S)
+    img = re.search(r'src="([^"]+)"', picture.group(1)) if picture else None
+    if not img:
+        img = re.search(r'<img\b[^>]*src="(//ss\.emu-land\.net[^"]+)"', page)
+    if img:
+        info["image"] = _emuland_image(img.group(1))
+    desc = re.search(r'<div class="ftext"[^>]*>(.*?)</div>', page, re.S)
+    info["desc"] = _strip_html(desc.group(1)) if desc else info.get("desc", "")
+    alts = list(info.get("alts") or [])
+    for alt in _emuland_alt_titles(page) + _emuland_alt_from_desc(info["desc"]):
+        if alt and alt not in alts and alt != info.get("name"):
+            alts.append(alt)
+    info["alts"] = alts
+    fields = {}
+    for match in re.finditer(r"<li>\s*&bull;\s*([^<:]+):\s*(.*?)</li>", page, re.S):
+        fields[match.group(1).strip().lower()] = _strip_html(match.group(2))
+    info["genre"] = fields.get("genre", "")
+    info["players"] = fields.get("players", "").split("(")[0].strip()
+    info["developer"] = fields.get("developer", "")
+    info["year"] = fields.get("year of release", "").split("•")[0].strip()
+    info["rating"] = None
+    info["votes"] = None
+    info["size"] = info.get("size", "")
+    info["region"] = info.get("region", "")
+    info["console"] = (SYSTEM_LABEL.get(info.get("system"), ("", ""))[1]
+                       or info.get("console", ""))
+    return info
+
+
+def emuland_letters(section_page, section, slug):
+    """The available browse pages (letters plus 'top') for one emu-land console."""
+    base = f"/en/{section}/{slug}"
+    found = re.findall(r'href="%s/(?:roms|games)/([a-z0-9]+)"' % re.escape(base), section_page)
+    return [letter for letter in dict.fromkeys(found)
+            if letter == "top" or (len(letter) == 1 and letter.isalpha())]
 
 
 # ---------------------------------------------------------------- network ----
@@ -569,6 +1175,11 @@ class Http:
 class Catalog:
     """The public romsgames.net pages we are allowed to read (no /download/)."""
 
+    key = "romsgames"
+    label = "romsgames.net"
+    consoles = CONSOLES
+    slugs = SLUGS
+
     def __init__(self, http):
         self.http = http
 
@@ -599,6 +1210,99 @@ class Catalog:
     def details(self, card):
         text = self.http.get_text(abs_url(card["url"]))
         return parse_game_page(text, card)
+
+
+class Romspedia:
+    """The public romspedia.com pages (its own download links are not used)."""
+
+    key = "romspedia"
+    label = "romspedia.com"
+    consoles = ROMSPEDIA_CONSOLES
+    slugs = ROMSPEDIA_SLUGS
+
+    def __init__(self, http):
+        self.http = http
+
+    def search(self, query):
+        q = urllib.parse.quote_plus(query.strip())
+        text = self.http.get_text(f"{ROMSPEDIA}/search?search_term_string={q}")
+        return parse_romspedia_cards(text)[:60]
+
+    def console(self, slug, page=1):
+        page = max(1, int(page))
+        text = self.http.get_text(f"{ROMSPEDIA}/roms/{slug}/page/{page}")
+        return parse_romspedia_cards(text), page, parse_romspedia_max_page(text)
+
+    def details(self, card):
+        text = self.http.get_text(abs_url(card["url"], ROMSPEDIA))
+        return parse_romspedia_game_page(text, card)
+
+
+class EmuLand:
+    """The public emu-land.net pages (its own download links are not used).
+
+    Its games are grouped alphabetically; each letter is one browse page, which
+    the app shows as a page. Which of /games/ or /roms/ a console uses is read
+    from the console's own page and cached for the session.
+    """
+
+    key = "emuland"
+    label = "emu-land.net"
+    consoles = EMULAND_CONSOLES
+    slugs = EMULAND_SLUGS
+
+    def __init__(self, http):
+        self.http = http
+        self._sections = {}
+
+    def search(self, query):
+        q = urllib.parse.quote_plus(query.strip())
+        text = _emuland_guard(self.http.get_text(f"{EMULAND}/en/search_games?q={q}"))
+        return parse_emuland_search(text)[:60]
+
+    def _games_section(self, slug):
+        """(section url, [letter, ...]) for a console, or None when it has none."""
+        if slug in self._sections:
+            return self._sections[slug]
+        entry = EMULAND_SLUGS.get(slug)
+        if not entry:
+            self._sections[slug] = None
+            return None
+        section = entry[3]
+        try:
+            index = _emuland_guard(self.http.get_text(f"{EMULAND}/en/{section}/{slug}"))
+        except HttpError:                       # transient: do not cache the miss
+            return None
+        link = re.search(r'href="(/en/%s/%s/(?:roms|games))"'
+                         % (re.escape(section), re.escape(slug)), index)
+        if not link:
+            self._sections[slug] = None
+            return None
+        url = EMULAND + link.group(1)
+        try:
+            text = _emuland_guard(self.http.get_text(url))
+        except HttpError:
+            return None
+        letters = emuland_letters(text, section, slug)
+        self._sections[slug] = (url, letters) if letters else None
+        return self._sections[slug]
+
+    def console(self, slug, page=1):
+        page = max(1, int(page))
+        found = self._games_section(slug)
+        if not found:
+            return [], 1, 1
+        url, letters = found
+        page = min(page, len(letters))
+        text = _emuland_guard(self.http.get_text(f"{url}/{letters[page - 1]}"))
+        return parse_emuland_cards(text, EMULAND_SLUGS[slug]), page, len(letters)
+
+    def details(self, card):
+        text = _emuland_guard(self.http.get_text(abs_url(card["url"], EMULAND)))
+        return parse_emuland_game_page(text, card)
+
+
+CATALOGUES = {"romspedia": Romspedia, "emuland": EmuLand, "romsgames": Catalog}
 
 
 # ---------------------------------------------------------------- rom files --
@@ -694,9 +1398,14 @@ class ArchiveSource:
             raise errors[0]
         return out
 
-    def find(self, system, name, refresh=False):
+    def find(self, system, name, refresh=False, alternates=None):
         files = self.files(system, refresh)
-        match = match_rom(name, [f[0] for f in files])
+        names = [f[0] for f in files]
+        match = None
+        for candidate in [name] + [a for a in (alternates or []) if a]:
+            match = match_rom(candidate, names)
+            if match:
+                break
         if not match:
             return None
         entry = next(f for f in files if f[0] == match)
@@ -718,6 +1427,8 @@ def image_ext(data):
         return ".jpg"
     if data.startswith(b"\x89PNG"):
         return ".png"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return ".webp"
     return None
 
 
@@ -1263,6 +1974,7 @@ DEMO_INFO = {
     "name": "Super Mario World", "system": "snes", "console": "SNES",
     "url": "/super-nintendo-rom-super-mario-world/", "region": "USA",
     "size": "347 kB", "rating": 3.77, "votes": 6336,
+    "catalogue": "romsgames.net",
     "image": DEMO_RESULTS[0][3],
     "desc": ("Super Mario World ROM Download for Super Nintendo (SNES). Super Mario World "
              "game is available to play online and download only on Roms Games. Super Mario "
@@ -1272,7 +1984,8 @@ DEMO_INFO = {
 
 
 class App:
-    def __init__(self, screen, headless=False, roms=DEFAULT_ROMS, offline=False):
+    def __init__(self, screen, headless=False, roms=DEFAULT_ROMS, offline=False,
+                 catalogue="romspedia"):
         self.screen = screen
         self.headless = headless
         self.roms = os.path.abspath(roms)
@@ -1280,7 +1993,11 @@ class App:
         self.log_path = os.path.join(self.cache, "romshelf.log")
         os.makedirs(self.cache, exist_ok=True)
         self.http = Http(offline=offline)
-        self.catalog = Catalog(self.http)
+        self.systems = supported_systems()
+        self.catalogues = {key: cls(self.http) for key, cls in CATALOGUES.items()}
+        self.catalogue = catalogue if catalogue in self.catalogues else "romspedia"
+        self.catalog = self.catalogues[self.catalogue]
+        self.consoles = self.available_consoles()
         self.source = ArchiveSource(self.cache, self.http, self.log)
         self.images = Images(self.http, self.cache, self.log)
         self.input = Input()
@@ -1299,6 +2016,7 @@ class App:
         self.query = ""
         self.kb_index = 0
         self.kb_from = "home"
+        self.search_from = "home"          # where this search session started
         self.results = []
         self.results_title = ""
         self.results_source = ("search", "")
@@ -1316,6 +2034,24 @@ class App:
         self.exit_at = 0.0
 
     # ---------------------------------------------------------- basics
+    def supports(self, system):
+        """Does this handheld have an emulator for `system`?"""
+        return bool(system) and system in self.systems
+
+    def available_consoles(self):
+        """The active catalogue's consoles, minus systems Knulli doesn't emulate."""
+        return [c for c in self.catalog.consoles if self.supports(c[2])]
+
+    def switch_catalogue(self):
+        keys = list(self.catalogues)
+        self.catalogue = keys[(keys.index(self.catalogue) + 1) % len(keys)]
+        self.catalog = self.catalogues[self.catalogue]
+        self.consoles = self.available_consoles()
+        self.console_sel = self.console_top = 0
+        self.new_gen()
+        self.snd.play("ok")
+        self.say(f"Catalogue: {self.catalog.label}", None)
+
     def log(self, msg):
         line = time.strftime("%Y-%m-%d %H:%M:%S ") + str(msg)
         try:
@@ -1462,13 +2198,18 @@ class App:
     def open_keyboard(self, query=None):
         self.query = "" if query is None else query
         self.kb_index = 0
+        if self.state in ("home", "consoles"):
+            self.search_from = self.state
+        elif self.state == "results" and self.results_source[0] == "console":
+            self.search_from = "consoles"
         self.kb_from = self.state if self.state in ("home", "results", "consoles") else "home"
         self.state = "keyboard"
 
     def open_consoles(self):
         self.state = "consoles"
-        self.console_sel = clamp(self.console_sel, 0, len(CONSOLES) - 1)
-        self.console_top = clamp(self.console_top, 0, max(0, len(CONSOLES) - CONSOLE_ROWS))
+        self.console_sel = clamp(self.console_sel, 0, max(0, len(self.consoles) - 1))
+        self.console_top = clamp(self.console_top, 0,
+                                 max(0, len(self.consoles) - CONSOLE_ROWS))
 
     def start_search(self):
         q = self.query.strip()
@@ -1487,7 +2228,8 @@ class App:
 
         def work():
             try:
-                cards = self.catalog.search(q)
+                cards = [c for c in self.catalog.search(q)
+                         if self.supports(c.get("system"))]
                 self.events.put((gen, "results", cards))
             except Exception as e:
                 self.log(f"search {q!r}: {e}")
@@ -1501,7 +2243,7 @@ class App:
         self.results = []
         self.sel = self.top = 0
         self.results_source = ("console", slug)
-        self.results_title = SLUGS[slug][0]
+        self.results_title = self.catalog.slugs.get(slug, (slug, "", ""))[0]
         self.results_page = page
         self.results_pages = max(1, page)
         self.results_loading = True
@@ -1519,6 +2261,7 @@ class App:
         self.gen = self.new_gen()
         gen = self.gen
         self.detail = dict(card)
+        self.detail["catalogue"] = self.catalog.label
         self.detail_loading = True
         self.state = "detail"
 
@@ -1562,7 +2305,7 @@ class App:
                                    "Add one in .romshelf/sources.json")
             self.events.put((gen, "progress", "Looking up", 0.02,
                              "Reading the No-Intro file list"))
-            match = self.source.find(system, name)
+            match = self.source.find(system, name, alternates=info.get("alts"))
             if not match:
                 raise InstallError(f"'{name}' is not in the {info.get('console') or system} "
                                    "No-Intro set, so there is nothing to download")
@@ -1668,6 +2411,8 @@ class App:
                 self.open_consoles()
         elif i.hit("start"):
             self.open_keyboard("")
+        elif i.hit("x"):
+            self.switch_catalogue()
         elif i.hit("y"):
             self.refresh_and_quit()
 
@@ -1726,11 +2471,15 @@ class App:
         i = self.input
         if i.hit("b") or i.hit("select"):
             self.new_gen()
+            self.results_loading = False
             self.snd.play("back")
             if self.results_source[0] == "console":
                 self.state = "consoles"
             else:
-                self.open_keyboard(self.results_source[1])
+                # Back to where this search was opened from (home, or the
+                # console list when the search started there).
+                self.state = self.search_from if self.search_from in (
+                    "home", "consoles") else "home"
             return
         if i.hit("start"):
             self.open_keyboard(self.query)
@@ -1791,17 +2540,19 @@ class App:
         if i.menu_up() and self.console_sel > 0:
             self.console_sel -= 1
             self.snd.play("move")
-        if i.menu_down() and self.console_sel < len(CONSOLES) - 1:
+        if i.menu_down() and self.console_sel < len(self.consoles) - 1:
             self.console_sel += 1
             self.snd.play("move")
         self.console_top = clamp(self.console_top, self.console_sel - CONSOLE_ROWS + 1, self.console_sel)
-        self.console_top = clamp(self.console_top, 0, max(0, len(CONSOLES) - CONSOLE_ROWS))
-        if i.hit("a"):
+        self.console_top = clamp(self.console_top, 0, max(0, len(self.consoles) - CONSOLE_ROWS))
+        if i.hit("a") and self.consoles:
             self.snd.play("ok")
-            self.browse(CONSOLES[self.console_sel][0])
+            self.browse(self.consoles[self.console_sel][0])
         elif i.hit("b") or i.hit("select"):
             self.state = "home"
             self.snd.play("back")
+        elif i.hit("x"):
+            self.switch_catalogue()
         elif i.hit("start"):
             self.open_keyboard("")
 
@@ -1950,7 +2701,7 @@ class App:
         rows = [
             ("ROM folder", self.roms),
             ("Free space", human_size(self.free_space())),
-            ("Catalogue", "romsgames.net - titles, covers, descriptions"),
+            ("Catalogue", f"{self.catalog.label}  (X to switch)"),
             ("ROM files", "archive.org no-intro sets"),
         ]
         y = 272
@@ -1959,8 +2710,8 @@ class App:
             self.text(ellipsize(self.font(14), value, 410), 14, C_TEXT, (168, y))
             y += 28
         self.text("Only download games you own.", 12, C_GOLD, (40, 396), bold=True)
-        self.footer([("A", "open"), ("START", "search"), ("Y", "refresh & exit"),
-                     ("SELECT+START", "quit")])
+        self.footer([("A", "open"), ("START", "search"), ("X", "catalogue"),
+                     ("Y", "refresh & exit"), ("SELECT+START", "quit")])
 
     def draw_keyboard(self):
         self.chrome("search", f"{len(self.query)}/40")
@@ -1995,7 +2746,7 @@ class App:
         pygame.draw.rect(self.screen, C_LINE, panel, 1, border_radius=10)
         self.text("HOW IT WORKS", 11, C_ACCENT, (40, 358), bold=True)
         steps = [
-            "1. Search romsgames.net for the game you want.",
+            f"1. Search {self.catalog.label} for the game you want.",
             "2. Pick a cover, press A, then A again to install.",
             "3. The ROM, box art and menu entry are written for you.",
         ]
@@ -2092,17 +2843,19 @@ class App:
         self.text(note, 12, C_OK if items else C_GOLD, (x, y), bold=True)
         self.text(f"Installs to roms/{info.get('system', '?')}/ and adds the box art.",
                   12, C_DIM2, (x, y + 18))
-        self.text("Box art and details: romsgames.net", 12, C_DIM2, (x, y + 36))
+        self.text(f"Box art and details: {info.get('catalogue') or self.catalog.label}", 12,
+                  C_DIM2, (x, y + 36))
         if items:
             self.footer([("A", "download & install"), ("B", "back")])
         else:
             self.footer([("B", "back")])
 
     def draw_consoles(self):
-        self.chrome("consoles", f"{len(CONSOLES)} listed")
+        self.chrome("consoles", f"{len(self.consoles)} listed")
         self.text("Pick a console, then browse its games.", 14, C_DIM, (24, 58))
-        for n in range(self.console_top, min(len(CONSOLES), self.console_top + CONSOLE_ROWS)):
-            slug, label, system, short = CONSOLES[n]
+        for n in range(self.console_top, min(len(self.consoles),
+                                             self.console_top + CONSOLE_ROWS)):
+            slug, label, system, short = self.consoles[n][:4]
             y = 84 + (n - self.console_top) * 70
             rect = pygame.Rect(12, y, 616, 66)
             selected = n == self.console_sel
@@ -2119,11 +2872,12 @@ class App:
             self.text("archive.org" if has_source else "browse only", 12,
                       C_OK if has_source else C_GOLD, (rect.right - 14, rect.centery),
                       "midright", bold=True)
-        if len(CONSOLES) > CONSOLE_ROWS:
-            frac = self.console_sel / max(1, len(CONSOLES) - 1)
+        if len(self.consoles) > CONSOLE_ROWS:
+            frac = self.console_sel / max(1, len(self.consoles) - 1)
             top = 84 + int(frac * (CONSOLE_ROWS * 70 - 40))
             pygame.draw.rect(self.screen, C_LINE, (W - 4, top, 3, 40), border_radius=1)
-        self.footer([("A", "browse"), ("B", "back"), ("START", "search")])
+        self.footer([("A", "browse"), ("B", "back"), ("START", "search"),
+                     ("X", "catalogue")])
 
     def draw_install(self):
         job = self.job or {}
@@ -2267,7 +3021,7 @@ def main(argv):
         pygame.mouse.set_visible(False)
 
     app = App(screen, headless=headless, roms=opt("--roms", DEFAULT_ROMS),
-              offline="--offline" in argv)
+              offline="--offline" in argv, catalogue=opt("--source", "romspedia"))
     if "--demo" in argv:
         app.setup_demo(opt("--screen", "results"))
     elif shot:

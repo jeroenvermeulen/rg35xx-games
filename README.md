@@ -51,14 +51,16 @@ When the game is started from EmulationStation, its errors go to `/userdata/syst
 
 ## ROM Shelf
 
-An on-device browser for the [romsgames.net](https://www.romsgames.net) catalogue. Search by name or browse by console, look at box art, and press **A** to download a game: the ROM is unpacked into the right console folder, the cover goes into the menu, and EmulationStation is asked to reload its lists. No PC involved.
+An on-device browser for the [romspedia.com](https://www.romspedia.com), [emu-land.net](https://www.emu-land.net) and [romsgames.net](https://www.romsgames.net) catalogues. Search by name or browse by console, look at box art, and press **A** to download a game: the ROM is unpacked into the right console folder, the cover goes into the menu, and EmulationStation is asked to reload its lists. No PC involved.
+
+Only consoles this RG35XX has an emulator for are shown. ROM Shelf reads Knulli's own `/usr/share/emulationstation/es_systems.cfg`, which only lists a system when the image actually contains one of its emulators, and drops the systems the H700 cannot emulate (PS2, GameCube, Wii, Xbox, 3DS and friends). **X** on the home or consoles screen cycles romspedia → emu-land → romsgames.
 
 ### Which part comes from where
 
-- **Titles, covers, descriptions, regions, sizes and ratings** come from romsgames.net's public catalogue pages (the same ones its own search box reads).
-- **The ROM file** comes from the Internet Archive's no-intro sets. romsgames.net hands out its download links only after an invisible reCAPTCHA, and its `robots.txt` disallows `/download/`; an app on a handheld can neither solve that challenge nor should work around it. Archive.org serves the no-intro sets directly, one archive per game, so the download button does the same job without touching anyone's access control.
+- **Titles, covers, descriptions, regions, sizes and ratings** come from romspedia.com, emu-land.net or romsgames.net's public catalogue pages (the same ones their own search boxes read). **X** on the home or consoles screen cycles the catalogue. emu-land shows a screenshot where the others have box art, and serves its pages behind an [Anubis](https://github.com/TecharoHQ/anubis) browser check; the app's non-browser user agent is allowed through, and the app says so in its log if that ever changes. When a store renames a game, the no-intro match still works: emu-land's alternate titles are tried as well, and titles that use the same words in another order (e.g. *Adventures of Captain Comic, The* vs the no-intro *Captain Comic - The Adventure*) are accepted.
+- **The ROM file** comes from the Internet Archive's no-intro sets. The stores hand out their own download links only after an invisible reCAPTCHA (or, for emu-land, a JavaScript download button), and their `robots.txt` disallows those download paths; an app on a handheld can neither solve that challenge nor should work around it. Archive.org serves the no-intro sets directly, one archive per game, so the download button does the same job without touching anyone's access control.
 
-Supported consoles (the rest are still browsable, marked **browse only**):
+Supported consoles (the rest are still browsable, marked **browse only**). Only systems this handheld has an emulator for are listed at all:
 
 | Console | Knulli folder | Archive item(s) | Archive |
 |---|---|---|---|
@@ -72,9 +74,25 @@ Supported consoles (the rest are still browsable, marked **browse only**):
 | Genesis / Mega Drive | `megadrive` | `no-intro_md` | zip |
 | Master System | `mastersystem` | `no-intro_sms` | zip |
 | Game Gear | `gamegear` | `no-intro_gg` | zip |
+| Sega CD | `segacd` | `rd-se-mcd` | 7z* |
+| 32X | `sega32x` | `nointro.32x` | 7z* |
 | Atari 2600 | `atari2600` | `nointro-2600` | zip |
+| Atari 5200 | `atari5200` | `nointro.atari-5200` | 7z* |
+| Atari 7800 | `atari7800` | `nointro.atari-7800` | 7z* |
+| Atari Lynx | `lynx` | `No-Intro_AAL-LYX` | 7z* |
+| Atari Jaguar | `jaguar` | `No-Intro_AAJ-J` | 7z* |
+| Atari ST | `atarist` | `No-Intro_AAS` | 7z* |
+| Commodore 64 | `c64` | `nointro.c64` | 7z* |
+| MSX | `msx1` | `No-Intro_M-MSX` | 7z* |
+| MSX2 | `msx2` | `No-Intro_M-MSX2` | 7z* |
+| PC Engine / TurboGrafx-16 | `pcengine` | `nointro.tg-16` | 7z* |
+| Virtual Boy | `virtualboy` | `NoIntroVirtualBoy` | zip |
+| WonderSwan | `wswan` | `nointro.ws` | 7z* |
+| WonderSwan Color | `wswanc` | `nointro.wsc` | 7z* |
+| ColecoVision | `colecovision` | `NoIntro-Coleco` | zip |
+| Intellivision | `intellivision` | `No-Intro_M-I` | 7z* |
 
-\* GBC and GBA only exist as one `.7z` per game in the archive. Those two systems are hidden automatically when the device has no `7z`/`bsdtar` to unpack them; the zip sets are unpacked in Python and need nothing extra.
+\* These sets only exist as one `.7z` per game in the archive. They are hidden automatically when the device has no `7z`/`bsdtar` to unpack them; the zip sets are unpacked in Python and need nothing extra.
 
 ### Install
 
@@ -91,20 +109,25 @@ The script copies the app to `/userdata/roms/pygame/romshelf/romshelf.pygame`, r
 |---|---|
 | Move / scroll | D-pad / stick |
 | Select / type a letter | A |
-| Back / delete a letter | B |
+| Back / delete a letter (from results: to where the search started) | B |
 | Space (in the on-screen keyboard) | X |
 | Clear the query | Y |
 | Page up / page down | L1 / R1 |
 | Open the search keyboard | Start |
+| Switch catalogue (romspedia / emu-land / romsgames) | X (home or consoles) |
 | Refresh the menu & exit (home / done screen) | Y |
 | Quit immediately | Select + Start (or Knulli's exit hotkey) |
 
+From a search result list, **B** (or **SELECT**) returns to where you opened the search: the home screen, or the console list if you started searching from there. **START** on the results reopens the keyboard with your query so you can refine it.
+
+When you browse a console on emu-land, **L1/R1** step through its A–Z groups (plus **Top**), because that is how emu-land lists its games.
+
 ### What an install does
 
-1. Finds the matching file in the console's no-intro set (same title handling as `tools/fetch_images.py`: region tags, `Title, The`, `&` vs `_`, no sequels).
+1. Finds the matching file in the console's no-intro set (same title handling as `tools/fetch_images.py`: region tags, `Title, The`, `&` vs `_`, no sequels; plus alternate titles and same-words-in-another-order titles, so a store rename still installs).
 2. Downloads the archive to `/userdata/roms/.romshelf/tmp` and checks free space first.
 3. Unpacks it into `/userdata/roms/<system>/`. Single-file systems keep one ROM; disc systems (cue + bin) get a subfolder. Paths in the archive are flattened, so a zip cannot write outside the folder.
-4. Saves the box art to `/userdata/roms/<system>/images/<rom>-image.jpg` (`.png` when the source has transparency) - the same place Knulli's scraper uses.
+4. Saves the box art to `/userdata/roms/<system>/images/<rom>-image.jpg` (`.png` when the source has transparency, `.webp` when the catalogue serves WebP) - the same place Knulli's scraper uses.
 5. Adds a `<game>` entry to that system's `gamelist.xml`, after backing it up to `gamelist.xml.before-romshelf-<timestamp>`.
 6. Schedules EmulationStation's menu reload for when you leave ROM Shelf. ES blocks its reload while a game is running, so a helper waits for the app to exit and only then refreshes the lists. The done screen tells you what to look for and under which console.
 
@@ -139,12 +162,13 @@ Any item works as long as it has **one archive per game** (`.zip`, `.7z` or `.ra
 ```sh
 # on a computer with pygame 2 (and 7z or bsdtar for .7z items)
 python3 romshelf/romshelf.pygame --windowed --roms /tmp/test-roms
+python3 romshelf/romshelf.pygame --windowed --source emuland --roms /tmp/test-roms
 python3 romshelf/romshelf.pygame --headless --demo --screen results \
     --roms /tmp/test-roms --screenshot results.png --wait 6   # render a screen
 python3 -m unittest discover -s tests -v                      # tests
 ```
 
-`--screen` accepts `home`, `keyboard`, `results`, `detail`, `consoles`, `install`, `done` and `error`; `--offline` keeps every request off the network. The app writes its cache and log under `--roms`, so a desktop run never touches a real device.
+`--screen` accepts `home`, `keyboard`, `results`, `detail`, `consoles`, `install`, `done` and `error`; `--source` picks `romspedia` (default), `emuland` or `romsgames`; `--offline` keeps every request off the network. The app writes its cache and log under `--roms`, so a desktop run never touches a real device.
 
 ## Menu images for your ROMs
 

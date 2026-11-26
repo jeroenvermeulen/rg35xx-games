@@ -99,6 +99,368 @@ class UrlTests(unittest.TestCase):
         self.assertEqual(rs.parse_max_page("<html></html>"), 1)
 
 
+ROMSPEDIA_CARDS_HTML = """
+<div class="col">
+ <div class="single-rom">
+  <div class="roms-img">
+   <!--<picture><img src="https://static.romspedia.com/webp/roms/legacy-comment.webp"></picture>-->
+   <picture class="mx-auto d-block text-center">
+    <source media="(min-width: 1200px)" srcset="https://static.romspedia.com/webp/roms/super-mario-world-thumb-340x483.webp">
+    <img class="img-fluid" width="500" height="710"
+         src="https://static.romspedia.com/webp/roms/super-mario-world-thumb.webp"
+         alt="Super Mario World ROM">
+   </picture>
+   <a href="/roms/super-nintendo/super-mario-world-usa" title="Super Mario World ROM">
+  </div>
+  <div class="roms-ftr">
+   <a href="/roms/super-nintendo/super-mario-world-usa" title="Super Mario World ROM">
+    <h2 class="roms-title">Super Mario World</h2></a>
+  </div>
+ </div>
+</div>
+<a href="/roms/playstation-portable/spider-man-3" title="Spider-Man 3 ROM">
+ <div class="single-rom">
+  <div class="roms-img">
+   <picture class="mx-auto d-block text-center">
+    <img class="img-fluid lazy" src="data:image/gif;base64,R0lGOD"
+         data-src="https://static.romspedia.com		/webp/roms/spider-man-3-psp-cover.webp"
+         alt="Spider-Man 3 ROM">
+   </picture>
+   <div class="appearOnHover">
+    <a href="/roms/playstation-portable/spider-man-3" title="Spider-Man 3 ROM">View</a>
+   </div>
+  </div>
+  <div class="roms-ftr"><h2 class="roms-title">Spider-Man 3</h2></div>
+ </div>
+</a>
+"""
+
+ROMSPEDIA_GAME_HTML = """
+<section class="detailPage" id="ROM">
+ <h1 class="main-title" title="Super Mario World">Super Mario World</h1>
+ <a href="/roms/super-nintendo" class="btn btn-info" role="button">SNES</a>
+ <img itemprop="image" class="img-fluid" width="340" height="483"
+      src="https://static.romspedia.com/webp/roms/super-mario-world-thumb.webp"
+      alt="Super Mario World ROM download">
+ <div class="my-rating" id="my-rating" data-id="132" data-rating="3.6"></div>
+ <meta itemprop="ratingValue" content="3.6">
+ <meta itemprop="reviewCount" content="250">
+ <div class="view-emulator-detail">
+  <div class="view-emulator-detail-name">File Name:</div>
+  <div class="view-emulator-detail-value">Super Mario World (USA).zip</div>
+ </div>
+ <div class="view-emulator-detail">
+  <div class="view-emulator-detail-name">Size:</div>
+  <div class="view-emulator-detail-value">337.59KB</div>
+ </div>
+ <div class="view-emulator-detail">
+  <div class="view-emulator-detail-name">Region:</div>
+  <div class="view-emulator-detail-value">Japanese</div>
+ </div>
+ <article itemprop="description"><h2>About</h2><p>Mario &amp; Yoshi.</p></article>
+</section>
+"""
+
+
+ROMSPEDIA_SEARCH_HTML = """
+<a href="/roms/super-nintendo/super-mario-world-usa" title="Super Mario World ROM">
+ <div class="single-rom">
+  <h2 class="roms-title">Super Mario World</h2>
+ </div>
+</a>
+<a href="/roms/nintendo/super-mario-world-nes" title="Super Mario World ROM">
+ <div class="single-rom">
+  <h2 class="roms-title">Super Mario World</h2>
+ </div>
+</a>
+"""
+
+
+EMULAND_LETTER_HTML = """
+<div class="fcontainer" id="alone-in-the-dark">
+ <h4 class="rheader"><a href="/en/consoles/3do/games/alone-in-the-dark">Alone in the Dark</a></h4>
+ <div class="description">
+  <div class="picture" style="width: 320px; height: 288px;">
+   <img class="pixelated game-screens" src="//ss.emu-land.net/3do_pict/Alone in the Dark.png"
+        alt="Alone in the Dark">
+  </div>
+  <div class="ftext" id="text_1"><p>The ancestor of the Survival Horror genre.</p></div>
+ </div>
+</div>
+<div class="fcontainer" id="slayer">
+ <h4 class="rheader"><a href="/en/consoles/3do/games/slayer">Slayer</a></h4>
+ <div class="description">
+  <div class="picture resize" style="width: 320px; height: 288px;">
+   <img class="pixelated game-screens" src="//ss.emu-land.net/3do_pict/Slayer (1994).png"
+        alt="Slayer">
+  </div>
+ </div>
+</div>
+"""
+
+EMULAND_SEARCH_HTML = """
+<div class="fcontainer">
+ <div class="fheader"><a href="/en/consoles">Consoles</a> &gt;
+  <a href="/en/consoles/dendy">NES / Famicom</a> &gt;
+  <a href="/en/consoles/dendy/roms">ROMs / Games</a></div>
+ <div class="fllinks">
+  <p>
+   <a href="/en/consoles/dendy/roms/dr-mario">Dr. Mario</a>
+   <img class="preview pixelated" src="//ss.emu-land.net/nes_pict/Dr. Mario_01.png"
+        alt="Dr. Mario" loading="lazy">
+   <small class="muted-text">| puzzle </small>
+  </p>
+  <p>
+   <a href="/en/consoles/dendy/roms/super-mario-bros">Super Mario Bros.</a>
+   <img class="preview pixelated" src="//ss.emu-land.net/nes_pict/Super Mario Bros.png"
+        alt="Super Mario Bros." loading="lazy">
+  </p>
+ </div>
+</div>
+"""
+
+EMULAND_GAME_HTML = """
+<h1>Alone in the Dark</h1>
+<div class="atitles">
+ <div> <img class="pixelated" src="/skin/static/css/img/flags/jp.png" height="12"> Alone in the Dark - Japan</div>
+</div>
+<div class="description">
+ <div class="picture resize" style="width: 320px; height: 288px;">
+  <img class="pixelated" src="//ss.emu-land.net/3do_pict/Alone in the Dark.png"
+       alt="Alone in the Dark: In Game">
+ </div>
+ <ul class="finfo">
+  <li>&bull; Genre: action, adventure, horror</li>
+  <li>&bull; Players: 1 </li>
+  <li>&bull; Developer: Krisalis Software</li>
+  <li>&bull; Year of release: <span>  1994</span> &bull; Released</li>
+ </ul>
+ <div class="ftext" id="text_1"><p>The ancestor of the Survival Horror genre. Alt: Alone in the Dark (Japan).</p></div>
+</div>
+"""
+
+EMULAND_SECTION_HTML = """
+<div class="pagination">
+ <a href="/en/consoles/3do/games/a">A</a>
+ <a href="/en/consoles/3do/games/b">B</a>
+ <a href="/en/consoles/3do/games/top">Top</a>
+ <a href="/en/consoles/3do/games/alone-in-the-dark">Alone in the Dark</a>
+</div>
+"""
+
+
+class RomspediaTests(unittest.TestCase):
+    def test_cards_from_console_and_search_markup(self):
+        cards = rs.parse_romspedia_cards(ROMSPEDIA_CARDS_HTML)
+        self.assertEqual([c["name"] for c in cards], ["Super Mario World", "Spider-Man 3"])
+        self.assertEqual(cards[0]["url"], "/roms/super-nintendo/super-mario-world-usa")
+        self.assertEqual(cards[0]["system"], "snes")
+        self.assertEqual(cards[0]["console"], "SNES")
+        self.assertEqual(cards[0]["image"],
+                         "https://static.romspedia.com/webp/roms/super-mario-world-thumb.webp")
+        self.assertEqual(cards[1]["system"], "psp")
+        self.assertEqual(cards[1]["image"],
+                         "https://static.romspedia.com/webp/roms/spider-man-3-psp-cover.webp")
+
+    def test_search_card_links_are_not_offset(self):
+        cards = rs.parse_romspedia_cards(ROMSPEDIA_SEARCH_HTML)
+        self.assertEqual([c["url"] for c in cards],
+                         ["/roms/super-nintendo/super-mario-world-usa",
+                          "/roms/nintendo/super-mario-world-nes"])
+        self.assertEqual([c["system"] for c in cards], ["snes", "nes"])
+
+    def test_game_page(self):
+        info = rs.parse_romspedia_game_page(
+            ROMSPEDIA_GAME_HTML, {"url": "/roms/super-nintendo/super-mario-world-usa"})
+        self.assertEqual(info["name"], "Super Mario World")
+        self.assertEqual(info["system"], "snes")
+        self.assertEqual(info["console"], "SNES")
+        self.assertEqual(info["size"], "337.59KB")
+        self.assertEqual(info["filename"], "Super Mario World (USA).zip")
+        self.assertEqual(info["region"], "Japanese")
+        self.assertEqual(info["rating"], 3.6)
+        self.assertEqual(info["votes"], 250)
+        self.assertIn("Mario & Yoshi", info["desc"])
+        self.assertEqual(info["image"],
+                         "https://static.romspedia.com/webp/roms/super-mario-world-thumb.webp")
+
+    def test_max_page(self):
+        page = "<a class='page-link' href='/roms/super-nintendo/page/3'>3</a>" \
+               "<a class='page-link' href='/roms/super-nintendo/page/29'>&gt;&gt;</a>"
+        self.assertEqual(rs.parse_romspedia_max_page(page), 29)
+        self.assertEqual(rs.parse_romspedia_max_page("<html></html>"), 1)
+
+    def test_url_to_system(self):
+        self.assertEqual(rs.romspedia_system_for_url(
+            "/roms/super-nintendo/super-mario-world-usa"), "snes")
+        self.assertEqual(rs.romspedia_system_for_url(
+            "https://www.romspedia.com/roms/new-geo/metal-slug-x"), "neogeo")
+        self.assertEqual(rs.romspedia_system_for_url(
+            "/roms/playstation-portable/god-of-war"), "psp")
+        self.assertIsNone(rs.romspedia_system_for_url("/roms/unknown-console/game"))
+
+
+class EmuLandTests(unittest.TestCase):
+    def test_letter_cards(self):
+        cards = rs.parse_emuland_cards(EMULAND_LETTER_HTML, rs.EMULAND_SLUGS["3do"])
+        self.assertEqual([c["name"] for c in cards], ["Alone in the Dark", "Slayer"])
+        self.assertEqual(cards[0]["url"], "/en/consoles/3do/games/alone-in-the-dark")
+        self.assertEqual(cards[0]["system"], "3do")
+        self.assertEqual(cards[0]["console"], "3DO")
+        self.assertEqual(cards[0]["image"],
+                         "https://ss.emu-land.net/3do_pict/Alone%20in%20the%20Dark.png")
+        self.assertEqual(cards[1]["image"],
+                         "https://ss.emu-land.net/3do_pict/Slayer%20%281994%29.png")
+        self.assertIn("Survival Horror", cards[0]["desc"])
+
+    def test_search_cards(self):
+        cards = rs.parse_emuland_search(EMULAND_SEARCH_HTML)
+        self.assertEqual([c["name"] for c in cards], ["Dr. Mario", "Super Mario Bros."])
+        self.assertEqual(cards[0]["url"], "/en/consoles/dendy/roms/dr-mario")
+        self.assertEqual(cards[0]["system"], "nes")
+        self.assertEqual(cards[0]["image"],
+                         "https://ss.emu-land.net/nes_pict/Dr.%20Mario_01.png")
+
+    def test_game_page(self):
+        info = rs.parse_emuland_game_page(EMULAND_GAME_HTML, {
+            "url": "/en/consoles/3do/games/alone-in-the-dark",
+            "system": "3do", "console": "3DO"})
+        self.assertEqual(info["name"], "Alone in the Dark")
+        self.assertEqual(info["genre"], "action, adventure, horror")
+        self.assertEqual(info["players"], "1")
+        self.assertEqual(info["developer"], "Krisalis Software")
+        self.assertEqual(info["year"], "1994")
+        self.assertIn("Survival Horror", info["desc"])
+        self.assertEqual(info["image"],
+                         "https://ss.emu-land.net/3do_pict/Alone%20in%20the%20Dark.png")
+        self.assertIsNone(info["rating"])
+        self.assertIn("Alone in the Dark - Japan", info["alts"])
+        self.assertIn("Alone in the Dark (Japan)", info["alts"])
+
+    def test_letters(self):
+        self.assertEqual(rs.emuland_letters(EMULAND_SECTION_HTML, "consoles", "3do"),
+                         ["a", "b", "top"])
+
+    def test_slug_mapping(self):
+        self.assertEqual(rs.EMULAND_SLUGS["dendy"][1], "nes")
+        self.assertEqual(rs.EMULAND_SLUGS["2600"][1], "atari2600")
+        self.assertEqual(rs.EMULAND_SLUGS["gb"][1], "gb")
+        self.assertEqual(rs.EMULAND_SLUGS["x86"][1], "dos")
+        self.assertEqual(rs.EMULAND_SLUGS["cps"][1], "fbneo")
+        self.assertEqual(rs.EMULAND_SLUGS["ps2"][1], "ps2")
+
+    def test_image_is_percent_encoded(self):
+        self.assertEqual(rs._emuland_image("//ss.emu-land.net/a b(c).png"),
+                         "https://ss.emu-land.net/a%20b%28c%29.png")
+        self.assertEqual(rs._emuland_image("/img/relative.png"), "")
+
+
+class SystemFilterTests(unittest.TestCase):
+    def test_device_es_systems_drives_the_list(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = os.path.join(tmp, "es_systems.cfg")
+            with open(cfg, "w", encoding="utf-8") as f:
+                f.write("<systemList>"
+                        "<system><fullname>Super Nintendo</fullname><name>snes</name></system>"
+                        "<system><fullname>PlayStation 2</fullname><name>ps2</name></system>"
+                        "<system><fullname>Nintendo DS</fullname><name>nds</name></system>"
+                        "</systemList>")
+            self.assertEqual(rs.supported_systems(cfg), {"snes", "nds"})
+
+    def test_fallback_hides_systems_the_h700_cannot_run(self):
+        systems = rs.supported_systems("/nonexistent/es_systems.cfg")
+        for system in ("snes", "nes", "psp", "nds", "psx", "saturn", "3do",
+                       "atari2600", "dos", "c64", "fbneo"):
+            self.assertIn(system, systems)
+        for system in ("ps2", "ps3", "gamecube", "wii", "xbox", "3ds", "switch"):
+            self.assertNotIn(system, systems)
+
+    def test_app_only_offers_supported_consoles(self):
+        pygame.font.init()
+        original = rs.supported_systems
+        rs.supported_systems = lambda: {"snes", "nes"}
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                app = rs.App(pygame.Surface((rs.W, rs.H)), headless=True,
+                             roms=tmp, offline=True)
+                self.assertEqual({c[2] for c in app.consoles}, {"snes", "nes"})
+                self.assertEqual(app.catalog.key, "romspedia")
+                app.switch_catalogue()
+                self.assertEqual(app.catalog.key, "emuland")
+                self.assertEqual({c[2] for c in app.consoles}, {"snes", "nes"})
+                app.switch_catalogue()
+                self.assertEqual(app.catalog.key, "romsgames")
+                self.assertEqual({c[2] for c in app.consoles}, {"snes", "nes"})
+        finally:
+            rs.supported_systems = original
+
+
+class NavigationTests(unittest.TestCase):
+    def setUp(self):
+        pygame.font.init()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.app = rs.App(pygame.Surface((rs.W, rs.H)), headless=True,
+                          roms=self.tmp.name, offline=True)
+        self.app.results = [{"name": "Super Mario World", "system": "snes"}]
+        self.app.results_source = ("search", "mario")
+        self.app.results_loading = False
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def press(self, *names):
+        self.app.input.pressed = set(names)
+        self.app.handle_input()
+        self.app.input.pressed = set()
+
+    def test_search_results_go_back_home(self):
+        self.app.state = "home"
+        self.app.open_keyboard("")
+        self.app.state = "results"
+        self.press("b")
+        self.assertEqual(self.app.state, "home")
+
+    def test_search_results_go_back_to_consoles_when_started_there(self):
+        self.app.state = "consoles"
+        self.app.open_keyboard("")
+        self.app.state = "results"
+        self.press("select")
+        self.assertEqual(self.app.state, "consoles")
+
+    def test_refining_the_query_still_returns_to_results(self):
+        self.app.state = "home"
+        self.app.open_keyboard("")
+        self.app.state = "results"
+        self.press("start")                  # edit the query
+        self.assertEqual(self.app.state, "keyboard")
+        self.press("select")                 # closing the keyboard goes back
+        self.assertEqual(self.app.state, "results")
+        self.press("b")                      # then back to the start screen
+        self.assertEqual(self.app.state, "home")
+
+    def test_console_browsing_still_goes_back_to_consoles(self):
+        self.app.state = "results"
+        self.app.results_source = ("console", "super-nintendo")
+        self.press("b")
+        self.assertEqual(self.app.state, "consoles")
+
+
+    def test_consoles_screen_draws_for_every_catalogue(self):
+        pygame.font.init()
+        with tempfile.TemporaryDirectory() as tmp:
+            app = rs.App(pygame.Surface((rs.W, rs.H)), headless=True,
+                         roms=tmp, offline=True)
+            for key in rs.CATALOGUES:
+                app.catalogue = key
+                app.catalog = app.catalogues[key]
+                app.consoles = app.available_consoles()
+                self.assertTrue(app.consoles)
+                app.state = "consoles"
+                app.draw()                       # must not raise
+                app.console_sel = len(app.consoles) - 1
+                app.draw()
+
+
 class TitleTests(unittest.TestCase):
     def test_article_moves_to_front(self):
         self.assertEqual(rs.title("Legend of Zelda, The: A Link to the Past"),
@@ -128,6 +490,7 @@ class TitleTests(unittest.TestCase):
     def test_image_ext(self):
         self.assertEqual(rs.image_ext(b"\xff\xd8\xff\xe0rest"), ".jpg")
         self.assertEqual(rs.image_ext(b"\x89PNG\r\n"), ".png")
+        self.assertEqual(rs.image_ext(b"RIFF\x00\x00\x00\x00WEBPrest"), ".webp")
         self.assertIsNone(rs.image_ext(b"GIF89a"))
 
 
@@ -173,6 +536,25 @@ class MatchTests(unittest.TestCase):
 
     def test_no_match(self):
         self.assertIsNone(rs.match_rom("Halo", self.NAMES))
+
+    def test_renamed_titles_match(self):
+        # emu-land lists this as "Adventures of Captain Comic, The"; the NES
+        # no-intro set files it as "Captain Comic - The Adventure".
+        names = ["Captain Comic - The Adventure (USA, Brazil) (En) (Unl).zip",
+                 "Metroid (USA).zip"]
+        self.assertEqual(rs.match_rom("Adventures of Captain Comic, The", names),
+                         "Captain Comic - The Adventure (USA, Brazil) (En) (Unl).zip")
+        # an exact name still wins over the reordered one
+        self.assertEqual(
+            rs.match_rom("Adventures of Captain Comic, The",
+                         names + ["Adventures of Captain Comic, The (Europe).zip"]),
+            "Adventures of Captain Comic, The (Europe).zip")
+        self.assertEqual(rs.word_key("Adventures of Captain Comic, The"),
+                         rs.word_key("Captain Comic - The Adventure"))
+
+    def test_word_order_rule_does_not_overmatch(self):
+        self.assertIsNone(rs.match_rom("Super Mario Bros.", ["Mario Bros. (USA).zip"]))
+        self.assertIsNone(rs.match_rom("Tetris 2", ["Tetris (USA).zip"]))
 
 
 class ExtractTests(unittest.TestCase):
@@ -312,6 +694,40 @@ class InstallTests(unittest.TestCase):
             self.assertTrue(os.path.exists(os.path.join(
                 roms, "psx", "Crash Bandicoot (USA)", "Crash Bandicoot (USA).bin")))
 
+    def test_install_virtual_boy_zip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            roms = os.path.join(tmp, "roms")
+            archive = os.path.join(tmp, "Virtual Boy Wario Land (Japan, USA).zip")
+            with zipfile.ZipFile(archive, "w") as z:
+                z.writestr("Virtual Boy Wario Land (Japan, USA).vb", b"\x00" * 8192)
+            summary = rs.install_game(
+                roms, "virtualboy", archive, "Virtual Boy Wario Land (Japan, USA).zip",
+                "Virtual Boy Wario Land", None, "", None,
+                os.path.join(tmp, "cache"), None, lambda m: None)
+            self.assertEqual(summary["relpath"],
+                             "Virtual Boy Wario Land (Japan, USA).vb")
+            self.assertTrue(os.path.exists(os.path.join(
+                roms, "virtualboy", summary["relpath"])))
+
+
+class SourceCoverageTests(unittest.TestCase):
+    def test_every_source_has_extensions(self):
+        for system in rs.SOURCES:
+            self.assertTrue(rs.SYSTEM_EXTS.get(system), system)
+
+    def test_new_systems_are_installable(self):
+        for system in ("segacd", "sega32x", "atari5200", "atari7800", "lynx",
+                       "jaguar", "atarist", "c64", "msx1", "msx2", "pcengine",
+                       "virtualboy", "wswan", "wswanc", "colecovision",
+                       "intellivision"):
+            self.assertIn(system, rs.SOURCES)
+            self.assertTrue(rs.SYSTEM_EXTS.get(system), system)
+
+    def test_seven_z_systems_have_sources_and_extensions(self):
+        for system in rs.SEVEN_Z_SYSTEMS:
+            self.assertIn(system, rs.SOURCES)
+            self.assertTrue(rs.SYSTEM_EXTS.get(system), system)
+
 
 class EventTests(unittest.TestCase):
     """Regression tests for the queue payloads (the device found one the hard way)."""
@@ -410,6 +826,14 @@ class SourceTests(unittest.TestCase):
             self.assertEqual(src.items("psx"), ["my-psx-set"])
             self.assertEqual(src.items("snes"), ["one-item"])
             self.assertEqual(src.items("atari2600"), ["a", "b"])
+
+    def test_find_uses_alternate_titles(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            meta = {"files": [{"name": "Puzzle Boy II (Japan).zip", "size": "1024"}]}
+            src = rs.ArchiveSource(tmp, FakeHttp(meta), lambda m: None)
+            self.assertIsNone(src.find("gb", "A-mazing Tater"))
+            found = src.find("gb", "A-mazing Tater", alternates=["Puzzle Boy II"])
+            self.assertEqual(found["name"], "Puzzle Boy II (Japan).zip")
 
 
 if __name__ == "__main__":
