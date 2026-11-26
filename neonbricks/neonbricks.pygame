@@ -1,0 +1,1304 @@
+#!/usr/bin/env python3
+"""
+Neon Bricks - a brick-breaking arcade game for 640x480 Linux handhelds.
+
+Built for the Anbernic RG35XX-2024 running Knulli (installed as a game of
+Knulli's "Pygame" system), but runs anywhere pygame 2 is available
+(use --windowed on a desktop).
+
+Controls                     handheld            keyboard
+  move paddle                D-pad / stick       arrow keys
+  move faster                hold L1 / R1        hold Shift
+  launch ball / fire laser   A                   Space / Z
+  pause / menu               Start               Enter / Esc
+  quit immediately           Select + Start      Backspace + Enter
+
+Command line:
+  --windowed            run in a window instead of fullscreen
+  --headless            no video/audio output (for testing)
+  --autoplay            the computer plays (for testing / demo)
+  --frames N            stop after N frames (fixed 60 fps timestep)
+  --screenshot FILE     render a gameplay frame to FILE and exit
+"""
+import array
+import json
+import math
+import os
+import random
+import sys
+
+import pygame
+
+W, H = 640, 480
+FPS = 60
+HERE = os.path.dirname(os.path.abspath(__file__))
+SAVE_PATH = os.path.join(HERE, "save.json")
+
+# ---------------------------------------------------------------- layout ---
+FIELD_L, FIELD_R, FIELD_T = 10, W - 10, 42
+COLS = 13
+BRICK_W, BRICK_H, GAP = 44, 18, 2
+CELL_W, CELL_H = BRICK_W + GAP, BRICK_H + GAP
+BRICK_X0 = FIELD_L + ((FIELD_R - FIELD_L) - COLS * CELL_W + GAP) // 2
+BRICK_Y0 = FIELD_T + 34
+
+PADDLE_Y, PADDLE_H = 438, 12
+PADDLE_W, PADDLE_W_WIDE = 84, 128
+PADDLE_SPEED = 440
+BALL_R = 5
+MAX_BALLS = 8
+GLOW_PAD = 8
+
+# ---------------------------------------------------------------- colors ---
+C_BG_TOP = (6, 4, 20)
+C_BG_BOT = (24, 6, 42)
+C_GRID = (30, 16, 62)
+C_FRAME = (150, 60, 255)
+C_TEXT = (230, 235, 255)
+C_DIM = (130, 120, 175)
+C_CYAN = (0, 220, 255)
+C_PINK = (255, 60, 210)
+C_GOLD = (255, 185, 40)
+HP_COLORS = {1: C_CYAN, 2: C_PINK, 3: C_GOLD}
+C_STEEL = (150, 165, 190)
+C_BOMB = (255, 80, 40)
+C_BALL = (210, 250, 255)
+
+# key: (label, color, duration in seconds (0 = instant), drop weight, name)
+POWERUPS = {
+    "wide":  ("W", (0, 230, 255), 20, 5, "WIDE"),
+    "multi": ("M", (255, 230, 60), 0, 4, "MULTI BALL"),
+    "laser": ("L", (255, 70, 90), 15, 3, "LASER"),
+    "catch": ("C", (90, 255, 120), 20, 3, "CATCH"),
+    "slow":  ("S", (110, 140, 255), 15, 3, "SLOW"),
+    "life":  ("+", (255, 120, 220), 0, 1, "EXTRA LIFE"),
+}
+DROP_CHANCE = 0.13
+EXTRA_LIFE_EVERY = 10000
+
+# ---------------------------------------------------------------- levels ---
+# 13 columns.  . empty   1-3 hit points   # steel (unbreakable)   * explosive
+LEVELS = [
+    ("Horizon", [
+        "3333333333333",
+        "2222222222222",
+        "2222222222222",
+        "1111111111111",
+        "1111111111111",
+    ]),
+    ("Diamond", [
+        "......1......",
+        ".....121.....",
+        "....12321....",
+        "...1232321...",
+        "..123*3*321..",
+        "...1232321...",
+        "....12321....",
+        ".....121.....",
+        "......1......",
+    ]),
+    ("Columns", [
+        "3.3.3.3.3.3.3",
+        "2.2.2.2.2.2.2",
+        "2.2.2.2.2.2.2",
+        "1.1.1.1.1.1.1",
+        "1.1.1.1.1.1.1",
+        "*.*.*.*.*.*.*",
+    ]),
+    ("Fortress", [
+        "#.#.#.#.#.#.#",
+        "3333333333333",
+        "#22222222222#",
+        "#2.........2#",
+        "#2..1*1*1..2#",
+        "#2.........2#",
+        "#22222222222#",
+    ]),
+    ("Chevron", [
+        "2...........2",
+        "32.........23",
+        "132.......231",
+        ".132.....231.",
+        "..132...231..",
+        "...132*231...",
+        "....13*31....",
+        ".....1#1.....",
+    ]),
+    ("Checker", [
+        "3.3.3.3.3.3.3",
+        ".2.2.2.2.2.2.",
+        "3.3.3.3.3.3.3",
+        ".2.2.*.*.2.2.",
+        "3.3.3.3.3.3.3",
+        ".2.2.2.2.2.2.",
+        "1.1.1.1.1.1.1",
+    ]),
+    ("Vault", [
+        "2222222222222",
+        "#3#3#3#3#3#3#",
+        "1111111111111",
+        "..#########..",
+        "..*3333333*..",
+        "..#########..",
+    ]),
+    ("Core", [
+        "1111111111111",
+        "1222222222221",
+        "1233333333321",
+        "123###.###321",
+        "123#*****#321",
+        "123#######321",
+        "1233333333321",
+        "1222222222221",
+        "1111111111111",
+    ]),
+]
+GEN_NAMES = ["Nebula", "Pulse", "Prism", "Static", "Ion Storm", "Afterglow",
+             "Overdrive", "Flux", "Quasar", "Voltage", "Spectrum", "Zenith"]
+
+
+def reachable_mask(rows):
+    """Cells the ball can reach (orthogonally, through non-steel cells) from
+    the open space around the brick grid. Used to reject unclearable layouts."""
+    nr = len(rows)
+    seen = [[False] * COLS for _ in range(nr)]
+    stack = []
+    for r in range(nr):
+        for c in range(COLS):
+            if rows[r][c] != "#" and (r in (0, nr - 1) or c in (0, COLS - 1)):
+                stack.append((r, c))
+    while stack:
+        r, c = stack.pop()
+        if not (0 <= r < nr and 0 <= c < COLS) or seen[r][c] or rows[r][c] == "#":
+            continue
+        seen[r][c] = True
+        stack.extend(((r + 1, c), (r - 1, c), (r, c + 1), (r, c - 1)))
+    return seen
+
+
+def generate_level(n):
+    rnd = random.Random(n * 7919)
+    nrows = min(6 + n // 3, 10)
+    tough = min((n - 8) * 0.08, 0.6)
+    weights = [("." , 0.22), ("1", 0.40 - tough * 0.4), ("2", 0.22 + tough * 0.2),
+               ("3", 0.08 + tough * 0.3), ("*", 0.05), ("#", 0.04)]
+    rows = []
+    for _ in range(nrows):
+        half = [rnd.choices([w[0] for w in weights], [w[1] for w in weights])[0]
+                for _ in range(COLS // 2 + 1)]
+        rows.append("".join(half + half[-2::-1]))
+    seen = reachable_mask(rows)
+    rows = ["".join(ch if (ch == "#" or seen[r][c]) else "."
+                    for c, ch in enumerate(row)) for r, row in enumerate(rows)]
+    if sum(ch in "123*" for row in rows for ch in row) < 20:
+        rows.append("1111111111111")
+    return rnd.choice(GEN_NAMES), rows
+
+
+def level_data(n):
+    return LEVELS[n - 1] if n <= len(LEVELS) else generate_level(n)
+
+
+# ---------------------------------------------------------------- helpers ---
+def clamp(v, lo, hi):
+    return lo if v < lo else hi if v > hi else v
+
+
+def scale(col, f):
+    return tuple(clamp(int(c * f), 0, 255) for c in col)
+
+
+def mix(a, b, t):
+    return tuple(int(a[i] + (b[i] - a[i]) * t) for i in range(3))
+
+
+def surface(w, h):
+    """A plain surface, converted to the display format when a display exists."""
+    s = pygame.Surface((w, h))
+    return s.convert() if pygame.display.get_surface() else s
+
+
+def load_hiscore():
+    try:
+        with open(SAVE_PATH) as f:
+            return int(json.load(f).get("hiscore", 0))
+    except (OSError, ValueError, AttributeError):
+        return 0
+
+
+def save_hiscore(v):
+    try:
+        with open(SAVE_PATH, "w") as f:
+            json.dump({"hiscore": v}, f)
+    except OSError:
+        pass
+
+
+# ---------------------------------------------------------------- input ----
+# Joystick button ids of the Anbernic RG35XX controller (from Knulli's es_input.cfg).
+JOY_BUTTONS = {3: "a", 4: "b", 5: "y", 6: "x", 7: "l1", 8: "r1",
+               9: "select", 10: "start", 11: "menu", 13: "l2", 14: "r2"}
+KEYS = {
+    pygame.K_LEFT: "left", pygame.K_RIGHT: "right", pygame.K_UP: "up", pygame.K_DOWN: "down",
+    pygame.K_SPACE: "a", pygame.K_z: "a", pygame.K_x: "b",
+    pygame.K_RETURN: "start", pygame.K_ESCAPE: "start", pygame.K_BACKSPACE: "select",
+    pygame.K_LSHIFT: "r1", pygame.K_RSHIFT: "r1",
+}
+DEADZONE = 0.35
+
+
+class Input:
+    def __init__(self):
+        self.held = set()
+        self.pressed = set()
+        self.axis_x = 0.0
+        self.quit = False
+        self.joys = {}
+        pygame.joystick.init()
+        for i in range(pygame.joystick.get_count()):
+            self._open(i)
+
+    def _open(self, index):
+        try:
+            j = pygame.joystick.Joystick(index)
+            self.joys[j.get_instance_id()] = j
+        except pygame.error:
+            pass
+
+    def _set(self, name, on):
+        if on:
+            if name not in self.held:
+                self.pressed.add(name)
+            self.held.add(name)
+        else:
+            self.held.discard(name)
+
+    def poll(self):
+        self.pressed.clear()
+        if not pygame.display.get_init():
+            return
+        for e in pygame.event.get():
+            t = e.type
+            if t == pygame.QUIT:
+                self.quit = True
+            elif t in (pygame.KEYDOWN, pygame.KEYUP):
+                # Knulli's exit hotkey (Function + Start) sends Alt+F4
+                if t == pygame.KEYDOWN and e.key == pygame.K_F4 and e.mod & pygame.KMOD_ALT:
+                    self.quit = True
+                # Knulli's Pygame system also mirrors every pad button as a key press
+                # (Select -> Space, Start -> Enter, ...). With a controller connected we
+                # read it directly and ignore the keyboard, so presses don't count twice.
+                name = None if self.joys else KEYS.get(e.key)
+                if name:
+                    self._set(name, t == pygame.KEYDOWN)
+            elif t in (pygame.JOYBUTTONDOWN, pygame.JOYBUTTONUP):
+                name = JOY_BUTTONS.get(e.button)
+                if name:
+                    self._set(name, t == pygame.JOYBUTTONDOWN)
+            elif t == pygame.JOYHATMOTION:
+                x, y = e.value
+                self._set("left", x < 0)
+                self._set("right", x > 0)
+                self._set("up", y > 0)
+                self._set("down", y < 0)
+            elif t == pygame.JOYAXISMOTION:
+                v = e.value
+                if e.axis == 0:
+                    self.axis_x = v if abs(v) > DEADZONE else 0.0
+                    self._set("stick_left", v < -0.6)
+                    self._set("stick_right", v > 0.6)
+                elif e.axis == 1:
+                    self._set("stick_up", v < -0.6)
+                    self._set("stick_down", v > 0.6)
+            elif t == pygame.JOYDEVICEADDED:
+                self._open(e.device_index)
+            elif t == pygame.JOYDEVICEREMOVED:
+                self.joys.pop(e.instance_id, None)
+
+    def down(self, *names):
+        return any(n in self.held for n in names)
+
+    def hit(self, *names):
+        return any(n in self.pressed for n in names)
+
+    def menu_up(self):
+        return self.hit("up", "stick_up")
+
+    def menu_down(self):
+        return self.hit("down", "stick_down")
+
+    def quit_combo(self):
+        return ((self.down("select", "menu") and self.hit("start"))
+                or (self.down("start") and self.hit("select", "menu")))
+
+
+# ---------------------------------------------------------------- sound ----
+class Sounds:
+    """Tiny synthesizer: all effects are generated at startup, no asset files."""
+
+    def __init__(self, enabled=True):
+        self.sounds = {}
+        if not enabled:
+            return
+        try:
+            if not pygame.mixer.get_init():
+                pygame.mixer.init(22050, -16, 1, 512)
+            self.rate, size, self.channels = pygame.mixer.get_init()
+            if size != -16:
+                return
+            pygame.mixer.set_num_channels(16)
+        except pygame.error:
+            return
+        sq, tri, sine, noise = "square", "tri", "sine", "noise"
+        self._add("paddle", [(300, 420, 0.07, sq)], 0.22)
+        self._add("wall", [(240, 200, 0.035, tri)], 0.30)
+        self._add("steel", [(1100, 900, 0.09, sq)], 0.15)
+        self._add("hit", [(420, 380, 0.06, sq)], 0.18)
+        self._add("launch", [(500, 800, 0.06, tri)], 0.30)
+        self._add("laser", [(1400, 500, 0.08, sq)], 0.10)
+        self._add("boom", [(0, 0, 0.35, noise)], 0.45)
+        self._add("lose", [(440, 90, 0.6, tri)], 0.45)
+        self._add("power", [(523, 523, 0.06, sq), (659, 659, 0.06, sq), (784, 784, 0.10, sq)], 0.16)
+        self._add("life", [(784, 784, 0.07, sq), (988, 988, 0.07, sq), (1319, 1319, 0.14, sq)], 0.16)
+        self._add("clear", [(523, 523, 0.10, tri), (659, 659, 0.10, tri),
+                            (784, 784, 0.10, tri), (1047, 1047, 0.30, tri)], 0.40)
+        self._add("over", [(392, 392, 0.2, tri), (330, 330, 0.2, tri), (262, 200, 0.5, tri)], 0.40)
+        self._add("menu", [(660, 660, 0.03, sq)], 0.12)
+        # rising pentatonic notes for brick combos
+        for i, f in enumerate((523, 587, 659, 784, 880, 1047, 1175, 1319)):
+            self._add(f"brick{i}", [(f, f * 0.98, 0.08, sq)], 0.18)
+
+    def _add(self, name, parts, vol):
+        rate = self.rate
+        buf = array.array("h")
+        for f0, f1, dur, wave in parts:
+            n = int(rate * dur)
+            phase = 0.0
+            for i in range(n):
+                t = i / n
+                phase += (f0 + (f1 - f0) * t) / rate
+                p = phase % 1.0
+                if wave == "square":
+                    v = 1.0 if p < 0.5 else -1.0
+                elif wave == "tri":
+                    v = 4.0 * abs(p - 0.5) - 1.0
+                elif wave == "noise":
+                    v = random.uniform(-1.0, 1.0)
+                else:
+                    v = math.sin(6.283185 * p)
+                env = min(1.0, i / (rate * 0.004)) * (1.0 - t) ** 1.6
+                s = int(v * env * vol * 32767)
+                buf.extend([s] * self.channels)
+        self.sounds[name] = pygame.mixer.Sound(buffer=buf.tobytes())
+
+    def play(self, name):
+        s = self.sounds.get(name)
+        if s:
+            s.play()
+
+
+# ---------------------------------------------------------------- entities -
+class Brick:
+    __slots__ = ("col", "row", "rect", "hp", "maxhp", "kind")
+
+    def __init__(self, col, row, ch):
+        self.col, self.row = col, row
+        self.rect = pygame.Rect(BRICK_X0 + col * CELL_W, BRICK_Y0 + row * CELL_H, BRICK_W, BRICK_H)
+        if ch == "#":
+            self.kind, self.hp = "steel", 1
+        elif ch == "*":
+            self.kind, self.hp = "bomb", 1
+        else:
+            self.kind, self.hp = "normal", int(ch)
+        self.maxhp = self.hp
+
+
+class Ball:
+    __slots__ = ("x", "y", "vx", "vy", "speed", "stuck", "caught", "stuck_off", "stuck_t", "trail")
+
+    def __init__(self, x, y, speed):
+        self.x, self.y = x, y
+        self.vx, self.vy = 0.0, -speed
+        self.speed = speed
+        self.stuck = True
+        self.caught = False  # True when held by the Catch power-up (auto-releases)
+        self.stuck_off = 0.0
+        self.stuck_t = 0.0
+        self.trail = []
+
+    def set_angle(self, a, speed=None):
+        s = speed or math.hypot(self.vx, self.vy) or self.speed
+        self.vx, self.vy = s * math.sin(a), -s * math.cos(a)
+
+    def angle(self):
+        return math.atan2(self.vx, -self.vy)
+
+
+# ---------------------------------------------------------------- game -----
+class Game:
+    def __init__(self, screen, autoplay=False, sound=True):
+        self.screen = screen
+        self.frame = surface(W, H)
+        self.clock = pygame.time.Clock()
+        self.input = Input()
+        self.snd = Sounds(sound)
+        self.autoplay = autoplay
+        self.glow_cache = {}
+        self.text_cache = {}
+        self.fonts = {}
+        self.bg = self.make_background()
+        self.dim = pygame.Surface((W, H), pygame.SRCALPHA)
+        self.dim.fill((0, 0, 8, 170))
+        self.ball_glow = self.make_ball_glow()
+        self.paddle_glow = self.glow(PADDLE_W, PADDLE_H, C_CYAN, strength=0.7)
+        self.title_layer = self.make_title_layer()
+        self.hiscore = load_hiscore()
+        self.running = True
+        self.t = 0.0
+        self.shake = 0.0
+        self.state = "title"
+        self.menu_idx = 0
+        self.state_t = 0.0
+        self.particles = []
+        self.floaters = []
+        self.new_game()
+        self.state = "title"
+
+    # ---------------------------------------------------------- resources
+    def font(self, size):
+        f = self.fonts.get(size)
+        if f is None:
+            path = "/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf"
+            try:
+                f = pygame.font.Font(path, size) if os.path.exists(path) else pygame.font.Font(None, int(size * 1.35))
+            except (OSError, pygame.error):
+                f = pygame.font.Font(None, int(size * 1.35))
+            self.fonts[size] = f
+        return f
+
+    def text(self, s, size, color, glow=False):
+        key = (s, size, color, glow)
+        cached = self.text_cache.get(key)
+        if cached is None:
+            base = self.font(size).render(s, True, color)
+            g = None
+            if glow:
+                pad = max(6, size // 3)
+                gs = surface(base.get_width() + pad * 2, base.get_height() + pad * 2)
+                gs.fill((0, 0, 0))
+                gs.blit(self.font(size).render(s, True, scale(color, 0.9)), (pad, pad))
+                small = pygame.transform.smoothscale(gs, (max(1, gs.get_width() // 5), max(1, gs.get_height() // 5)))
+                g = (pygame.transform.smoothscale(small, gs.get_size()), pad)
+            cached = (base, g)
+            if len(self.text_cache) > 400:
+                self.text_cache.clear()
+            self.text_cache[key] = cached
+        return cached
+
+    def draw_text(self, surf, s, size, color, pos, anchor="center", glow=False):
+        base, g = self.text(s, size, color, glow)
+        r = base.get_rect(**{anchor: pos})
+        if g:
+            gs, pad = g
+            surf.blit(gs, (r.x - pad, r.y - pad), special_flags=pygame.BLEND_ADD)
+            surf.blit(gs, (r.x - pad, r.y - pad), special_flags=pygame.BLEND_ADD)
+        surf.blit(base, r)
+        return r
+
+    def glow(self, w, h, col, pad=GLOW_PAD, strength=0.55):
+        key = (w, h, col, pad, strength)
+        g = self.glow_cache.get(key)
+        if g is None:
+            s = surface(w + 2 * pad, h + 2 * pad)
+            s.fill((0, 0, 0))
+            pygame.draw.rect(s, scale(col, strength), (pad, pad, w, h), border_radius=4)
+            small = pygame.transform.smoothscale(s, (max(1, s.get_width() // 5), max(1, s.get_height() // 5)))
+            g = pygame.transform.smoothscale(small, s.get_size())
+            self.glow_cache[key] = g
+        return g
+
+    def make_ball_glow(self):
+        size = (BALL_R + 10) * 2
+        s = surface(size, size)
+        s.fill((0, 0, 0))
+        pygame.draw.circle(s, (90, 170, 200), (size // 2, size // 2), BALL_R + 3)
+        small = pygame.transform.smoothscale(s, (size // 4, size // 4))
+        return pygame.transform.smoothscale(small, (size, size))
+
+    def make_background(self):
+        bg = surface(W, H)
+        for y in range(H):
+            pygame.draw.line(bg, mix(C_BG_TOP, C_BG_BOT, y / H), (0, y), (W, y))
+        for x in range(FIELD_L + 20, FIELD_R, 40):
+            pygame.draw.line(bg, C_GRID, (x, FIELD_T), (x, H))
+        for y in range(FIELD_T + 20, H, 40):
+            pygame.draw.line(bg, C_GRID, (FIELD_L, y), (FIELD_R, y))
+        # neon frame
+        frame_pts = [(FIELD_L - 2, H), (FIELD_L - 2, FIELD_T - 2), (FIELD_R + 1, FIELD_T - 2), (FIELD_R + 1, H)]
+        glow = surface(W, H)
+        glow.fill((0, 0, 0))
+        pygame.draw.lines(glow, scale(C_FRAME, 0.8), False, frame_pts, 6)
+        small = pygame.transform.smoothscale(glow, (W // 6, H // 6))
+        bg.blit(pygame.transform.smoothscale(small, (W, H)), (0, 0), special_flags=pygame.BLEND_ADD)
+        pygame.draw.lines(bg, C_FRAME, False, frame_pts, 2)
+        return bg
+
+    def make_title_layer(self):
+        layer = self.bg.copy()
+        rnd = random.Random(5)
+        for row in range(3):
+            for col in range(COLS):
+                if rnd.random() < 0.75:
+                    r = pygame.Rect(BRICK_X0 + col * CELL_W, 300 + row * CELL_H, BRICK_W, BRICK_H)
+                    self.draw_neon_rect(layer, r, HP_COLORS[3 - row])
+        return layer
+
+    def draw_neon_rect(self, surf, rect, col, radius=3):
+        surf.blit(self.glow(rect.w, rect.h, col), (rect.x - GLOW_PAD, rect.y - GLOW_PAD),
+                  special_flags=pygame.BLEND_ADD)
+        pygame.draw.rect(surf, scale(col, 0.28), rect, border_radius=radius)
+        pygame.draw.rect(surf, col, rect, 2, border_radius=radius)
+        pygame.draw.line(surf, mix(col, (255, 255, 255), 0.6), (rect.x + 4, rect.y + 3), (rect.right - 5, rect.y + 3))
+
+    # ---------------------------------------------------------- game setup
+    def new_game(self):
+        self.score = 0
+        self.lives = 3
+        self.level = 1
+        self.next_life = EXTRA_LIFE_EVERY
+        self.new_hi = False
+        self.load_level(1)
+        self.state = "play"
+
+    def load_level(self, n):
+        self.level = n
+        self.level_name, rows = level_data(n)
+        self.rows = len(rows)
+        self.grid = [[None] * COLS for _ in range(self.rows)]
+        self.breakable = 0
+        for r, line in enumerate(rows):
+            for c, ch in enumerate(line):
+                if ch != ".":
+                    b = Brick(c, r, ch)
+                    self.grid[r][c] = b
+                    if b.kind != "steel":
+                        self.breakable += 1
+        self.base_speed = min(270 + 15 * (n - 1), 480)
+        self.max_speed = self.base_speed * 1.4
+        self.layer_dirty = True
+        self.banner_t = 2.0
+        self.reset_round()
+        self.px = (FIELD_L + FIELD_R) / 2
+        self.pw = PADDLE_W
+
+    def reset_round(self):
+        self.effects = {}
+        self.powerups = []
+        self.bolts = []
+        self.laser_cd = 0.0
+        self.combo = 0
+        self.pvel = 0.0
+        if not hasattr(self, "px"):
+            self.px, self.pw = (FIELD_L + FIELD_R) / 2, PADDLE_W
+        b = Ball(self.px, PADDLE_Y - BALL_R, self.base_speed)
+        b.stuck_off = 0.0
+        self.balls = [b]
+        self.auto_off = 0.0
+
+    # ---------------------------------------------------------- main loop
+    def run(self, max_frames=0):
+        frames = 0
+        while self.running:
+            if max_frames:
+                dt = 1 / FPS
+            else:
+                dt = min(self.clock.tick(FPS) / 1000.0, 1 / 30)
+            self.input.poll()
+            if self.input.quit or self.input.quit_combo():
+                break
+            self.update(dt)
+            self.draw()
+            if pygame.display.get_surface():
+                pygame.display.flip()
+            frames += 1
+            if max_frames and frames >= max_frames:
+                break
+        return frames
+
+    def update(self, dt):
+        self.t += dt
+        self.state_t += dt
+        self.shake = max(0.0, self.shake - dt)
+        self.update_fx(dt)
+        getattr(self, "update_" + self.state)(dt)
+
+    def set_state(self, s):
+        self.state = s
+        self.state_t = 0.0
+        self.menu_idx = 0
+
+    def run_menu(self, items):
+        inp = self.input
+        if inp.menu_up():
+            self.menu_idx = (self.menu_idx - 1) % len(items)
+            self.snd.play("menu")
+        if inp.menu_down():
+            self.menu_idx = (self.menu_idx + 1) % len(items)
+            self.snd.play("menu")
+        if inp.hit("a"):
+            self.snd.play("launch")
+            return items[self.menu_idx]
+        return None
+
+    # ---------------------------------------------------------- states
+    def update_title(self, dt):
+        choice = self.run_menu(["START", "EXIT"])
+        if self.autoplay and self.state_t > 0.5:
+            choice = "START"
+        if choice == "START" or (self.input.hit("start") and self.state_t > 0.2):
+            self.new_game()
+            self.set_state("play")
+        elif choice == "EXIT":
+            self.running = False
+
+    def update_pause(self, dt):
+        choice = self.run_menu(["RESUME", "QUIT TO TITLE", "EXIT GAME"])
+        if choice == "RESUME" or self.input.hit("start", "b"):
+            self.set_state("play")
+        elif choice == "QUIT TO TITLE":
+            self.check_hiscore()
+            self.set_state("title")
+        elif choice == "EXIT GAME":
+            self.check_hiscore()
+            self.running = False
+
+    def update_clear(self, dt):
+        if self.state_t > 2.4 or (self.state_t > 0.8 and self.input.hit("a", "start")):
+            self.load_level(self.level + 1)
+            self.set_state("play")
+
+    def update_over(self, dt):
+        if self.state_t > 1.0 and (self.input.hit("a", "start") or (self.autoplay and self.state_t > 2)):
+            self.set_state("title")
+
+    def check_hiscore(self):
+        if self.score > self.hiscore:
+            self.hiscore = self.score
+            self.new_hi = True
+            save_hiscore(self.score)
+
+    def update_play(self, dt):
+        inp = self.input
+        if inp.hit("start"):
+            self.set_state("pause")
+            return
+        self.banner_t = max(0.0, self.banner_t - dt)
+
+        for k in list(self.effects):
+            self.effects[k] -= dt
+            if self.effects[k] <= 0:
+                del self.effects[k]
+        target_w = PADDLE_W_WIDE if "wide" in self.effects else PADDLE_W
+        self.pw += (target_w - self.pw) * min(1.0, dt * 10)
+
+        # paddle movement
+        move = inp.axis_x
+        if inp.down("left"):
+            move = -1.0
+        if inp.down("right"):
+            move = 1.0
+        if self.autoplay:
+            move = self.autoplay_move()
+        speed = PADDLE_SPEED * (1.6 if inp.down("l1", "r1") else 1.0)
+        old = self.px
+        half = self.pw / 2
+        self.px = clamp(self.px + move * speed * dt, FIELD_L + half, FIELD_R - half)
+        self.pvel = (self.px - old) / dt if dt else 0.0
+
+        # actions
+        fire = inp.hit("a") or (self.autoplay and any(b.stuck and b.stuck_t > 0.4 for b in self.balls))
+        self.laser_cd -= dt
+        if fire:
+            launched = False
+            for b in self.balls:
+                if b.stuck:
+                    self.launch(b)
+                    launched = True
+            if not launched and "laser" in self.effects and self.laser_cd <= 0:
+                self.fire_laser()
+        if self.autoplay and "laser" in self.effects and self.laser_cd <= 0:
+            self.fire_laser()
+
+        # balls
+        alive = []
+        for b in self.balls:
+            if b.stuck:
+                b.stuck_t += dt
+                # caught balls auto-release after 3 s; the serve ball waits for the player
+                if b.caught and (b.stuck_t > 3.0 or "catch" not in self.effects):
+                    self.launch(b)
+                b.x = clamp(self.px + b.stuck_off, FIELD_L + BALL_R, FIELD_R - BALL_R)
+                b.y = PADDLE_Y - BALL_R - 0.5
+                alive.append(b)
+            elif self.update_ball(b, dt):
+                alive.append(b)
+            if self.state != "play":
+                return
+        self.balls = alive
+        if not self.balls:
+            self.lose_life()
+            return
+
+        self.update_powerups(dt)
+        self.update_bolts(dt)
+        if self.breakable <= 0:
+            self.level_clear()
+
+    def autoplay_move(self):
+        falling = [b for b in self.balls if not b.stuck and b.vy > 0]
+        if falling:
+            b = max(falling, key=lambda b: b.y)
+            target = b.x + self.auto_off
+        elif self.powerups:
+            target = max(self.powerups, key=lambda p: p[1])[0]
+        else:
+            target = self.balls[0].x if self.balls else self.px
+        return clamp((target - self.px) / 12.0, -1.0, 1.0)
+
+    # ---------------------------------------------------------- ball logic
+    def launch(self, b):
+        rel = clamp(b.stuck_off / (self.pw / 2), -1.0, 1.0)
+        a = math.radians(rel * 55 + random.uniform(-10, 10) + clamp(self.pvel / 40, -12, 12))
+        b.stuck = b.caught = False
+        b.set_angle(a, b.speed)
+        self.snd.play("launch")
+
+    def slow_factor(self):
+        return 0.7 if "slow" in self.effects else 1.0
+
+    def update_ball(self, b, dt):
+        spd = b.speed * self.slow_factor()
+        mag = math.hypot(b.vx, b.vy) or 1.0
+        b.vx, b.vy = b.vx / mag * spd, b.vy / mag * spd
+        b.trail.append((b.x, b.y))
+        if len(b.trail) > 6:
+            b.trail.pop(0)
+        steps = int(spd * dt / 4) + 1
+        sdt = dt / steps
+        r = BALL_R
+        for _ in range(steps):
+            b.x += b.vx * sdt
+            b.y += b.vy * sdt
+            if b.x - r < FIELD_L:
+                b.x, b.vx = FIELD_L + r, abs(b.vx)
+                self.snd.play("wall")
+            elif b.x + r > FIELD_R:
+                b.x, b.vx = FIELD_R - r, -abs(b.vx)
+                self.snd.play("wall")
+            if b.y - r < FIELD_T:
+                b.y, b.vy = FIELD_T + r, abs(b.vy)
+                self.snd.play("wall")
+            if b.y - r > H:
+                return False
+            if self.paddle_collide(b):
+                if b.stuck:
+                    return True
+            self.brick_collide(b)
+            if self.state != "play":
+                return True
+            self.fix_angle(b)
+        return True
+
+    def fix_angle(self, b):
+        s = math.hypot(b.vx, b.vy)
+        if abs(b.vy) < 0.26 * s:
+            b.vy = math.copysign(0.26 * s, b.vy if b.vy else -1.0)
+            b.vx = math.copysign(math.sqrt(max(0.0, s * s - b.vy * b.vy)), b.vx)
+
+    def paddle_collide(self, b):
+        r = BALL_R
+        half = self.pw / 2
+        if b.vy <= 0 or not (PADDLE_Y - r <= b.y <= PADDLE_Y + PADDLE_H + r):
+            return False
+        if not (self.px - half - r <= b.x <= self.px + half + r):
+            return False
+        if b.y <= PADDLE_Y + PADDLE_H * 0.5:
+            rel = clamp((b.x - self.px) / half, -1.0, 1.0)
+            b.speed = min(b.speed + 4, self.max_speed)
+            b.set_angle(math.radians(rel * 60))
+            b.y = PADDLE_Y - r
+            self.combo = 0
+            self.auto_off = random.uniform(-half * 0.7, half * 0.7)
+            self.snd.play("paddle")
+            if "catch" in self.effects:
+                b.stuck = b.caught = True
+                b.stuck_off = b.x - self.px
+                b.stuck_t = 0.0
+            return True
+        b.vx = math.copysign(abs(b.vx) + 30, b.x - self.px)
+        return False
+
+    def brick_collide(self, b):
+        r = BALL_R
+        c0 = max(int((b.x - r - BRICK_X0) // CELL_W), 0)
+        c1 = min(int((b.x + r - BRICK_X0) // CELL_W), COLS - 1)
+        r0 = max(int((b.y - r - BRICK_Y0) // CELL_H), 0)
+        r1 = min(int((b.y + r - BRICK_Y0) // CELL_H), self.rows - 1)
+        best, best_pen = None, -1.0
+        for row in range(r0, r1 + 1):
+            line = self.grid[row]
+            for col in range(c0, c1 + 1):
+                br = line[col]
+                if br is None:
+                    continue
+                rc = br.rect
+                cx = clamp(b.x, rc.left, rc.right)
+                cy = clamp(b.y, rc.top, rc.bottom)
+                dx, dy = b.x - cx, b.y - cy
+                d2 = dx * dx + dy * dy
+                if d2 < r * r:
+                    pen = r - math.sqrt(d2)
+                    if pen > best_pen:
+                        best, best_pen = (br, dx, dy), pen
+        if best is None:
+            return
+        br, dx, dy = best
+        rc = br.rect
+        if dx == 0 and dy == 0:
+            # center inside the brick: push out the way we came in
+            if b.vy > 0:
+                b.y, b.vy = rc.top - r, -abs(b.vy)
+            else:
+                b.y, b.vy = rc.bottom + r, abs(b.vy)
+        elif abs(dx) > abs(dy):
+            if dx > 0:
+                b.x, b.vx = rc.right + r, abs(b.vx)
+            else:
+                b.x, b.vx = rc.left - r, -abs(b.vx)
+        else:
+            if dy > 0:
+                b.y, b.vy = rc.bottom + r, abs(b.vy)
+            else:
+                b.y, b.vy = rc.top - r, -abs(b.vy)
+        if br.kind != "steel":
+            b.speed = min(b.speed + 1.5, self.max_speed)
+        self.hit_brick(br)
+
+    # ---------------------------------------------------------- bricks
+    def multiplier(self):
+        return 1 + min(self.combo // 5, 4)
+
+    def add_score(self, pts):
+        self.score += int(pts)
+        while self.score >= self.next_life:
+            self.next_life += EXTRA_LIFE_EVERY
+            self.lives += 1
+            self.snd.play("life")
+            self.float_text("1UP", self.px, PADDLE_Y - 30, (255, 120, 220))
+
+    def hit_brick(self, br):
+        if br.kind == "steel":
+            self.snd.play("steel")
+            self.burst(br.rect.centerx, br.rect.centery, C_STEEL, 4)
+            return
+        self.combo += 1
+        br.hp -= 1
+        if br.hp <= 0:
+            self.destroy(br)
+        else:
+            self.add_score(10 * self.multiplier())
+            self.snd.play("hit")
+            self.burst(br.rect.centerx, br.rect.centery, HP_COLORS[min(br.hp + 1, 3)], 5)
+            self.layer_dirty = True
+        m = self.multiplier()
+        if m > 1 and self.combo % 5 == 0:
+            self.float_text(f"COMBO x{m}", br.rect.centerx, br.rect.y, C_GOLD)
+
+    def destroy(self, first):
+        queue = [first]
+        booms = 0
+        while queue:
+            br = queue.pop()
+            if self.grid[br.row][br.col] is not br:
+                continue
+            self.grid[br.row][br.col] = None
+            self.breakable -= 1
+            cx, cy = br.rect.center
+            if br.kind == "bomb":
+                booms += 1
+                self.add_score(40 * self.multiplier())
+                self.burst(cx, cy, C_BOMB, 22, speed=260)
+                self.burst(cx, cy, C_GOLD, 10, speed=180)
+                for dr in (-1, 0, 1):
+                    for dc in (-1, 0, 1):
+                        r, c = br.row + dr, br.col + dc
+                        if 0 <= r < self.rows and 0 <= c < COLS:
+                            n = self.grid[r][c]
+                            if n is not None and n.kind != "steel":
+                                queue.append(n)
+            else:
+                self.add_score(25 * br.maxhp * self.multiplier())
+                self.burst(cx, cy, HP_COLORS[min(br.maxhp, 3)], 12)
+            self.maybe_drop(cx, cy)
+        if booms:
+            self.snd.play("boom")
+            self.shake = max(self.shake, 0.25)
+        else:
+            self.snd.play(f"brick{min(self.combo - 1, 7)}")
+        self.layer_dirty = True
+
+    def maybe_drop(self, x, y):
+        if random.random() > DROP_CHANCE or len(self.powerups) >= 3:
+            return
+        kinds = [k for k in POWERUPS if k != "life" or self.lives < 5]
+        kind = random.choices(kinds, [POWERUPS[k][3] for k in kinds])[0]
+        self.powerups.append([x, y, kind])
+
+    # ---------------------------------------------------------- power-ups
+    def update_powerups(self, dt):
+        keep = []
+        prect = pygame.Rect(0, 0, int(self.pw), PADDLE_H)
+        prect.midtop = (int(self.px), PADDLE_Y)
+        for p in self.powerups:
+            p[1] += 130 * dt
+            r = pygame.Rect(0, 0, 30, 14)
+            r.center = (int(p[0]), int(p[1]))
+            if r.colliderect(prect):
+                self.apply_powerup(p[2])
+            elif p[1] < H + 10:
+                keep.append(p)
+        self.powerups = keep
+
+    def apply_powerup(self, kind):
+        label, col, dur, _, name = POWERUPS[kind]
+        self.add_score(50)
+        self.float_text(name, self.px, PADDLE_Y - 24, col)
+        if kind == "life":
+            self.lives += 1
+            self.snd.play("life")
+            return
+        self.snd.play("power")
+        if kind == "multi":
+            for b in self.balls:
+                if b.stuck:
+                    self.launch(b)
+            for b in list(self.balls):
+                for d in (-0.45, 0.45):
+                    if len(self.balls) >= MAX_BALLS:
+                        break
+                    nb = Ball(b.x, b.y, b.speed)
+                    nb.stuck = False
+                    nb.vx, nb.vy = b.vx, b.vy
+                    nb.set_angle(b.angle() + d)
+                    self.fix_angle(nb)
+                    self.balls.append(nb)
+        else:
+            self.effects[kind] = dur
+
+    def fire_laser(self):
+        self.laser_cd = 0.25
+        half = self.pw / 2 - 6
+        self.bolts.append([self.px - half, PADDLE_Y - 4])
+        self.bolts.append([self.px + half, PADDLE_Y - 4])
+        self.snd.play("laser")
+
+    def update_bolts(self, dt):
+        keep = []
+        for bolt in self.bolts:
+            bolt[1] -= 620 * dt
+            if bolt[1] < FIELD_T:
+                continue
+            col = int((bolt[0] - BRICK_X0) // CELL_W)
+            row = int((bolt[1] - BRICK_Y0) // CELL_H)
+            if 0 <= row < self.rows and 0 <= col < COLS:
+                br = self.grid[row][col]
+                if br is not None and br.rect.collidepoint(bolt[0], bolt[1]):
+                    self.hit_brick(br)
+                    continue
+            keep.append(bolt)
+        self.bolts = keep
+
+    # ---------------------------------------------------------- round flow
+    def lose_life(self):
+        self.lives -= 1
+        self.shake = 0.35
+        self.burst(self.px, PADDLE_Y, C_PINK, 30, speed=220)
+        if self.lives <= 0:
+            self.snd.play("over")
+            self.check_hiscore()
+            self.set_state("over")
+        else:
+            self.snd.play("lose")
+            self.reset_round()
+            self.balls[0].x = self.px
+
+    def level_clear(self):
+        bonus = 250 * self.level
+        self.add_score(bonus)
+        self.clear_bonus = bonus
+        self.snd.play("clear")
+        self.set_state("clear")
+
+    # ---------------------------------------------------------- effects
+    def burst(self, x, y, col, n, speed=160):
+        if len(self.particles) > 500:
+            return
+        for _ in range(n):
+            a = random.uniform(0, math.tau)
+            s = random.uniform(0.3, 1.0) * speed
+            life = random.uniform(0.35, 0.8)
+            self.particles.append([x, y, math.cos(a) * s, math.sin(a) * s, life, life, col])
+
+    def float_text(self, s, x, y, col):
+        self.floaters.append([s, x, y, 1.2, col])
+
+    def update_fx(self, dt):
+        keep = []
+        for p in self.particles:
+            p[4] -= dt
+            if p[4] > 0:
+                p[0] += p[2] * dt
+                p[1] += p[3] * dt
+                p[3] += 380 * dt
+                keep.append(p)
+        self.particles = keep
+        keep = []
+        for f in self.floaters:
+            f[3] -= dt
+            f[2] -= 30 * dt
+            if f[3] > 0:
+                keep.append(f)
+        self.floaters = keep
+
+    # ---------------------------------------------------------- drawing
+    def draw(self):
+        f = self.frame
+        if self.state == "title":
+            self.draw_title(f)
+        else:
+            self.draw_play(f)
+            if self.state == "pause":
+                f.blit(self.dim, (0, 0))
+                self.draw_text(f, "PAUSED", 44, C_CYAN, (W // 2, 170), glow=True)
+                self.draw_menu(f, ["RESUME", "QUIT TO TITLE", "EXIT GAME"], 240)
+            elif self.state == "clear":
+                f.blit(self.dim, (0, 0))
+                self.draw_text(f, "LEVEL CLEAR", 44, C_GOLD, (W // 2, 200), glow=True)
+                self.draw_text(f, f"BONUS  {self.clear_bonus}", 22, C_TEXT, (W // 2, 260))
+            elif self.state == "over":
+                f.blit(self.dim, (0, 0))
+                self.draw_text(f, "GAME OVER", 52, C_PINK, (W // 2, 180), glow=True)
+                self.draw_text(f, f"SCORE  {self.score}", 26, C_TEXT, (W // 2, 250))
+                if self.new_hi and int(self.t * 3) % 2 == 0:
+                    self.draw_text(f, "NEW HIGH SCORE!", 22, C_GOLD, (W // 2, 290), glow=True)
+                if self.state_t > 1.0:
+                    self.draw_text(f, "PRESS A", 18, C_DIM, (W // 2, 350))
+        if self.shake > 0:
+            amt = int(self.shake * 24)
+            ox, oy = random.randint(-amt, amt), random.randint(-amt, amt)
+            self.screen.fill((0, 0, 0))
+            self.screen.blit(f, (ox, oy))
+        else:
+            self.screen.blit(f, (0, 0))
+
+    def draw_menu(self, f, items, y0):
+        for i, item in enumerate(items):
+            sel = i == self.menu_idx
+            col = C_TEXT if sel else C_DIM
+            r = self.draw_text(f, item, 24, col, (W // 2, y0 + i * 40), glow=sel)
+            if sel:
+                pulse = 4 + int(2 * math.sin(self.t * 8))
+                pygame.draw.polygon(f, C_CYAN, [(r.left - 18 - pulse, r.centery - 7),
+                                                (r.left - 18 - pulse, r.centery + 7),
+                                                (r.left - 8 - pulse, r.centery)])
+
+    def draw_title(self, f):
+        f.blit(self.title_layer, (0, 0))
+        self.draw_text(f, "NEON", 76, C_CYAN, (W // 2, 105), glow=True)
+        self.draw_text(f, "BRICKS", 76, C_PINK, (W // 2, 180), glow=True)
+        self.draw_menu(f, ["START", "EXIT"], 380)
+        self.draw_text(f, f"HI-SCORE  {self.hiscore:06d}", 16, C_GOLD, (W // 2, 248))
+        self.draw_text(f, "D-PAD move   A launch / fire   START pause   SELECT+START quit",
+                       12, C_DIM, (W // 2, H - 14))
+
+    def rebuild_layer(self):
+        layer = self.bg.copy()
+        for line in self.grid:
+            for br in line:
+                if br is not None:
+                    self.draw_brick(layer, br)
+        self.layer = layer
+        self.layer_dirty = False
+
+    def draw_brick(self, surf, br):
+        r = br.rect
+        if br.kind == "steel":
+            self.draw_neon_rect(surf, r, C_STEEL)
+            for ox in (10, 20):
+                pygame.draw.line(surf, (215, 225, 240), (r.x + ox, r.bottom - 4), (r.x + ox + 7, r.y + 4), 2)
+        elif br.kind == "bomb":
+            self.draw_neon_rect(surf, r, C_BOMB)
+            cx, cy = r.center
+            for i in range(8):
+                a = i * math.pi / 4
+                pygame.draw.line(surf, (255, 210, 120), (cx, cy),
+                                 (cx + math.cos(a) * 6, cy + math.sin(a) * 6), 2)
+            pygame.draw.circle(surf, (255, 240, 200), (cx, cy), 3)
+        else:
+            col = HP_COLORS[min(br.hp, 3)]
+            self.draw_neon_rect(surf, r, col)
+            if br.hp < br.maxhp:  # cracked look for damaged bricks
+                pygame.draw.line(surf, col, (r.x + 12, r.y + 4), (r.x + 20, r.bottom - 5))
+                pygame.draw.line(surf, col, (r.x + 20, r.bottom - 5), (r.x + 30, r.y + 7))
+
+    def draw_play(self, f):
+        if self.layer_dirty:
+            self.rebuild_layer()
+        f.blit(self.layer, (0, 0))
+        add = pygame.BLEND_ADD
+
+        # power-up capsules
+        for x, y, kind in self.powerups:
+            label, col, *_ = POWERUPS[kind]
+            r = pygame.Rect(0, 0, 30, 14)
+            r.center = (int(x), int(y))
+            f.blit(self.glow(30, 14, col, strength=0.8), (r.x - GLOW_PAD, r.y - GLOW_PAD), special_flags=add)
+            pygame.draw.rect(f, scale(col, 0.35), r, border_radius=7)
+            pygame.draw.rect(f, col, r, 2, border_radius=7)
+            self.draw_text(f, label, 11, (255, 255, 255), r.center)
+
+        # laser bolts
+        for x, y in self.bolts:
+            pygame.draw.line(f, (255, 90, 110), (x, y), (x, y + 10), 3)
+            pygame.draw.line(f, (255, 220, 220), (x, y + 1), (x, y + 8), 1)
+
+        # paddle
+        pw = int(self.pw)
+        pr = pygame.Rect(0, 0, pw, PADDLE_H)
+        pr.midtop = (int(self.px), PADDLE_Y)
+        pcol = (90, 255, 120) if "catch" in self.effects else C_CYAN
+        g = pygame.transform.scale(self.paddle_glow, (pw + GLOW_PAD * 2, PADDLE_H + GLOW_PAD * 2))
+        f.blit(g, (pr.x - GLOW_PAD, pr.y - GLOW_PAD), special_flags=add)
+        pygame.draw.rect(f, scale(pcol, 0.35), pr, border_radius=6)
+        pygame.draw.rect(f, pcol, pr, 2, border_radius=6)
+        pygame.draw.line(f, (240, 255, 255), (pr.x + 8, pr.y + 3), (pr.right - 9, pr.y + 3))
+        if "laser" in self.effects:
+            for x in (pr.x + 2, pr.right - 8):
+                pygame.draw.rect(f, (255, 70, 90), (x, pr.y - 5, 6, 8), border_radius=2)
+
+        # balls
+        gs = self.ball_glow
+        go = gs.get_width() // 2
+        for b in self.balls:
+            for i, (tx, ty) in enumerate(b.trail):
+                rr = 1 + i * BALL_R // len(b.trail)
+                pygame.draw.circle(f, scale(C_BALL, 0.15 + i * 0.08), (int(tx), int(ty)), rr)
+            f.blit(gs, (int(b.x) - go, int(b.y) - go), special_flags=add)
+            pygame.draw.circle(f, C_BALL, (int(b.x), int(b.y)), BALL_R)
+            pygame.draw.circle(f, (255, 255, 255), (int(b.x) - 1, int(b.y) - 1), 2)
+
+        # particles
+        for x, y, _, _, life, maxlife, col in self.particles:
+            s = 3 if life > maxlife * 0.4 else 2
+            f.fill(scale(col, 0.4 + 0.6 * life / maxlife), (int(x), int(y), s, s))
+
+        for s, x, y, t, col in self.floaters:
+            self.draw_text(f, s, 14, col if t > 0.4 else scale(col, t / 0.4), (int(x), int(y)))
+
+        self.draw_hud(f)
+
+        if self.state == "play":
+            if self.banner_t > 0:
+                self.draw_text(f, f"LEVEL {self.level}", 40, C_CYAN, (W // 2, 300), glow=True)
+                self.draw_text(f, self.level_name.upper(), 20, C_TEXT, (W // 2, 340))
+            if any(b.stuck and not b.caught for b in self.balls) and int(self.t * 2.5) % 2 == 0:
+                self.draw_text(f, "PRESS A TO LAUNCH", 14, C_DIM, (W // 2, PADDLE_Y - 40))
+
+    def draw_hud(self, f):
+        self.draw_text(f, f"SCORE {self.score:06d}", 18, C_TEXT, (16, FIELD_T // 2), anchor="midleft")
+        self.draw_text(f, f"LEVEL {self.level}", 18, C_CYAN, (W // 2, FIELD_T // 2))
+        m = self.multiplier()
+        if m > 1:
+            self.draw_text(f, f"x{m}", 18, C_GOLD, (W // 2 + 80, FIELD_T // 2), anchor="midleft")
+        # lives as mini paddles
+        shown = min(self.lives - 1, 6)
+        for i in range(shown):
+            r = pygame.Rect(W - 16 - (i + 1) * 30, FIELD_T // 2 - 3, 24, 6)
+            pygame.draw.rect(f, C_CYAN, r, border_radius=3)
+        if self.lives - 1 > 6:
+            self.draw_text(f, f"+{self.lives - 7}", 14, C_CYAN, (W - 16 - 7 * 30, FIELD_T // 2), anchor="midright")
+        # active timed effects
+        x = FIELD_L + 6
+        for k, left in self.effects.items():
+            label, col, dur, *_ = POWERUPS[k]
+            r = pygame.Rect(x, H - 18, 20, 12)
+            pygame.draw.rect(f, scale(col, 0.4), r, border_radius=6)
+            pygame.draw.rect(f, col, r, 1, border_radius=6)
+            self.draw_text(f, label, 9, (255, 255, 255), r.center)
+            pygame.draw.rect(f, col, (x + 24, H - 13, int(40 * left / dur), 3))
+            x += 74
+
+    # ---------------------------------------------------------- screenshot
+    def screenshot(self, path):
+        random.seed(3)
+        self.autoplay = True
+        self.new_game()
+        self.load_level(2)
+        for _ in range(170):
+            self.update(1 / FPS)
+        self.effects["wide"] = 12.0
+        self.powerups.append([300, 330, "multi"])
+        self.banner_t = 0
+        self.draw()
+        pygame.image.save(self.frame, path)
+
+
+def main(argv):
+    def opt(name, default=None):
+        if name in argv:
+            i = argv.index(name)
+            if i + 1 < len(argv):
+                return argv[i + 1]
+        return default
+
+    # Knulli's audio server (PipeWire) is only reachable with XDG_RUNTIME_DIR set.
+    # EmulationStation passes it on; this covers starting the game from an SSH shell.
+    if sys.platform.startswith("linux") and "XDG_RUNTIME_DIR" not in os.environ \
+            and os.path.exists("/var/run/pipewire-0"):
+        os.environ["XDG_RUNTIME_DIR"] = "/var/run"
+
+    shot = opt("--screenshot")
+    headless = bool(shot) or "--headless" in argv
+    if headless:
+        # no display or audio at all: render into an off-screen surface
+        pygame.font.init()
+        screen = pygame.Surface((W, H))
+    else:
+        pygame.mixer.pre_init(22050, -16, 1, 512)
+        pygame.init()
+        pygame.display.set_caption("Neon Bricks")
+    if headless:
+        pass
+    elif "--windowed" in argv:
+        screen = pygame.display.set_mode((W, H))
+    else:
+        info = pygame.display.Info()
+        flags = pygame.FULLSCREEN
+        if (info.current_w, info.current_h) != (W, H):
+            flags |= pygame.SCALED
+        screen = pygame.display.set_mode((W, H), flags)
+    if not headless:
+        pygame.mouse.set_visible(False)
+
+    game = Game(screen, autoplay="--autoplay" in argv, sound=not headless)
+    if shot:
+        game.screenshot(shot)
+    else:
+        frames = game.run(int(opt("--frames", 0)))
+        if headless:
+            print(f"ran {frames} frames, level {game.level}, score {game.score}, state {game.state}")
+    pygame.quit()
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
