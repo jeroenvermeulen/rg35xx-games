@@ -1,6 +1,9 @@
 # RG35XX games
 
-Small games for the Anbernic RG35XX-2024 running [Knulli](https://knulli.org).
+Small games and tools for the Anbernic RG35XX-2024 running [Knulli](https://knulli.org).
+
+- **Neon Bricks** - a neon brick-breaker in pygame.
+- **ROM Shelf** - browse a ROM catalogue on the handheld and install games, box art included.
 
 ## Neon Bricks
 
@@ -45,6 +48,103 @@ python3 neonbricks/neonbricks.pygame --screenshot shot.png
 ```
 
 When the game is started from EmulationStation, its errors go to `/userdata/system/logs/es_launch_stderr.log` on the device.
+
+## ROM Shelf
+
+An on-device browser for the [romsgames.net](https://www.romsgames.net) catalogue. Search by name or browse by console, look at box art, and press **A** to download a game: the ROM is unpacked into the right console folder, the cover goes into the menu, and EmulationStation is asked to reload its lists. No PC involved.
+
+### Which part comes from where
+
+- **Titles, covers, descriptions, regions, sizes and ratings** come from romsgames.net's public catalogue pages (the same ones its own search box reads).
+- **The ROM file** comes from the Internet Archive's no-intro sets. romsgames.net hands out its download links only after an invisible reCAPTCHA, and its `robots.txt` disallows `/download/`; an app on a handheld can neither solve that challenge nor should work around it. Archive.org serves the no-intro sets directly, one archive per game, so the download button does the same job without touching anyone's access control.
+
+Supported consoles (the rest are still browsable, marked **browse only**):
+
+| Console | Knulli folder | Archive item(s) | Archive |
+|---|---|---|---|
+| SNES | `snes` | `No-Intro_Super_Nintendo_SNES` | zip |
+| NES | `nes` | `No-Intro_NES` | zip |
+| Game Boy | `gb` | `nointro-nintendo-gameboy` | zip |
+| Game Boy Color | `gbc` | `No-Intro_GBC` | 7z* |
+| Game Boy Advance | `gba` | `No-Intro_GBA` | 7z* |
+| Nintendo DS | `nds` | `No-Intro_DS_Collection`, `..._Part_2` | zip |
+| Nintendo 64 | `n64` | `No-Intro_N64_Collection` | zip |
+| Genesis / Mega Drive | `megadrive` | `no-intro_md` | zip |
+| Master System | `mastersystem` | `no-intro_sms` | zip |
+| Game Gear | `gamegear` | `no-intro_gg` | zip |
+| Atari 2600 | `atari2600` | `nointro-2600` | zip |
+
+\* GBC and GBA only exist as one `.7z` per game in the archive. Those two systems are hidden automatically when the device has no `7z`/`bsdtar` to unpack them; the zip sets are unpacked in Python and need nothing extra.
+
+### Install
+
+```sh
+./romshelf/deploy.sh                                  # root@knulli.local
+KNULLI_HOST=root@192.168.0.192 ./romshelf/deploy.sh   # or use a specific host
+```
+
+The script copies the app to `/userdata/roms/pygame/romshelf/romshelf.pygame`, renders `cover.png`, adds it to the Pygame `gamelist.xml` (backing that up to `gamelist.xml.before-romshelf`) and asks EmulationStation to reload. Look for **ROM Shelf** under **Pygame**.
+
+### Controls
+
+| Action | Handheld |
+|---|---|
+| Move / scroll | D-pad / stick |
+| Select / type a letter | A |
+| Back / delete a letter | B |
+| Space (in the on-screen keyboard) | X |
+| Clear the query | Y |
+| Page up / page down | L1 / R1 |
+| Open the search keyboard | Start |
+| Refresh the menu & exit (home / done screen) | Y |
+| Quit immediately | Select + Start (or Knulli's exit hotkey) |
+
+### What an install does
+
+1. Finds the matching file in the console's no-intro set (same title handling as `tools/fetch_images.py`: region tags, `Title, The`, `&` vs `_`, no sequels).
+2. Downloads the archive to `/userdata/roms/.romshelf/tmp` and checks free space first.
+3. Unpacks it into `/userdata/roms/<system>/`. Single-file systems keep one ROM; disc systems (cue + bin) get a subfolder. Paths in the archive are flattened, so a zip cannot write outside the folder.
+4. Saves the box art to `/userdata/roms/<system>/images/<rom>-image.jpg` (`.png` when the source has transparency) - the same place Knulli's scraper uses.
+5. Adds a `<game>` entry to that system's `gamelist.xml`, after backing it up to `gamelist.xml.before-romshelf-<timestamp>`.
+6. Schedules EmulationStation's menu reload for when you leave ROM Shelf. ES blocks its reload while a game is running, so a helper waits for the app to exit and only then refreshes the lists. The done screen tells you what to look for and under which console.
+
+If the ROM is already in the folder, nothing is downloaded again: the file is kept, its box art and menu entry are refreshed, and the app reports **Already on disk** instead of stopping.
+
+### When something is not in the set
+
+Archive.org items come and go, and no-intro sets do not always contain every title the store lists. Drop a `sources.json` in `/userdata/roms/.romshelf/` to point a console at another item (one or more identifiers, as shown on the item's archive.org page):
+
+```json
+{
+  "snes": ["No-Intro_Super_Nintendo_SNES"],
+  "psx": ["my-playstation-zip-set"]
+}
+```
+
+Any item works as long as it has **one archive per game** (`.zip`, `.7z` or `.rar`) and the usual no-intro names. The app reads the item's file list once per launch and caches it for 14 days in `/userdata/roms/.romshelf/meta/`.
+
+### Notes and troubleshooting
+
+- The device needs Wi-Fi for the catalogue, the covers and the download. The catalogue and file list are read again only when their cache expires, so browsing is quick afterwards.
+- Cover images are cached in `/userdata/roms/.romshelf/covers/`, so going back to a page does not download them twice.
+- Every install, error and stack trace is appended to `/userdata/roms/.romshelf/romshelf.log`. The **Not installed** screen shows the short version.
+- If a game doesn't show up in the menu, quit ROM Shelf: the app asks EmulationStation to reload the lists as it exits. Restarting EmulationStation always picks it up too.
+- The app is a game itself, so it cannot reload the menu while it is on screen; that is why the reload is deferred to the exit.
+- To undo a gamelist change, with EmulationStation stopped (`/etc/init.d/S31emulationstation stop`, then `start`) copy the `.before-romshelf-*` backup over `gamelist.xml`.
+- If the screen stays black after a scripted restart, start EmulationStation again: `setsid -f sh -c '/etc/init.d/S31emulationstation start' </dev/null >/dev/null 2>&1`.
+- **Only download games you own.** That is what the notice on the home screen is for.
+
+### Develop
+
+```sh
+# on a computer with pygame 2 (and 7z or bsdtar for .7z items)
+python3 romshelf/romshelf.pygame --windowed --roms /tmp/test-roms
+python3 romshelf/romshelf.pygame --headless --demo --screen results \
+    --roms /tmp/test-roms --screenshot results.png --wait 6   # render a screen
+python3 -m unittest discover -s tests -v                      # tests
+```
+
+`--screen` accepts `home`, `keyboard`, `results`, `detail`, `consoles`, `install`, `done` and `error`; `--offline` keeps every request off the network. The app writes its cache and log under `--roms`, so a desktop run never touches a real device.
 
 ## Menu images for your ROMs
 

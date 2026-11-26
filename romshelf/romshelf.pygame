@@ -1,0 +1,2292 @@
+#!/usr/bin/env python3
+"""
+ROM Shelf - browse a ROM catalogue on the handheld, then install the game.
+
+Built for the Anbernic RG35XX-2024 running Knulli, as a game of Knulli's
+"Pygame" system (/userdata/roms/pygame). Runs anywhere pygame 2 is available.
+
+Browse and search happen on https://www.romsgames.net (its public search JSON
+and game/console pages). The ROM file itself comes from the Internet Archive
+"no-intro" sets: romsgames.net only hands out download links after an invisible
+reCAPTCHA, which an app on a handheld can neither solve nor should work around.
+Box art, description, region, size and rating come from the store's catalogue.
+
+Installing a game:
+  * the matching no-intro zip/7z is downloaded to a temp folder,
+  * the ROM is extracted into /userdata/roms/<system>/,
+  * the box art goes to /userdata/roms/<system>/images/,
+  * an entry is added to that system's gamelist.xml (backed up first),
+  * EmulationStation is asked to reload its menu when you exit ROM Shelf
+    (Y on the home or done screen does that immediately).
+
+Controls                     handheld            keyboard
+  move / scroll              D-pad / stick       arrow keys
+  select / type              A                   Space / Z
+  back / backspace           B                   X
+  space (on-screen keyboard) X                   C
+  clear the query            Y (keyboard)        V
+  refresh menu & exit        Y (home / done)     V
+  page up / down             L1 / R1             Q / E
+  search (on-screen keyboard) Start              Enter / Esc
+  quit immediately           Select + Start      Backspace + Enter
+
+Command line:
+  --windowed            run in a window instead of fullscreen
+  --headless            no video/audio output (for testing)
+  --screenshot FILE     render a screen to FILE and exit
+  --screen NAME         screen for --screenshot: home, keyboard, results,
+                        detail, consoles, install, done, error
+  --demo                fill the screens with demo data
+  --wait SECONDS        keep loading (images, details) before the screenshot
+  --roms DIR            ROM root (default /userdata/roms)
+  --offline             never touch the network (demo/testing)
+  --frames N            stop after N frames (headless smoke test)
+"""
+import hashlib
+import html as htmllib
+import io
+import json
+import math
+import os
+import queue
+import re
+import shutil
+import ssl
+import subprocess
+import sys
+import threading
+import time
+import traceback
+import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
+import zipfile
+
+import pygame
+
+W, H = 640, 480
+FPS = 60
+HERE = os.path.dirname(os.path.abspath(__file__))
+DEFAULT_ROMS = "/userdata/roms"
+APP_DIR = ".romshelf"                      # cache + log, inside the ROM root
+SITE = "https://www.romsgames.net"
+ARCHIVE = "https://archive.org"
+UA = "RomShelf/1.0 (Anbernic RG35XX; Knulli)"
+ES_RELOAD = "http://localhost:1234/reloadgames"
+ES_INIT = "/etc/init.d/S31emulationstation"
+
+# ---------------------------------------------------------------- catalogue --
+# romsgames.net console page -> Knulli system folder. Longest slug first: the
+# links are /<console>-rom-<game>/, so "nintendo-64" must win over "nintendo".
+CONSOLES = [
+    ("super-nintendo", "Super Nintendo", "snes", "SNES"),
+    ("nintendo", "Nintendo (NES)", "nes", "NES"),
+    ("nintendo-64", "Nintendo 64", "n64", "N64"),
+    ("gameboy", "Game Boy", "gb", "GB"),
+    ("gameboy-color", "Game Boy Color", "gbc", "GBC"),
+    ("gameboy-advance", "Game Boy Advance", "gba", "GBA"),
+    ("nintendo-ds", "Nintendo DS", "nds", "NDS"),
+    ("sega-genesis", "Genesis / Mega Drive", "megadrive", "MD"),
+    ("sega-saturn", "Sega Saturn", "saturn", "SAT"),
+    ("dreamcast", "Dreamcast", "dreamcast", "DC"),
+    ("playstation", "PlayStation", "psx", "PS1"),
+    ("playstation-2", "PlayStation 2", "ps2", "PS2"),
+    ("playstation-portable", "PSP", "psp", "PSP"),
+    ("mame-037b11", "MAME (0.37b11)", "mame", "MAME"),
+    ("atari-2600", "Atari 2600", "atari2600", "2600"),
+    ("snk-neo-geo", "Neo Geo", "neogeo", "NEO"),
+    ("zx-spectrum", "ZX Spectrum", "zxspectrum", "ZX"),
+    ("gamecube", "GameCube", "gamecube", "GC"),
+    ("nintendo-wii", "Wii", "wii", "WII"),
+    ("microsoft-xbox", "Xbox", "xbox", "XBOX"),
+]
+SLUGS = {slug: (label, system, short) for slug, label, system, short in CONSOLES}
+SYSTEM_LABEL = {system: (label, short) for _, label, system, short in CONSOLES}
+
+# Knulli system folder -> Internet Archive item(s) with one file per game.
+# Verified by hand; a file at <cache>/sources.json can add or replace entries
+# without touching the code, which matters because archive.org items come and
+# go. .zip is extracted in-process, .7z/.rar need 7z or bsdtar on the device.
+SOURCES = {
+    "snes": ["No-Intro_Super_Nintendo_SNES"],
+    "nes": ["No-Intro_NES"],
+    "gb": ["nointro-nintendo-gameboy"],
+    "gbc": ["No-Intro_GBC"],
+    "gba": ["No-Intro_GBA"],
+    "nds": ["No-Intro_DS_Collection", "No-Intro_DS_Collection_Part_2"],
+    "n64": ["No-Intro_N64_Collection"],
+    "megadrive": ["no-intro_md"],
+    "mastersystem": ["no-intro_sms"],
+    "gamegear": ["no-intro_gg"],
+    "atari2600": ["nointro-2600"],
+}
+# Items that only exist as one .7z per game; skipped when the device has no
+# 7z/bsdtar to unpack them (zip is handled in Python).
+SEVEN_Z_SYSTEMS = {"gbc", "gba"}
+
+SYSTEM_EXTS = {
+    "snes": [".sfc", ".smc", ".fig", ".swc"],
+    "nes": [".nes", ".unf", ".unif"],
+    "fds": [".fds"],
+    "n64": [".z64", ".n64", ".v64"],
+    "gb": [".gb"],
+    "gbc": [".gbc"],
+    "gba": [".gba"],
+    "nds": [".nds"],
+    "megadrive": [".md", ".gen", ".bin", ".smd"],
+    "mastersystem": [".sms"],
+    "gamegear": [".gg"],
+    "psx": [".cue", ".chd", ".iso", ".bin"],
+    "saturn": [".cue", ".chd", ".iso"],
+    "dreamcast": [".cdi", ".gdi", ".chd", ".dat"],
+    "psp": [".iso", ".cso"],
+    "atari2600": [".a26"],
+    "virtualboy": [".vb"],
+    "wonderswan": [".ws"],
+    "wonderswanc": [".wsc"],
+    "ngp": [".ngp"],
+    "ngpc": [".ngpc"],
+    "mame": [".zip"],
+    "neogeo": [".zip"],
+    "zxspectrum": [".tzx", ".tap", ".z80", ".scl", ".trd"],
+}
+IGNORED_EXTS = {".txt", ".nfo", ".diz", ".md", ".xml", ".dat", ".sbi", ".jpg",
+                ".jpeg", ".png", ".gif", ".pdf", ".url", ".html", ".htm"}
+# Games made of several files (a cue sheet with its tracks, or several discs).
+MULTI_FILE = {"psx", "saturn", "dreamcast", "segacd", "psp", "mame", "neogeo"}
+MIN_ROM_SIZE = 512        # anything smaller is an empty or broken leftover
+
+# ---------------------------------------------------------------- colours ----
+C_BG1 = (10, 10, 26)
+C_BG2 = (30, 16, 44)
+C_PANEL = (20, 22, 42)
+C_PANEL2 = (33, 36, 64)
+C_LINE = (66, 58, 104)
+C_TEXT = (232, 236, 255)
+C_DIM = (138, 138, 176)
+C_DIM2 = (96, 96, 128)
+C_ACCENT = (0, 218, 255)
+C_ACCENT2 = (255, 92, 200)
+C_GOLD = (255, 198, 60)
+C_OK = (96, 232, 142)
+C_ERR = (255, 104, 92)
+
+
+# ---------------------------------------------------------------- helpers ----
+def clamp(v, lo, hi):
+    return lo if v < lo else hi if v > hi else v
+
+
+def scale_col(col, f):
+    return tuple(clamp(int(c * f), 0, 255) for c in col)
+
+
+def human_size(n):
+    if not isinstance(n, (int, float)) or n <= 0:
+        return "?"
+    for unit, factor in (("GB", 1 << 30), ("MB", 1 << 20), ("KB", 1 << 10)):
+        if n >= factor:
+            return f"{n / factor:.1f} {unit}" if n < 10 * factor else f"{n / factor:.0f} {unit}"
+    return f"{int(n)} B"
+
+
+def safe_name(name, fallback="game"):
+    """A filename that is safe on FAT/exFAT and for EmulationStation."""
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', " ", name)
+    name = re.sub(r"\s+", " ", name).strip(" .")
+    if len(name) > 120:
+        name = name[:120].rstrip(" .")
+    return name or fallback
+
+
+def ellipsize(font, text, width):
+    if font.size(text)[0] <= width:
+        return text
+    cut = text
+    while cut and font.size(cut + "...")[0] > width:
+        cut = cut[:-1]
+    return (cut.rstrip() + "...") if cut else "..."
+
+
+def wrap(font, text, width, max_lines=99):
+    """Word-wrap to `width`, at most `max_lines` lines (last one ellipsized)."""
+    words = str(text).split()
+    lines, line = [], ""
+    for word in words:
+        probe = f"{line} {word}".strip()
+        if font.size(probe)[0] <= width:
+            line = probe
+            continue
+        if line:
+            lines.append(line)
+        line = word
+        while font.size(line)[0] > width and len(line) > 1:
+            i = len(line)
+            while i > 1 and font.size(line[:i])[0] > width:
+                i -= 1
+            lines.append(line[:i])
+            line = line[i:]
+        if len(lines) >= max_lines:
+            break
+    if line and len(lines) < max_lines:
+        lines.append(line)
+    if len(lines) > max_lines:
+        lines = lines[:max_lines]
+    if lines and len(lines) == max_lines:
+        lines[-1] = ellipsize(font, lines[-1], width)
+    return lines
+
+
+def xml_esc(text):
+    return (str(text).replace("&", "&amp;").replace("<", "&lt;")
+            .replace(">", "&gt;").replace('"', "&quot;").replace("'", "&apos;"))
+
+
+def abs_url(url, base=SITE):
+    if not url:
+        return ""
+    if url.startswith("//"):
+        return "https:" + url
+    if url.startswith("/"):
+        return base + url
+    return url
+
+
+def system_for_url(url):
+    """/super-nintendo-rom-super-mario-world/ -> 'snes'."""
+    first = url.strip("/").split("/")[0]
+    for slug in sorted(SLUGS, key=len, reverse=True):
+        if first == slug or first.startswith(slug + "-rom-"):
+            return SLUGS[slug][1]
+    return None
+
+
+# ---------------------------------------------------------------- matching ---
+# The same title handling as tools/fetch_images.py, so a store title
+# ("Legend of Zelda, The: A Link to the Past") lines up with a no-intro file
+# ("Legend of Zelda, The - A Link to the Past (USA).zip").
+def strip_ext(name):
+    return re.sub(r"\.[A-Za-z0-9]{1,5}$", "", name)
+
+
+def tags(name):
+    return [t.strip().lower() for g in re.findall(r"[(\[]([^)\]]*)[)\]]", name)
+            for t in g.split(",")]
+
+
+GOODTOOLS = {"u": "usa", "e": "europe", "j": "japan", "w": "world", "ue": "usa",
+             "ju": "usa", "f": "france", "g": "germany", "s": "spain",
+             "i": "italy", "k": "korea"}
+
+
+def title(name):
+    """The name without (tags) [tags], with ', The' moved back to the front."""
+    s = re.sub(r"\s*[(\[][^)\]]*[)\]]", "", strip_ext(name)).strip()
+    m = re.match(r"^(.*?), (The|A|An)\b(.*)$", s)
+    if m:
+        s = f"{m.group(2)} {m.group(1)}{m.group(3)}"
+    return s
+
+
+ROMAN = {r: str(i) for i, r in enumerate(
+    "ii iii iv v vi vii viii ix x xi xii xiii xiv xv xvi xvii xviii xix xx".split(), 2)}
+
+
+def norm(name):
+    """Lower-case words only, for comparing titles (accents folded)."""
+    s = unicodedata.normalize("NFKD", title(name).lower())
+    s = "".join(c for c in s if not unicodedata.combining(c))
+    s = re.sub(r"[^a-z0-9]+", " ", s).split()
+    s = [ROMAN.get(w, w) for w in s]
+    return " ".join(s[1:] if s[:1] == ["the"] else s)
+
+
+def numbers(text):
+    """Numbers in a normalized title, so 'Madden NFL 96' never matches '95'."""
+    return sorted(float(n) for n in re.findall(r"\d+", text))
+
+
+NOINTRO_TAGS_BAD = re.compile(r"beta|proto|demo|sample|hack|pirate|unl|kiosk")
+
+
+def candidate_score(wanted, cand):
+    """Higher is better: same region tags as the wanted title, no betas."""
+    want = {GOODTOOLS.get(t, t) for t in tags(wanted)}
+    have = set(tags(cand))
+    score = 3 * len(want & have)
+    for region, bonus in (("usa", 3), ("world", 3), ("europe", 2), ("japan", 1)):
+        if region in have:
+            score += bonus
+            break
+    if NOINTRO_TAGS_BAD.search(" ".join(have - want)):
+        score -= 6
+    return score - len(cand) / 200
+
+
+def _best(wanted, names):
+    return max(names, key=lambda n: candidate_score(wanted, n))
+
+
+def match_rom(wanted, names, fuzzy=True):
+    """The no-intro file that belongs to `wanted`, or None.
+
+    names are archive file names ("Super Mario World (USA).zip"), possibly with
+    a folder in front ("mnt/user/ROMS/Nintendo/N64/Super Mario 64 (USA).zip").
+    """
+    key = norm(wanted)
+    if not key:
+        return None
+    entries = [(n, norm(os.path.basename(n))) for n in names
+               if n.lower().endswith((".zip", ".7z", ".rar"))]
+    if not entries:
+        return None
+    exact = [n for n, k in entries if k == key]
+    if exact:
+        return _best(wanted, exact)
+    want_title = title(wanted)
+    want_nums = numbers(key)
+    # "Super Mario World" -> "Super Mario World - ..." / "... : ..." subtitle,
+    # but never a sequel: the numbers have to be the same.
+    prefixed = [n for n, k in entries
+                if k.startswith(key + " ") and numbers(k) == want_nums
+                and re.match(re.escape(want_title) + r"\s*(-|_|:|,)\s",
+                             title(os.path.basename(n)), re.I)]
+    if prefixed:
+        return _best(wanted, prefixed)
+    # The other way round: wanted "Ristar - The Shooting Star", file "Ristar".
+    shorts = {}
+    for n, k in entries:
+        if key.startswith(k + " ") and numbers(k) == want_nums:
+            shorts.setdefault(k, []).append(n)
+    if len(shorts) == 1:
+        return _best(wanted, next(iter(shorts.values())))
+    if fuzzy:
+        import difflib
+        by_key = {}
+        for n, k in entries:
+            if numbers(k) == want_nums and len(k) >= 6:
+                by_key.setdefault(k, []).append(n)
+        close = difflib.get_close_matches(key, list(by_key), n=1, cutoff=0.9)
+        if close:
+            return _best(wanted, by_key[close[0]])
+    return None
+
+
+# ---------------------------------------------------------------- parsing ----
+CARD_RE = re.compile(r'<a\b[^>]*href="(/[^"]+)"[^>]*>(.*?)</a>', re.S)
+IMG_SRC = re.compile(r'src="([^"]+)"', re.I)
+IMG_ALT = re.compile(r'alt="([^"]*)"', re.I)
+
+
+def parse_cards(page):
+    """Game cards from a console page or a search result page."""
+    out, seen = [], set()
+    for m in CARD_RE.finditer(page):
+        url = htmllib.unescape(m.group(1))
+        if "-rom-" not in url or url in seen:
+            continue
+        body = m.group(2)
+        img = re.search(r"<img\b[^>]*>", body)
+        if not img:
+            continue
+        src = IMG_SRC.search(img.group(0))
+        alt = IMG_ALT.search(img.group(0))
+        name = htmllib.unescape(alt.group(1)).strip() if alt else ""
+        if not name:
+            text = re.sub(r"<[^>]+>", " ", body)
+            name = htmllib.unescape(re.sub(r"\s+", " ", text)).strip()
+        system = system_for_url(url)
+        if not name or not system:
+            continue
+        seen.add(url)
+        out.append({"name": name, "url": url, "image": abs_url(src.group(1)) if src else "",
+                    "system": system, "console": SYSTEM_LABEL.get(system, ("", ""))[1]})
+    return out
+
+
+def parse_game_page(page, card=None):
+    """Detail fields from a game page: JSON-LD plus a few page-only bits."""
+    game = {}
+    for m in re.finditer(r'<script[^>]*application/ld\+json[^>]*>(.*?)</script>', page, re.S):
+        try:
+            data = json.loads(m.group(1).strip())
+        except ValueError:
+            continue
+        for item in data if isinstance(data, list) else [data]:
+            if isinstance(item, dict) and item.get("@type") == "VideoGame":
+                game = item
+                break
+        if game:
+            break
+    info = dict(card or {})
+    info["name"] = htmllib.unescape(game.get("name") or info.get("name") or "")
+    info["platform"] = game.get("gamePlatform") or ""
+    info["image"] = abs_url(game.get("image") or info.get("image") or "")
+    info["size"] = game.get("fileSize") or ""
+    info["desc"] = htmllib.unescape(game.get("description") or "")
+    rating = game.get("aggregateRating") or {}
+    try:
+        info["rating"] = float(rating.get("ratingValue") or 0)
+    except (TypeError, ValueError):
+        info["rating"] = 0.0
+    if info["rating"] <= 0:
+        info["rating"] = None
+    try:
+        info["votes"] = int(rating.get("ratingCount") or 0) or None
+    except (TypeError, ValueError):
+        info["votes"] = None
+    if not info.get("system"):
+        info["system"] = system_for_url(info.get("url", ""))
+    info["console"] = SYSTEM_LABEL.get(info.get("system"), ("", ""))[1] or info.get("console", "")
+    flag = re.search(r'<img[^>]*src="/image/([a-z]+)-flag\.png"', page)
+    info["region"] = {"usa": "USA", "japan": "Japan", "europe": "Europe"}.get(
+        flag.group(1).lower(), flag.group(1).title()) if flag else ""
+    media = re.search(r'data-media-id="(\d+)"', page)
+    info["media_id"] = media.group(1) if media else ""
+    return info
+
+
+def parse_max_page(page):
+    pages = [int(p) for p in re.findall(r"[?&]page=(\d+)", page)]
+    return max(pages) if pages else 1
+
+
+# ---------------------------------------------------------------- network ----
+class HttpError(Exception):
+    pass
+
+
+class Http:
+    """Tiny urllib wrapper: retries, identity encoding, insecure-CA fallback.
+
+    Knulli images don't always ship a fresh CA bundle, so a certificate error
+    falls back to an unverified context (and says so in the log) instead of
+    making the whole app useless.
+    """
+
+    def __init__(self, offline=False, timeout=25):
+        self.offline = offline
+        self.timeout = timeout
+        self.insecure = False
+        self._ctx = ssl.create_default_context()
+
+    def _get(self, url, data=None, timeout=None, headers=None):
+        hdrs = {"User-Agent": UA, "Accept-Encoding": "identity", "Accept": "*/*"}
+        hdrs.update(headers or {})
+        req = urllib.request.Request(url, data=data, headers=hdrs)
+        with urllib.request.urlopen(req, timeout=timeout or self.timeout,
+                                    context=self._ctx) as r:
+            return r.read(), r.headers
+
+    def _retry(self, url, data=None, timeout=None, headers=None):
+        if self.offline:
+            raise HttpError("offline mode")
+        last = "no attempt"
+        for attempt in range(3):
+            try:
+                return self._get(url, data, timeout, headers)
+            except ssl.SSLError as e:
+                if not self.insecure:
+                    self.insecure = True
+                    self._ctx = ssl._create_unverified_context()
+                    last = e
+                    continue
+                last = e
+            except urllib.error.HTTPError as e:
+                if e.code in (400, 403, 404, 410):
+                    raise HttpError(f"HTTP {e.code} from {urllib.parse.urlsplit(url).netloc}")
+                last = e
+            except (urllib.error.URLError, OSError, ValueError) as e:
+                reason = getattr(e, "reason", e)
+                if isinstance(reason, ssl.SSLError) and not self.insecure:
+                    # old CA store on the device: retry without verification
+                    self.insecure = True
+                    self._ctx = ssl._create_unverified_context()
+                    last = reason
+                    continue
+                last = reason
+            time.sleep(0.5 * (attempt + 1))
+        raise HttpError(str(last))
+
+    def get_bytes(self, url, timeout=None):
+        return self._retry(url, timeout=timeout)[0]
+
+    def get_text(self, url, timeout=None):
+        return self.get_bytes(url, timeout).decode("utf-8", "replace")
+
+    def get_json(self, url, timeout=None):
+        raw = self.get_bytes(url, timeout)
+        try:
+            return json.loads(raw.decode("utf-8", "replace"))
+        except ValueError as e:
+            raise HttpError(f"bad JSON from {urllib.parse.urlsplit(url).netloc}: {e}")
+
+    def download(self, url, dest, progress=None, cancel=None):
+        """Stream to `dest` (via .part). Returns (bytes, total)."""
+        if self.offline:
+            raise HttpError("offline mode")
+        for attempt in range(3):
+            try:
+                req = urllib.request.Request(
+                    url, headers={"User-Agent": UA, "Accept-Encoding": "identity"})
+                with urllib.request.urlopen(req, timeout=60, context=self._ctx) as r:
+                    total = int(r.headers.get("Content-Length") or 0)
+                    done = 0
+                    with open(dest + ".part", "wb") as f:
+                        while True:
+                            if cancel is not None and cancel.is_set():
+                                raise HttpError("cancelled")
+                            chunk = r.read(65536)
+                            if not chunk:
+                                break
+                            f.write(chunk)
+                            done += len(chunk)
+                            if progress:
+                                progress(done, total)
+                os.replace(dest + ".part", dest)
+                if total and done != total:
+                    raise HttpError("download ended early")
+                return done, total or done
+            except ssl.SSLError:
+                self.insecure = True
+                self._ctx = ssl._create_unverified_context()
+            except (urllib.error.URLError, OSError, HttpError) as e:
+                if "cancelled" in str(e):
+                    raise
+                reason = getattr(e, "reason", e)
+                if isinstance(reason, ssl.SSLError) and not self.insecure:
+                    self.insecure = True
+                    self._ctx = ssl._create_unverified_context()
+                    continue
+                if attempt == 2:
+                    raise HttpError(str(reason))
+            time.sleep(1.0)
+        raise HttpError("download failed")
+
+
+# ---------------------------------------------------------------- catalogue --
+class Catalog:
+    """The public romsgames.net pages we are allowed to read (no /download/)."""
+
+    def __init__(self, http):
+        self.http = http
+
+    def search(self, query):
+        q = urllib.parse.quote_plus(query.strip())
+        cards = parse_cards(self.http.get_text(f"{SITE}/search/?q={q}"))
+        if cards:
+            return cards[:60]
+        # fall back to the autocomplete JSON the site's own search box uses
+        hints = self.http.get_json(f"{SITE}/search/hint/?q={q}")
+        cards = []
+        for item in hints if isinstance(hints, list) else []:
+            url = item.get("url") or ""
+            system = system_for_url(url)
+            if not system or not item.get("name"):
+                continue
+            cards.append({"name": htmllib.unescape(item["name"]), "url": url,
+                          "image": abs_url(item.get("thumbnailImageURL") or ""),
+                          "system": system,
+                          "console": SYSTEM_LABEL.get(system, ("", ""))[1]})
+        return cards[:60]
+
+    def console(self, slug, page=1):
+        page = max(1, int(page))
+        text = self.http.get_text(f"{SITE}/roms/{slug}/?page={page}&sort=popularity")
+        return parse_cards(text), page, parse_max_page(text)
+
+    def details(self, card):
+        text = self.http.get_text(abs_url(card["url"]))
+        return parse_game_page(text, card)
+
+
+# ---------------------------------------------------------------- rom files --
+class SourceError(Exception):
+    pass
+
+
+class ArchiveSource:
+    """Per-game files from an Internet Archive "no-intro" item."""
+
+    def __init__(self, cache_dir, http, log):
+        self.cache_dir = cache_dir
+        self.http = http
+        self.log = log
+        self.sources = {k: list(v) if isinstance(v, (list, tuple)) else [v]
+                        for k, v in SOURCES.items()}
+        if not archive_tool():
+            for system in sorted(SEVEN_Z_SYSTEMS):
+                if self.sources.pop(system, None):
+                    log(f"{system}: no 7z/bsdtar on this device, hiding its built-in "
+                        "7z-only source")
+        overrides = os.path.join(cache_dir, "sources.json")
+        if os.path.exists(overrides):
+            try:
+                with open(overrides, encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    for system, value in data.items():
+                        if isinstance(value, str):
+                            self.sources[str(system)] = [value]
+                        elif isinstance(value, list) and all(isinstance(v, str) for v in value):
+                            self.sources[str(system)] = list(value)
+            except (OSError, ValueError) as e:
+                log(f"sources.json ignored: {e}")
+
+    def items(self, system):
+        return self.sources.get(system) or []
+
+    def _item_files(self, item, refresh=False):
+        """[[name, size], ...] for one archive item (disk-cached)."""
+        path = os.path.join(self.cache_dir, "meta", item + ".json")
+        cached = None
+        if os.path.exists(path):
+            try:
+                with open(path, encoding="utf-8") as f:
+                    cached = json.load(f)
+            except (OSError, ValueError):
+                cached = None
+        fresh = cached and time.time() - float(cached.get("fetched", 0)) < 14 * 86400
+        if cached and fresh and not refresh:
+            return cached["files"]
+        try:
+            meta = self.http.get_json(f"{ARCHIVE}/metadata/{urllib.parse.quote(item)}",
+                                      timeout=90)
+            files = []
+            for f in meta.get("files", []):
+                name = f.get("name") or ""
+                if not name or name.endswith("/"):
+                    continue
+                try:
+                    size = int(f.get("size") or 0)
+                except ValueError:
+                    size = 0
+                files.append([name, size])
+            if not files:
+                raise SourceError("archive.org item is empty")
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"fetched": time.time(), "item": item, "files": files}, f)
+            os.replace(tmp, path)
+            return files
+        except HttpError as e:
+            if cached:
+                self.log(f"using stale file list for {item}: {e}")
+                return cached["files"]
+            raise SourceError(f"Could not read the archive.org item: {e}")
+
+    def files(self, system, refresh=False):
+        """[[name, size, item], ...] for a system, across its item(s)."""
+        items = self.items(system)
+        if not items:
+            raise SourceError(f"No ROM source for {system}")
+        out, errors = [], []
+        for item in items:
+            try:
+                out.extend([name, size, item]
+                           for name, size in self._item_files(item, refresh))
+            except SourceError as e:
+                errors.append(e)
+                self.log(f"{system}: skipping {item}: {e}")
+        if not out and errors:
+            raise errors[0]
+        return out
+
+    def find(self, system, name, refresh=False):
+        files = self.files(system, refresh)
+        match = match_rom(name, [f[0] for f in files])
+        if not match:
+            return None
+        entry = next(f for f in files if f[0] == match)
+        item = entry[2]
+        return {"name": match, "size": entry[1], "item": item,
+                "url": f"{ARCHIVE}/download/{urllib.parse.quote(item)}/"
+                       f"{urllib.parse.quote(match, safe='/')}"}
+
+
+# ---------------------------------------------------------------- installer --
+class InstallError(Exception):
+    pass
+
+
+def image_ext(data):
+    if not data:
+        return None
+    if data.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if data.startswith(b"\x89PNG"):
+        return ".png"
+    return None
+
+
+def archive_kind(path):
+    try:
+        with open(path, "rb") as f:
+            head = f.read(8)
+    except OSError:
+        return ""
+    if head[:2] == b"PK":
+        return "zip"
+    if head[:6] == b"7z\xbc\xaf\x27\x1c":
+        return "7z"
+    if head[:6] == b"Rar!\x1a\x07":
+        return "rar"
+    return ""
+
+
+def archive_tool():
+    for name in ("7z", "7za", "7zr", "bsdtar"):
+        found = shutil.which(name)
+        if found:
+            return found
+    return None
+
+
+def _flatten(dest):
+    """Move everything to the top of `dest` and drop the (now empty) folders."""
+    for root, _dirs, names in os.walk(dest, topdown=False):
+        for name in names:
+            src = os.path.join(root, name)
+            if root == dest:
+                continue
+            target = os.path.join(dest, safe_name(name))
+            stem, ext = os.path.splitext(target)
+            n = 2
+            while os.path.exists(target):
+                target = f"{stem}-{n}{ext}"
+                n += 1
+            shutil.move(src, target)
+        if root != dest:
+            try:
+                os.rmdir(root)
+            except OSError:
+                pass
+    return [os.path.join(dest, n) for n in sorted(os.listdir(dest))
+            if os.path.isfile(os.path.join(dest, n))]
+
+
+def extract_archive(path, dest, progress=None):
+    """Extract `path` into `dest` (flattened, no traversal). Returns file paths."""
+    os.makedirs(dest, exist_ok=True)
+    kind = archive_kind(path)
+    if kind == "zip":
+        try:
+            with zipfile.ZipFile(path) as z:
+                infos = [i for i in z.infolist() if not i.is_dir()]
+                if not infos:
+                    raise InstallError("the archive is empty")
+                for n, info in enumerate(infos, 1):
+                    base = os.path.basename(info.filename.replace("\\", "/"))
+                    if not base or base in (".", ".."):
+                        continue
+                    with z.open(info) as src, open(os.path.join(dest, safe_name(base)), "wb") as out:
+                        shutil.copyfileobj(src, out, 65536)
+                    if progress:
+                        progress(n / len(infos))
+            return _flatten(dest)
+        except zipfile.BadZipFile as e:
+            raise InstallError(f"broken zip: {e}")
+    if kind in ("7z", "rar"):
+        tool = archive_tool()
+        if not tool:
+            raise InstallError(f"the archive is {kind.upper()}, but this device has no "
+                               "7z/bsdtar to unpack it")
+        if os.path.basename(tool) == "bsdtar":
+            cmd = [tool, "-xf", path, "-C", dest]
+        else:
+            cmd = [tool, "x", "-y", "-o" + dest, path]
+        r = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        if r.returncode != 0:
+            raise InstallError(f"could not unpack the archive: "
+                               f"{r.stderr.decode('utf-8', 'replace').strip()[:200]}")
+        return _flatten(dest)
+    raise InstallError("unknown archive format")
+
+
+def pick_rom_files(paths, system):
+    """The ROM files in an extracted archive, primary first.
+
+    Single-file systems get exactly one file (an archive with a stray second ROM
+    must not turn into a multi-file game); disc systems keep the whole set
+    (a .cue plus its .bin tracks).
+    """
+    exts = SYSTEM_EXTS.get(system, [])
+    order = {e: i for i, e in enumerate(exts)}
+
+    def ext(p):
+        return os.path.splitext(p)[1].lower()
+
+    keep = [p for p in paths if ext(p) in order]
+    if not keep:
+        keep = [p for p in paths if ext(p) not in IGNORED_EXTS and ext(p)]
+    if not keep:
+        raise InstallError("the archive contains no ROM file")
+    keep.sort(key=lambda p: (order.get(ext(p), 99), -os.path.getsize(p)))
+    if system not in MULTI_FILE:
+        return keep[:1]
+    return keep
+
+
+def gamelist_add(path, game_path, fields, stamp=None):
+    """Add one <game> to a gamelist.xml (with a backup). Returns True if added."""
+    if os.path.exists(path):
+        with open(path, encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    else:
+        text = '<?xml version="1.0" encoding="UTF-8"?>\n<gameList>\n</gameList>\n'
+    marker = f"<path>{xml_esc(game_path)}</path>"
+    if marker in text:
+        return False
+    stamp = stamp or time.strftime("%Y%m%d-%H%M%S")
+    backup = f"{path}.before-romshelf-{stamp}"
+    if os.path.exists(path) and not os.path.exists(backup):
+        shutil.copy2(path, backup)
+    entry = ["  <game>", f"    <path>{xml_esc(game_path)}</path>"]
+    for tag in ("name", "desc", "image", "rating"):
+        if fields.get(tag):
+            entry.append(f"    <{tag}>{xml_esc(fields[tag])}</{tag}>")
+    entry.append("  </game>")
+    i = text.rfind("</gameList>")
+    if i < 0:
+        raise InstallError("gamelist.xml has no </gameList>")
+    new = text[:i] + "\n".join(entry) + "\n" + text[i:]
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(new)
+    os.replace(tmp, path)
+    return True
+
+
+def menu_entry(folder, system, rom_rel, name, cover, desc, rating):
+    """Write the box art and the gamelist entry for a ROM that is on disk.
+
+    Returns (image_rel, gamelist_added). Safe to call repeatedly.
+    """
+    image_rel = ""
+    if cover and image_ext(cover):
+        images = os.path.join(folder, "images")
+        img_name = os.path.splitext(os.path.basename(rom_rel))[0] + "-image" + image_ext(cover)
+        img_path = os.path.join(images, safe_name(img_name))
+        if not os.path.exists(img_path):
+            os.makedirs(images, exist_ok=True)
+            with open(img_path, "wb") as f:
+                f.write(cover)
+        image_rel = os.path.join("images", os.path.basename(img_path))
+    fields = {
+        "name": name,
+        "desc": (desc or "").strip()[:900],
+        "image": "./" + image_rel.replace(os.sep, "/") if image_rel else "",
+        "rating": f"{rating / 5:.2f}" if rating else "",
+    }
+    added = gamelist_add(os.path.join(folder, "gamelist.xml"),
+                         "./" + rom_rel.replace(os.sep, "/"), fields)
+    return image_rel.replace(os.sep, "/"), added
+
+
+def find_existing_rom(roms, system, archive_name):
+    """A real ROM from this archive that is already in the console folder."""
+    folder = os.path.join(roms, system)
+    stem = safe_name(strip_ext(os.path.basename(archive_name)), fallback="game")
+    for ext in SYSTEM_EXTS.get(system, []):
+        path = os.path.join(folder, stem + ext)
+        if not os.path.exists(path):
+            continue
+        if system in MULTI_FILE or os.path.getsize(path) > MIN_ROM_SIZE:
+            return path
+    return None
+
+
+def schedule_menu_reload(log):
+    """Ask ES to reload its lists after this process exits.
+
+    ES's /reloadgames handler posts a full reload to its UI thread, but that
+    thread is blocked while a game (this app) runs, so a reload sent now is
+    lost. A detached watcher waits for our pid to disappear, then calls the
+    endpoint while EmulationStation is idle again.
+    """
+    pid = os.getpid()
+    script = (
+        f"n=0; while kill -0 {pid} 2>/dev/null && [ $n -lt 7200 ]; do sleep 1; n=$((n+1)); done; "
+        "sleep 2; "
+        f"curl -s -m 15 --retry 3 --retry-delay 2 {ES_RELOAD} >/dev/null 2>&1"
+    )
+    try:
+        subprocess.Popen(["sh", "-c", script], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True, close_fds=True)
+        log(f"scheduled the EmulationStation reload for after pid {pid} exits")
+        return True
+    except OSError as e:
+        log(f"could not schedule the EmulationStation reload: {e}")
+        return False
+
+
+def install_game(roms, system, archive_path, archive_name, name, cover=None,
+                 desc="", rating=None, cache_dir=None, progress=None, log=None):
+    """Unpack a downloaded archive into the Knulli system folder.
+
+    A ROM that is already there is kept and (re)registered in the menu instead
+    of failing. Returns a summary dict; raises InstallError on real problems.
+    """
+    log = log or (lambda msg: None)
+
+    def step(stage, frac=None, text=None):
+        if progress:
+            progress(stage, frac, text)
+
+    folder = os.path.join(roms, system)
+    os.makedirs(folder, exist_ok=True)
+    base = safe_name(strip_ext(os.path.basename(archive_name)), fallback="game")
+    tmp_root = os.path.join(cache_dir or folder, "tmp")
+    os.makedirs(tmp_root, exist_ok=True)
+    work = os.path.join(tmp_root, hashlib.sha1(archive_path.encode()).hexdigest()[:12])
+    if os.path.isdir(work):
+        shutil.rmtree(work, ignore_errors=True)
+    try:
+        step("Extracting", 0.0, "Unpacking the archive")
+        paths = extract_archive(archive_path, work,
+                                lambda f: step("Extracting", f, "Unpacking the archive"))
+        keep = pick_rom_files(paths, system)
+
+        def ext_of(p):
+            return os.path.splitext(p)[1].lower()
+
+        exts = SYSTEM_EXTS.get(system) or []
+        if exts and ext_of(keep[0]) not in exts:
+            raise InstallError(f"the archive holds a {ext_of(keep[0])} file, which the "
+                               f"{system} system does not load (it takes {' '.join(exts)})")
+        if len(keep) == 1:
+            rom_rel = base + ext_of(keep[0])
+            destinations = [(keep[0], os.path.join(folder, rom_rel))]
+        else:
+            # multi-file game (a cue with its bin tracks, or several discs)
+            rom_rel = os.path.join(base, safe_name(os.path.basename(keep[0])))
+            destinations = [(p, os.path.join(folder, base, safe_name(os.path.basename(p))))
+                            for p in keep]
+        rom_abs = os.path.join(folder, rom_rel)
+        already = os.path.exists(rom_abs)
+        if already and system not in MULTI_FILE and os.path.getsize(rom_abs) <= MIN_ROM_SIZE:
+            os.remove(rom_abs)                         # a broken leftover
+            already = False
+        if already:
+            step("Registering", 0.75, "The ROM is already on disk")
+            size = os.path.getsize(rom_abs)
+        else:
+            step("Installing", 0.55, f"Copying to roms/{system}/")
+            for src, dst in destinations:
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                shutil.move(src, dst)
+            size = sum(os.path.getsize(dst) for _, dst in destinations)
+        step("Registering", 0.9, "Updating gamelist.xml")
+        image_rel, added = menu_entry(folder, system, rom_rel, name, cover, desc, rating)
+        return {"relpath": rom_rel.replace(os.sep, "/"), "size": size,
+                "image": image_rel, "gamelist": added, "already": already,
+                "folder": folder}
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+# ---------------------------------------------------------------- input ------
+# Joystick button ids of the Anbernic RG35XX controller (from Knulli's es_input.cfg).
+JOY_BUTTONS = {3: "a", 4: "b", 5: "y", 6: "x", 7: "l1", 8: "r1",
+               9: "select", 10: "start", 11: "menu", 13: "l2", 14: "r2"}
+KEYS = {
+    pygame.K_LEFT: "left", pygame.K_RIGHT: "right", pygame.K_UP: "up", pygame.K_DOWN: "down",
+    pygame.K_SPACE: "a", pygame.K_z: "a", pygame.K_x: "b", pygame.K_c: "x", pygame.K_v: "y",
+    pygame.K_RETURN: "start", pygame.K_ESCAPE: "start", pygame.K_BACKSPACE: "select",
+    pygame.K_q: "l1", pygame.K_e: "r1",
+}
+DEADZONE = 0.35
+
+
+class Input:
+    def __init__(self):
+        self.held = set()
+        self.pressed = set()
+        self.typed = ""
+        self.quit = False
+        self.joys = {}
+        pygame.joystick.init()
+        for i in range(pygame.joystick.get_count()):
+            self._open(i)
+
+    def _open(self, index):
+        try:
+            j = pygame.joystick.Joystick(index)
+            self.joys[j.get_instance_id()] = j
+        except pygame.error:
+            pass
+
+    def _set(self, name, on):
+        if on:
+            if name not in self.held:
+                self.pressed.add(name)
+            self.held.add(name)
+        else:
+            self.held.discard(name)
+
+    def poll(self):
+        self.pressed.clear()
+        self.typed = ""
+        if not pygame.display.get_init():
+            return
+        for e in pygame.event.get():
+            t = e.type
+            if t == pygame.QUIT:
+                self.quit = True
+            elif t in (pygame.KEYDOWN, pygame.KEYUP):
+                # Knulli's exit hotkey (Function + Start) sends Alt+F4
+                if t == pygame.KEYDOWN and e.key == pygame.K_F4 and e.mod & pygame.KMOD_ALT:
+                    self.quit = True
+                # Knulli's Pygame system also mirrors every pad button as a key press.
+                # With a controller connected we read it directly, so presses don't
+                # count twice; on a desktop the keyboard does the typing.
+                name = None if self.joys else KEYS.get(e.key)
+                if name:
+                    self._set(name, t == pygame.KEYDOWN)
+                if t == pygame.KEYDOWN and not self.joys:
+                    ch = e.unicode if hasattr(e, "unicode") else ""
+                    if ch and ch.isprintable() and ch not in "\t\r\n":
+                        self.typed += ch
+            elif t in (pygame.JOYBUTTONDOWN, pygame.JOYBUTTONUP):
+                name = JOY_BUTTONS.get(e.button)
+                if name:
+                    self._set(name, t == pygame.JOYBUTTONDOWN)
+            elif t == pygame.JOYHATMOTION:
+                x, y = e.value
+                self._set("left", x < 0)
+                self._set("right", x > 0)
+                self._set("up", y > 0)
+                self._set("down", y < 0)
+            elif t == pygame.JOYAXISMOTION:
+                v = e.value
+                if e.axis == 0:
+                    self._set("stick_left", v < -0.6)
+                    self._set("stick_right", v > 0.6)
+                elif e.axis == 1:
+                    self._set("stick_up", v < -0.6)
+                    self._set("stick_down", v > 0.6)
+            elif t == pygame.JOYDEVICEADDED:
+                self._open(e.device_index)
+            elif t == pygame.JOYDEVICEREMOVED:
+                self.joys.pop(e.instance_id, None)
+
+    def down(self, *names):
+        return any(n in self.held for n in names)
+
+    def hit(self, *names):
+        return any(n in self.pressed for n in names)
+
+    def menu_up(self):
+        return self.hit("up", "stick_up")
+
+    def menu_down(self):
+        return self.hit("down", "stick_down")
+
+    def menu_left(self):
+        return self.hit("left", "stick_left")
+
+    def menu_right(self):
+        return self.hit("right", "stick_right")
+
+    def quit_combo(self):
+        return ((self.down("select", "menu") and self.hit("start"))
+                or (self.down("start") and self.hit("select", "menu")))
+
+
+# ---------------------------------------------------------------- sound ------
+class Sounds:
+    """A handful of synthesized blips; no asset files."""
+
+    def __init__(self, enabled=True):
+        self.enabled = enabled
+        self.sounds = {}
+        if not enabled:
+            return
+        try:
+            if not pygame.mixer.get_init():
+                pygame.mixer.init(22050, -16, 1, 512)
+            rate, size, channels = pygame.mixer.get_init()
+            if size != -16:
+                self.enabled = False
+                return
+        except pygame.error:
+            self.enabled = False
+            return
+        self._add("move", [(660, 660, 0.025, "square")], 0.06, rate, channels)
+        self._add("ok", [(660, 660, 0.04, "square"), (990, 990, 0.07, "square")], 0.10, rate, channels)
+        self._add("back", [(420, 300, 0.05, "tri")], 0.10, rate, channels)
+        self._add("error", [(220, 160, 0.22, "tri")], 0.16, rate, channels)
+        self._add("done", [(523, 523, 0.07, "tri"), (659, 659, 0.07, "tri"),
+                           (784, 784, 0.16, "tri")], 0.16, rate, channels)
+
+    def _add(self, name, parts, vol, rate, channels):
+        import array
+        buf = array.array("h")
+        for f0, f1, dur, wave in parts:
+            n = max(1, int(rate * dur))
+            phase = 0.0
+            for i in range(n):
+                t = i / n
+                phase += (f0 + (f1 - f0) * t) / rate
+                p = phase % 1.0
+                if wave == "square":
+                    v = 1.0 if p < 0.5 else -1.0
+                else:
+                    v = 4.0 * abs(p - 0.5) - 1.0
+                env = min(1.0, i / (rate * 0.004)) * (1.0 - t) ** 1.6
+                buf.extend([int(v * env * vol * 32767)] * channels)
+        try:
+            self.sounds[name] = pygame.mixer.Sound(buffer=buf.tobytes())
+        except pygame.error:
+            self.enabled = False
+
+    def play(self, name):
+        if self.enabled:
+            s = self.sounds.get(name)
+            if s:
+                s.play()
+
+
+# ---------------------------------------------------------------- images -----
+class Images:
+    """Cover loader: disk cache, background downloads, decode on the main thread.
+
+    Workers only fetch bytes (and read the disk cache); pygame calls happen in
+    the game loop, which keeps SDL out of threads. Requests are made only for
+    the rows that are on screen, never for a whole search result.
+    """
+
+    def __init__(self, http, cache_dir, log):
+        self.http = http
+        self.dir = os.path.join(cache_dir, "covers")
+        os.makedirs(self.dir, exist_ok=True)
+        self.lock = threading.Lock()
+        self.ready = {}
+        self.data = {}
+        self.failed = set()
+        self.pending = set()
+        self.log = log
+
+    def _disk(self, url):
+        h = hashlib.sha1(url.encode()).hexdigest()[:24]
+        path = os.path.join(self.dir, h + ".img")
+        return path if os.path.exists(path) else None
+
+    def get(self, url, size):
+        if not url:
+            return None
+        key = (url, tuple(size))
+        with self.lock:
+            surf = self.ready.get(key)
+            if surf is not None:
+                return surf
+            payload = self.data.pop(key, None)
+            if payload is None:
+                if key in self.pending or key in self.failed:
+                    return None
+                self.pending.add(key)
+                threading.Thread(target=self._fetch, args=(key,), daemon=True).start()
+                return None
+        return self._decode(key, payload)
+
+    def _decode(self, key, payload):
+        url, size = key
+        try:
+            surf = pygame.image.load(io.BytesIO(payload))
+            if self._disk(url) is None:        # cache only images that decode
+                h = hashlib.sha1(url.encode()).hexdigest()[:24]
+                with open(os.path.join(self.dir, h + ".img"), "wb") as f:
+                    f.write(payload)
+            w, h = surf.get_size()
+            scale = min(size[0] / w, size[1] / h, 1.0)
+            if scale < 1.0:
+                new = (max(1, int(w * scale)), max(1, int(h * scale)))
+                try:
+                    surf = pygame.transform.smoothscale(surf, new)
+                except (pygame.error, ValueError):
+                    surf = pygame.transform.scale(surf, new)
+            with self.lock:
+                self.ready[key] = surf
+            return surf
+        except Exception as e:                                   # any bad image is "no image"
+            with self.lock:
+                self.failed.add(key)
+            self.log(f"cover {url}: {e}")
+            return None
+
+    def _fetch(self, key):
+        url, _size = key
+        try:
+            path = self._disk(url)
+            if path:
+                with open(path, "rb") as f:
+                    payload = f.read()
+            else:
+                payload = self.http.get_bytes(url, timeout=20)
+            with self.lock:
+                self.data[key] = payload
+        except Exception as e:
+            with self.lock:
+                self.failed.add(key)
+            self.log(f"cover {url}: {e}")
+        finally:
+            with self.lock:
+                self.pending.discard(key)
+
+
+# ---------------------------------------------------------------- app -------
+ROWS = 6              # result rows on screen
+CONSOLE_ROWS = 5      # console rows on screen
+ROW_H, ROW_GAP = 60, 3     # result row height and the gap between rows
+
+DEMO_RESULTS = [
+    ("Super Mario World", "snes", "/super-nintendo-rom-super-mario-world/",
+     "https://cache.downloadroms.io/static/ed62123ca636b0969a3c3351f78cb1abccc648a0/super-mario-world.jpg"),
+    ("Donkey Kong Country (V1.2)", "snes", "/super-nintendo-rom-donkey-kong-country-v12/",
+     "https://cache.downloadroms.io/static/747e8ac08d148b9b92cf435109535cd5d9ddc025/image.jpg"),
+    ("Super Mario All-Stars + Super Mario World", "snes",
+     "/super-nintendo-rom-super-mario-all-stars-super-mario-world/",
+     "https://cache.downloadroms.io/static/7e9171f40503fb87a85d7a09c415a139ef8f590e/image.jpeg"),
+    ("Super Mario Kart", "snes", "/super-nintendo-rom-super-mario-kart/",
+     "https://cache.downloadroms.io/static/1ecc7654723641c001d215e2a1f9c0047a88e857/image.jpeg"),
+    ("Legend of Zelda, The: A Link to the Past", "snes",
+     "/super-nintendo-rom-legend-of-zelda-the-a-link-to-the-past/",
+     "https://cache.downloadroms.io/static/a01bd2d47cd6e99f9d9826967020818cff9e46b1/image.jpeg"),
+    ("Ultimate Mortal Kombat 3", "snes", "/super-nintendo-rom-ultimate-mortal-kombat-3/",
+     "https://cache.downloadroms.io/static/766d802c09481454679e60cffdc720c361ac2082/image.jpeg"),
+]
+
+DEMO_INFO = {
+    "name": "Super Mario World", "system": "snes", "console": "SNES",
+    "url": "/super-nintendo-rom-super-mario-world/", "region": "USA",
+    "size": "347 kB", "rating": 3.77, "votes": 6336,
+    "image": DEMO_RESULTS[0][3],
+    "desc": ("Super Mario World ROM Download for Super Nintendo (SNES). Super Mario World "
+             "game is available to play online and download only on Roms Games. Super Mario "
+             "World ROM for Super Nintendo download requires an emulator to play the game "
+             "offline."),
+}
+
+
+class App:
+    def __init__(self, screen, headless=False, roms=DEFAULT_ROMS, offline=False):
+        self.screen = screen
+        self.headless = headless
+        self.roms = os.path.abspath(roms)
+        self.cache = os.path.join(self.roms, APP_DIR)
+        self.log_path = os.path.join(self.cache, "romshelf.log")
+        os.makedirs(self.cache, exist_ok=True)
+        self.http = Http(offline=offline)
+        self.catalog = Catalog(self.http)
+        self.source = ArchiveSource(self.cache, self.http, self.log)
+        self.images = Images(self.http, self.cache, self.log)
+        self.input = Input()
+        self.snd = Sounds(not headless)
+        self.events = queue.Queue()
+        self.fonts = {}
+        self.bg = None
+        self.running = True
+        self.gen = 0
+        self.cancel = threading.Event()
+        self.toast = None
+        self._free = None
+
+        self.state = "home"
+        self.home_sel = 0
+        self.query = ""
+        self.kb_index = 0
+        self.kb_from = "home"
+        self.results = []
+        self.results_title = ""
+        self.results_source = ("search", "")
+        self.results_page = 1
+        self.results_pages = 1
+        self.results_loading = False
+        self.sel = 0
+        self.top = 0
+        self.detail = None
+        self.detail_loading = False
+        self.console_sel = 0
+        self.console_top = 0
+        self.job = None
+        self.reload_scheduled = False
+        self.exit_at = 0.0
+
+    # ---------------------------------------------------------- basics
+    def log(self, msg):
+        line = time.strftime("%Y-%m-%d %H:%M:%S ") + str(msg)
+        try:
+            with open(self.log_path, "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+        except OSError:
+            pass
+        if self.headless:
+            print(line, flush=True)
+
+    def font(self, size, bold=False):
+        key = (size, bold)
+        if key not in self.fonts:
+            name = "DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf"
+            path = "/usr/share/fonts/dejavu/" + name
+            try:
+                f = (pygame.font.Font(path, size) if os.path.exists(path)
+                     else pygame.font.Font(None, int(size * 1.3)))
+            except (OSError, pygame.error):
+                f = pygame.font.Font(None, int(size * 1.3))
+            self.fonts[key] = f
+        return self.fonts[key]
+
+    def text(self, s, size, color, pos, anchor="topleft", bold=False):
+        surf = self.font(size, bold).render(str(s), True, color)
+        rect = surf.get_rect(**{anchor: pos})
+        self.screen.blit(surf, rect)
+        return rect
+
+    def free_space(self):
+        now = time.time()
+        if self._free and now - self._free[1] < 15:
+            return self._free[0]
+        try:
+            free = shutil.disk_usage(self.roms).free
+        except OSError:
+            free = 0
+        self._free = (free, now)
+        return free
+
+    def new_gen(self):
+        self.gen += 1
+        return self.gen
+
+    def say(self, msg, sound="error"):
+        self.toast = (msg, time.time() + 4.0)
+        if sound:
+            self.snd.play(sound)
+
+    def make_background(self):
+        bg = pygame.Surface((W, H))
+        for y in range(H):
+            t = y / (H - 1)
+            pygame.draw.line(bg, tuple(int(C_BG1[i] + (C_BG2[i] - C_BG1[i]) * t)
+                                       for i in range(3)), (0, y), (W, y))
+        grid = pygame.Surface((W, H), pygame.SRCALPHA)
+        for x in range(0, W, 32):
+            pygame.draw.line(grid, (255, 255, 255, 5), (x, 0), (x, H))
+        for y in range(0, H, 32):
+            pygame.draw.line(grid, (255, 255, 255, 5), (0, y), (W, y))
+        bg.blit(grid, (0, 0))
+        vignette = pygame.Surface((W, H), pygame.SRCALPHA)
+        for i in range(0, 40):                       # soft edge, no hard banding
+            pygame.draw.rect(vignette, (0, 0, 0, 3), (i, i, W - 2 * i, H - 2 * i), 1)
+        bg.blit(vignette, (0, 0))
+        return bg
+
+    # ---------------------------------------------------------- loop
+    def run(self, frames=0, seconds=0):
+        clock = pygame.time.Clock()
+        started = time.time()
+        n = 0
+        while self.running:
+            if not self.headless:
+                self.input.poll()
+                if self.input.quit or self.input.quit_combo():
+                    break
+            try:
+                self.handle_input()
+                self.drain_events()
+                self.draw()
+            except Exception as e:                          # never die to a black screen
+                self.log("UI error:\n" + traceback.format_exc())
+                self.job = None
+                self.state = "home"
+                self.say(f"Something went wrong ({type(e).__name__}) - see romshelf.log")
+            if not self.headless:
+                pygame.display.flip()
+            n += 1
+            clock.tick(FPS)
+            if self.exit_at and time.time() >= self.exit_at:
+                break
+            if frames and n >= frames:
+                break
+            if seconds and time.time() - started >= seconds:
+                break
+        return n
+
+    def drain_events(self):
+        while True:
+            try:
+                gen, kind, *payload = self.events.get_nowait()
+            except queue.Empty:
+                return
+            if gen != self.gen:
+                continue
+            if kind == "results":
+                self.results = payload[0]
+                self.results_loading = False
+                self.sel = self.top = 0
+                if not self.results:
+                    self.say("No games found")
+            elif kind == "details":
+                self.detail = payload[0]
+                self.detail_loading = False
+            elif kind == "page":
+                page, pages, cards = payload
+                self.results, self.results_page, self.results_pages = cards, page, pages
+                self.sel = self.top = 0
+                self.results_loading = False
+                if not cards:
+                    self.say("That page is empty")
+            elif kind == "progress":
+                if self.job is not None and self.job.get("state") == "running":
+                    self.job.update(stage=payload[0], frac=payload[1], text=payload[2])
+            elif kind == "installed":
+                _info, match, summary = payload
+                if self.job is not None:
+                    already = bool(summary.get("already"))
+                    self.job.update(state="done", frac=1.0, result=summary,
+                                    text=(f"{match['name']} is already on disk" if already
+                                          else f"{match['name']} installed"))
+                self.snd.play("done")
+            elif kind == "job_error":
+                if self.job is not None:
+                    self.job.update(state="error", error=payload[0], text=payload[0])
+                self.snd.play("error")
+            elif kind == "error":
+                self.results_loading = False
+                self.detail_loading = False
+                self.say(payload[0])
+
+    # ---------------------------------------------------------- actions
+    def open_keyboard(self, query=None):
+        self.query = "" if query is None else query
+        self.kb_index = 0
+        self.kb_from = self.state if self.state in ("home", "results", "consoles") else "home"
+        self.state = "keyboard"
+
+    def open_consoles(self):
+        self.state = "consoles"
+        self.console_sel = clamp(self.console_sel, 0, len(CONSOLES) - 1)
+        self.console_top = clamp(self.console_top, 0, max(0, len(CONSOLES) - CONSOLE_ROWS))
+
+    def start_search(self):
+        q = self.query.strip()
+        if not q:
+            self.say("Type a game name first", "back")
+            return
+        self.gen = self.new_gen()
+        gen = self.gen
+        self.state = "results"
+        self.results = []
+        self.sel = self.top = 0
+        self.results_source = ("search", q)
+        self.results_title = f"Search: {q}"
+        self.results_page = self.results_pages = 1
+        self.results_loading = True
+
+        def work():
+            try:
+                cards = self.catalog.search(q)
+                self.events.put((gen, "results", cards))
+            except Exception as e:
+                self.log(f"search {q!r}: {e}")
+                self.events.put((gen, "error", "Search failed - check the Wi-Fi"))
+        threading.Thread(target=work, daemon=True).start()
+
+    def browse(self, slug, page=1):
+        self.gen = self.new_gen()
+        gen = self.gen
+        self.state = "results"
+        self.results = []
+        self.sel = self.top = 0
+        self.results_source = ("console", slug)
+        self.results_title = SLUGS[slug][0]
+        self.results_page = page
+        self.results_pages = max(1, page)
+        self.results_loading = True
+
+        def work():
+            try:
+                cards, p, pages = self.catalog.console(slug, page)
+                self.events.put((gen, "page", p, pages, cards))
+            except Exception as e:
+                self.log(f"console {slug} page {page}: {e}")
+                self.events.put((gen, "error", "Could not load that console - check the Wi-Fi"))
+        threading.Thread(target=work, daemon=True).start()
+
+    def open_detail(self, card):
+        self.gen = self.new_gen()
+        gen = self.gen
+        self.detail = dict(card)
+        self.detail_loading = True
+        self.state = "detail"
+
+        def work():
+            try:
+                info = self.catalog.details(card)
+                self.events.put((gen, "details", info))
+            except Exception as e:
+                self.log(f"details {card.get('url')}: {e}")
+                self.events.put((gen, "error", "Could not load the game page"))
+        threading.Thread(target=work, daemon=True).start()
+
+    def start_install(self):
+        info = self.detail or {}
+        self.cancel.clear()
+        self.job = {"state": "running", "stage": "Preparing", "frac": 0.0,
+                    "text": "Starting", "name": info.get("name", "game"), "info": info}
+        self.state = "install"
+        self.gen = self.new_gen()
+        threading.Thread(target=self._install_worker, args=(self.gen, info), daemon=True).start()
+
+    def schedule_reload(self):
+        """Reload the menu once this app exits (ES ignores it while we run)."""
+        if not self.reload_scheduled:
+            self.reload_scheduled = schedule_menu_reload(self.log)
+
+    def refresh_and_quit(self):
+        """Reload the menu and leave the app so ES can apply it."""
+        self.schedule_reload()
+        self.say("Refreshing the menu, then closing ROM Shelf...", "ok")
+        if not self.exit_at:
+            self.exit_at = time.time() + 1.3
+
+    def _install_worker(self, gen, info):
+        archive = None
+        try:
+            system = info.get("system")
+            name = info.get("name") or ""
+            if not self.source.items(system):
+                raise InstallError(f"No ROM source for {info.get('console') or system}. "
+                                   "Add one in .romshelf/sources.json")
+            self.events.put((gen, "progress", "Looking up", 0.02,
+                             "Reading the No-Intro file list"))
+            match = self.source.find(system, name)
+            if not match:
+                raise InstallError(f"'{name}' is not in the {info.get('console') or system} "
+                                   "No-Intro set, so there is nothing to download")
+            existing = find_existing_rom(self.roms, system, match["name"])
+            if existing:
+                rel = os.path.relpath(existing, os.path.join(self.roms, system))
+                self.events.put((gen, "progress", "Registering", 0.3,
+                                 "The ROM is already on disk - refreshing its menu entry"))
+                cover = b""
+                if info.get("image"):
+                    try:
+                        cover = self.http.get_bytes(info["image"], timeout=25)
+                    except Exception as e:                        # art is optional
+                        self.log(f"box art {info['image']}: {e}")
+                folder = os.path.join(self.roms, system)
+                image_rel, added = menu_entry(folder, system, rel, name or match["name"],
+                                              cover, info.get("desc", ""), info.get("rating"))
+                summary = {"relpath": rel.replace(os.sep, "/"),
+                           "size": os.path.getsize(existing), "image": image_rel,
+                           "gamelist": added, "already": True, "folder": folder}
+                self.schedule_reload()
+                self.events.put((gen, "installed", info, match, summary))
+                return
+            free = shutil.disk_usage(self.roms).free
+            if match["size"] and free < match["size"] * 2 + (32 << 20):
+                raise InstallError(f"Not enough space: {human_size(free)} free, "
+                                   f"{human_size(match['size'])} needed")
+            tmp = os.path.join(self.cache, "tmp")
+            os.makedirs(tmp, exist_ok=True)
+            ext = os.path.splitext(match["name"])[1].lower() or ".zip"
+            archive = os.path.join(tmp, hashlib.sha1(match["name"].encode()).hexdigest()[:12] + ext)
+
+            def on_bytes(done, total):
+                frac = 0.05 + 0.72 * ((done / total) if total else 0)
+                text = (f"{human_size(done)} of {human_size(total)}" if total
+                        else human_size(done))
+                self.events.put((gen, "progress", "Downloading", frac, text))
+
+            self.events.put((gen, "progress", "Downloading", 0.05,
+                             human_size(match["size"]) if match["size"] else "Starting"))
+            self.http.download(match["url"], archive, on_bytes, self.cancel)
+            if self.cancel.is_set():
+                raise InstallError("Cancelled")
+            cover = b""
+            if info.get("image"):
+                self.events.put((gen, "progress", "Box art", 0.8, "Downloading the cover"))
+                try:
+                    cover = self.http.get_bytes(info["image"], timeout=25)
+                except Exception as e:                            # art is optional
+                    self.log(f"box art {info['image']}: {e}")
+            summary = install_game(
+                self.roms, system, archive, match["name"], name or match["name"], cover,
+                info.get("desc", ""), info.get("rating"), self.cache,
+                lambda stage, frac, text: self.events.put(
+                    (gen, "progress", stage, 0.82 + 0.16 * (frac or 0), text)),
+                self.log)
+            self.schedule_reload()
+            self.events.put((gen, "installed", info, match, summary))
+        except InstallError as e:
+            self.events.put((gen, "job_error", str(e)))
+        except HttpError as e:
+            msg = "Cancelled" if self.cancel.is_set() else f"Download failed: {e}"
+            self.events.put((gen, "job_error", msg))
+        except Exception as e:                                    # report, never crash the UI
+            self.log("install failed:\n" + traceback.format_exc())
+            self.events.put((gen, "job_error", f"Unexpected error: {e}"))
+        finally:
+            if archive and os.path.exists(archive):
+                try:
+                    os.remove(archive)
+                except OSError:
+                    pass
+
+    # ---------------------------------------------------------- input
+    KEYBOARD_LAYOUT = [
+        list("ABCDEFGHIJ"),
+        list("KLMNOPQRST"),
+        list("UVWXYZ0123"),
+        list("456789") + ["SPACE", "-", "DEL", "CLEAR"],
+    ]
+
+    def kb_keys(self):
+        return [k for row in self.KEYBOARD_LAYOUT for k in row]
+
+    def handle_input(self):
+        handler = getattr(self, "handle_" + self.state, None)
+        if handler:
+            handler()
+
+    def handle_home(self):
+        i = self.input
+        if (i.menu_left() or i.menu_up()) and self.home_sel != 0:
+            self.home_sel = 0
+            self.snd.play("move")
+        if (i.menu_right() or i.menu_down()) and self.home_sel != 1:
+            self.home_sel = 1
+            self.snd.play("move")
+        if i.hit("a"):
+            self.snd.play("ok")
+            if self.home_sel == 0:
+                self.open_keyboard("")
+            else:
+                self.open_consoles()
+        elif i.hit("start"):
+            self.open_keyboard("")
+        elif i.hit("y"):
+            self.refresh_and_quit()
+
+    def handle_keyboard(self):
+        i = self.input
+        keys = self.kb_keys()
+        if i.typed:
+            room = 40 - len(self.query)
+            if room > 0:
+                self.query += i.typed[:room]
+        if i.menu_left() and self.kb_index > 0:
+            self.kb_index -= 1
+            self.snd.play("move")
+        if i.menu_right() and self.kb_index < len(keys) - 1:
+            self.kb_index += 1
+            self.snd.play("move")
+        if i.menu_up() and self.kb_index >= 10:
+            self.kb_index -= 10
+            self.snd.play("move")
+        if i.menu_down() and self.kb_index < len(keys) - 10:
+            self.kb_index += 10
+            self.snd.play("move")
+
+        def add(ch):
+            if len(self.query) < 40:
+                self.query += ch
+                self.snd.play("move")
+
+        if i.hit("a"):
+            key = keys[self.kb_index] if 0 <= self.kb_index < len(keys) else None
+            if key == "DEL":
+                self.query = self.query[:-1]
+                self.snd.play("back")
+            elif key == "CLEAR":
+                self.query = ""
+                self.snd.play("back")
+            elif key == "SPACE":
+                add(" ")
+            elif key:
+                add(key)
+        if i.hit("b"):
+            self.query = self.query[:-1]
+            self.snd.play("back")
+        if i.hit("x"):
+            add(" ")
+        if i.hit("y"):
+            self.query = ""
+            self.snd.play("back")
+        if i.hit("start"):
+            self.start_search()
+        elif i.hit("select"):
+            self.state = self.kb_from
+            self.snd.play("back")
+
+    def handle_results(self):
+        i = self.input
+        if i.hit("b") or i.hit("select"):
+            self.new_gen()
+            self.snd.play("back")
+            if self.results_source[0] == "console":
+                self.state = "consoles"
+            else:
+                self.open_keyboard(self.results_source[1])
+            return
+        if i.hit("start"):
+            self.open_keyboard(self.query)
+            return
+        if self.results_loading:
+            return
+        if i.menu_up():
+            self.move_sel(-1)
+        if i.menu_down():
+            self.move_sel(1)
+        if i.hit("l1"):
+            self.page_step(-1)
+        if i.hit("r1"):
+            self.page_step(1)
+        if i.hit("a") and self.results:
+            self.snd.play("ok")
+            self.open_detail(self.results[clamp(self.sel, 0, len(self.results) - 1)])
+
+    def move_sel(self, d):
+        if not self.results:
+            return
+        before = self.sel
+        self.sel = clamp(self.sel + d, 0, len(self.results) - 1)
+        if self.results_source[0] != "search":
+            self.top = clamp(self.top, self.sel - ROWS + 1, self.sel)
+            self.top = clamp(self.top, 0, max(0, len(self.results) - ROWS))
+        if self.sel != before:
+            self.snd.play("move")
+
+    def page_step(self, d):
+        if self.results_source[0] == "search":
+            pages = max(1, (len(self.results) + ROWS - 1) // ROWS)
+            page = clamp(self.sel // ROWS + d, 0, pages - 1)
+            if page != self.sel // ROWS:
+                self.sel = page * ROWS
+                self.snd.play("move")
+        else:
+            target = clamp(self.results_page + d, 1, max(1, self.results_pages))
+            if target != self.results_page:
+                self.browse(self.results_source[1], target)
+                self.snd.play("move")
+
+    def handle_detail(self):
+        i = self.input
+        if i.hit("b") or i.hit("select"):
+            self.new_gen()
+            self.state = "results"
+            self.snd.play("back")
+        elif i.hit("a") and not self.detail_loading:
+            if self.detail and self.detail.get("system"):
+                self.snd.play("ok")
+                self.start_install()
+            else:
+                self.say("This game has no console in the catalogue")
+
+    def handle_consoles(self):
+        i = self.input
+        if i.menu_up() and self.console_sel > 0:
+            self.console_sel -= 1
+            self.snd.play("move")
+        if i.menu_down() and self.console_sel < len(CONSOLES) - 1:
+            self.console_sel += 1
+            self.snd.play("move")
+        self.console_top = clamp(self.console_top, self.console_sel - CONSOLE_ROWS + 1, self.console_sel)
+        self.console_top = clamp(self.console_top, 0, max(0, len(CONSOLES) - CONSOLE_ROWS))
+        if i.hit("a"):
+            self.snd.play("ok")
+            self.browse(CONSOLES[self.console_sel][0])
+        elif i.hit("b") or i.hit("select"):
+            self.state = "home"
+            self.snd.play("back")
+        elif i.hit("start"):
+            self.open_keyboard("")
+
+    def handle_install(self):
+        i = self.input
+        state = (self.job or {}).get("state")
+        if state == "running":
+            if i.hit("b") or i.hit("select"):
+                self.cancel.set()
+                self.job["stage"] = "Cancelling"
+                self.job["text"] = "Stopping the download"
+        elif i.hit("a") or i.hit("b"):
+            self.job = None
+            self.state = "detail" if self.detail else "home"
+            self.snd.play("back")
+        elif i.hit("y"):
+            self.refresh_and_quit()
+
+    # ---------------------------------------------------------- list window
+    def window(self):
+        """(items, selected row, page number, page count) for the list screen."""
+        if not self.results:
+            return [], 0, 1, 1
+        if self.results_source[0] == "search":
+            pages = max(1, (len(self.results) + ROWS - 1) // ROWS)
+            page = min(self.sel // ROWS + 1, pages)
+            start = (page - 1) * ROWS
+            return self.results[start:start + ROWS], self.sel - start, page, pages
+        return (self.results[self.top:self.top + ROWS], self.sel - self.top,
+                self.results_page, self.results_pages)
+
+    # ---------------------------------------------------------- drawing
+    def chrome(self, title="", subtitle="", accent=C_ACCENT):
+        s = self.screen
+        if self.bg is None:
+            self.bg = self.make_background()
+        s.blit(self.bg, (0, 0))
+        pygame.draw.rect(s, (10, 10, 26), (0, 0, W, 52))
+        pygame.draw.line(s, C_LINE, (0, 52), (W, 52))
+        pygame.draw.rect(s, accent, (14, 15, 22, 22), border_radius=5)
+        self.text("RS", 12, (6, 8, 20), (25, 26), "center", bold=True)
+        self.text("ROM SHELF", 22, C_TEXT, (46, 26), "midleft", bold=True)
+        x = 46 + self.font(22, True).size("ROM SHELF")[0] + 18
+        if title:
+            room = W - 16 - x
+            if subtitle:
+                room -= self.font(13).size(subtitle)[0] + 24
+            self.text(ellipsize(self.font(14, True), title, max(50, room)), 14, accent,
+                      (x, 27), "midleft", bold=True)
+        if subtitle:
+            self.text(subtitle, 13, C_DIM, (W - 16, 27), "midright")
+
+    def footer(self, hints):
+        s = self.screen
+        pygame.draw.rect(s, (10, 10, 26), (0, H - 36, W, 36))
+        pygame.draw.line(s, C_LINE, (0, H - 36), (W, H - 36))
+        x = 12
+        for key, label in hints:
+            w = self.font(11, True).size(key)[0] + 12
+            rect = pygame.Rect(x, H - 27, max(22, w), 19)
+            pygame.draw.rect(s, C_PANEL2, rect, border_radius=5)
+            pygame.draw.rect(s, C_LINE, rect, 1, border_radius=5)
+            self.text(key, 11, C_ACCENT, rect.center, "center", bold=True)
+            x = rect.right + 5
+            self.text(label, 12, C_DIM, (x, H - 17), "midleft")
+            x += self.font(12).size(label)[0] + 14
+
+    def toast_draw(self):
+        if not self.toast:
+            return
+        text, until = self.toast
+        if time.time() > until:
+            self.toast = None
+            return
+        f = self.font(13)
+        lines = wrap(f, text, 430, 2)
+        w = max(f.size(line)[0] for line in lines) + 28
+        h = 18 * len(lines) + 16
+        rect = pygame.Rect((W - w) // 2, H - 48 - h, w, h)
+        panel = pygame.Surface(rect.size, pygame.SRCALPHA)
+        panel.fill((20, 10, 30, 238))
+        self.screen.blit(panel, rect.topleft)
+        pygame.draw.rect(self.screen, C_ACCENT2, rect, 1, border_radius=8)
+        for n, line in enumerate(lines):
+            self.text(line, 13, C_TEXT, (rect.centerx, rect.y + 13 + n * 18), "midtop")
+
+    def button(self, rect, label, selected, size=16):
+        fill = C_PANEL2 if selected else C_PANEL
+        pygame.draw.rect(self.screen, fill, rect, border_radius=10)
+        pygame.draw.rect(self.screen, C_ACCENT if selected else C_LINE, rect,
+                         2 if selected else 1, border_radius=10)
+        if selected:
+            pygame.draw.rect(self.screen, scale_col(C_ACCENT, 0.25), rect.inflate(8, 8),
+                             1, border_radius=12)
+        if label:
+            self.text(label, size, C_TEXT if selected else C_DIM, rect.center,
+                      "center", bold=True)
+
+    def cover(self, rect, url, radius=8, anchor="center"):
+        surf = self.images.get(url, rect.size)
+        if surf is not None:
+            r = (surf.get_rect(topleft=rect.topleft) if anchor == "topleft"
+                 else surf.get_rect(center=rect.center))
+            self.screen.blit(surf, r)
+            pygame.draw.rect(self.screen, C_LINE, r.inflate(2, 2), 1, border_radius=radius)
+            return r
+        pygame.draw.rect(self.screen, C_PANEL, rect, border_radius=radius)
+        pygame.draw.rect(self.screen, C_LINE, rect, 1, border_radius=radius)
+        self.text("?", 28, C_DIM2, rect.center, "center", bold=True)
+        return rect
+
+    def chip(self, x, y, text, color=C_ACCENT, height=22):
+        f = self.font(12, True)
+        w = f.size(text)[0] + 20
+        rect = pygame.Rect(x, y, w, height)
+        pygame.draw.rect(self.screen, scale_col(color, 0.22), rect, border_radius=height // 2)
+        pygame.draw.rect(self.screen, color, rect, 1, border_radius=height // 2)
+        self.text(text, 12, color, rect.center, "center", bold=True)
+        return rect
+
+    # ---------------------------------------------------------- screens
+    def draw(self):
+        getattr(self, "draw_" + self.state, self.draw_home)()
+        self.toast_draw()
+
+    def draw_home(self):
+        self.chrome("browse & install", f"{human_size(self.free_space())} free")
+        self.text("Fill your handheld from the couch.", 15, C_DIM, (26, 64))
+        tiles = [
+            (pygame.Rect(24, 92, 284, 124), "SEARCH", "find a game by name"),
+            (pygame.Rect(332, 92, 284, 124), "CONSOLES", "browse every game"),
+        ]
+        for n, (rect, label, sub) in enumerate(tiles):
+            self.button(rect, "", self.home_sel == n)
+            self.text(label, 26, C_TEXT if self.home_sel == n else C_DIM,
+                      (rect.centerx, rect.y + 46), "center", bold=True)
+            self.text(sub, 13, C_DIM2, (rect.centerx, rect.y + 80), "center")
+            if self.home_sel == n:
+                pygame.draw.polygon(self.screen, C_ACCENT, [
+                    (rect.centerx - 7, rect.bottom - 17), (rect.centerx + 7, rect.bottom - 17),
+                    (rect.centerx, rect.bottom - 7)])
+        panel = pygame.Rect(24, 230, 592, 192)
+        pygame.draw.rect(self.screen, C_PANEL, panel, border_radius=10)
+        pygame.draw.rect(self.screen, C_LINE, panel, 1, border_radius=10)
+        self.text("THIS HANDHELD", 12, C_ACCENT, (40, 246), bold=True)
+        rows = [
+            ("ROM folder", self.roms),
+            ("Free space", human_size(self.free_space())),
+            ("Catalogue", "romsgames.net - titles, covers, descriptions"),
+            ("ROM files", "archive.org no-intro sets"),
+        ]
+        y = 272
+        for label, value in rows:
+            self.text(label, 14, C_DIM, (40, y))
+            self.text(ellipsize(self.font(14), value, 410), 14, C_TEXT, (168, y))
+            y += 28
+        self.text("Only download games you own.", 12, C_GOLD, (40, 396), bold=True)
+        self.footer([("A", "open"), ("START", "search"), ("Y", "refresh & exit"),
+                     ("SELECT+START", "quit")])
+
+    def draw_keyboard(self):
+        self.chrome("search", f"{len(self.query)}/40")
+        box = pygame.Rect(24, 58, 592, 46)
+        pygame.draw.rect(self.screen, C_PANEL, box, border_radius=8)
+        pygame.draw.rect(self.screen, C_ACCENT if self.query else C_LINE, box,
+                         2 if self.query else 1, border_radius=8)
+        shown = self.query or "Type a game name"
+        self.text(ellipsize(self.font(24, True), shown, 540), 24,
+                  C_TEXT if self.query else C_DIM2, (40, box.centery), "midleft", bold=True)
+        if int(time.time() * 2) % 2 == 0:
+            caret_x = 40 + min(self.font(24, True).size(self.query)[0], 540) + 2
+            pygame.draw.rect(self.screen, C_ACCENT, (caret_x, box.y + 11, 2, 24))
+        keys = self.kb_keys()
+        kw, kh, gap = 56, 40, 4
+        for n, key in enumerate(keys):
+            if key is None:
+                continue
+            row, col = divmod(n, 10)
+            rect = pygame.Rect(24 + col * (kw + gap), 120 + row * (kh + gap), kw, kh)
+            selected = n == self.kb_index
+            pygame.draw.rect(self.screen, C_PANEL2 if selected else C_PANEL, rect, border_radius=6)
+            pygame.draw.rect(self.screen, C_ACCENT if selected else C_LINE, rect,
+                             2 if selected else 1, border_radius=6)
+            label = {"SPACE": "SPACE", "DEL": "DEL"}.get(key, key)
+            size = 11 if label in ("SPACE", "DEL", "CLEAR") else 18
+            self.text(label, size, C_TEXT if selected else C_DIM, rect.center, "center", bold=True)
+        self.text("A type    B delete    X space    Y clear", 13, C_DIM, (24, 308))
+        self.text("START search    SELECT close", 13, C_DIM, (24, 328))
+        panel = pygame.Rect(24, 348, 592, 84)
+        pygame.draw.rect(self.screen, C_PANEL, panel, border_radius=10)
+        pygame.draw.rect(self.screen, C_LINE, panel, 1, border_radius=10)
+        self.text("HOW IT WORKS", 11, C_ACCENT, (40, 358), bold=True)
+        steps = [
+            "1. Search romsgames.net for the game you want.",
+            "2. Pick a cover, press A, then A again to install.",
+            "3. The ROM, box art and menu entry are written for you.",
+        ]
+        for n, line in enumerate(steps):
+            self.text(line, 13, C_TEXT if n < 2 else C_DIM, (40, 376 + n * 19))
+        self.footer([("A", "type"), ("B", "delete"), ("START", "search"), ("SELECT", "close")])
+
+    def spinner(self, cx, cy, label):
+        self.text(label, 13, C_DIM, (cx, cy - 26), "center")
+        for n in range(8):
+            ang = time.time() * 5 + n * 0.785
+            x = cx + int(22 * math.cos(ang))
+            y = cy + int(22 * math.sin(ang))
+            col = scale_col(C_ACCENT, 0.25 + 0.75 * (n / 8))
+            pygame.draw.circle(self.screen, col, (x, y), 3)
+
+    def draw_results(self):
+        items, row, page, pages = self.window()
+        sub = f"{page}/{pages}" if items else ""
+        self.chrome(self.results_title, sub)
+        if self.results_loading:
+            self.spinner(W // 2, 230, "Reading the catalogue...")
+            self.footer([("B", "back")])
+            return
+        if not items:
+            self.text("Nothing found.", 22, C_DIM, (W // 2, 190), "center", bold=True)
+            self.text("Try a shorter name, or browse by console.", 14, C_DIM2,
+                      (W // 2, 226), "center")
+            self.footer([("B", "back"), ("START", "search")])
+            return
+        for n, card in enumerate(items):
+            rect = pygame.Rect(12, 52 + n * (ROW_H + ROW_GAP), 616, ROW_H)
+            selected = n == row
+            pygame.draw.rect(self.screen, C_PANEL2 if selected else C_PANEL, rect, border_radius=8)
+            pygame.draw.rect(self.screen, C_ACCENT if selected else C_LINE, rect,
+                             2 if selected else 1, border_radius=8)
+            if selected:
+                pygame.draw.rect(self.screen, C_ACCENT, (rect.x, rect.y + 10, 4, ROW_H - 20),
+                                 border_radius=2)
+            thumb = pygame.Rect(rect.x + 10, rect.y + 3, 46, ROW_H - 6)
+            self.cover(thumb, card.get("image", ""), radius=4)
+            self.text(ellipsize(self.font(18, True), card.get("name", ""), 455), 18, C_TEXT,
+                      (rect.x + 68, rect.y + 7), bold=True)
+            system = card.get("system")
+            label = SYSTEM_LABEL.get(system, ("", ""))[0]
+            self.text(label, 13, C_ACCENT, (rect.x + 68, rect.y + 33))
+            if selected:
+                self.text("A >", 13, C_ACCENT, (rect.right - 12, rect.centery), "midright", bold=True)
+        self.footer([("A", "details"), ("B", "back"), ("L1/R1", "page"), ("START", "search")])
+
+    def draw_detail(self):
+        info = self.detail or {}
+        self.chrome("game", info.get("console", ""))
+        cover_rect = pygame.Rect(20, 58, 196, 262)
+        drawn = self.cover(cover_rect, info.get("image", ""), anchor="topleft")
+        self.text(ellipsize(self.font(11), info.get("url", ""), 220), 11, C_DIM2,
+                  (cover_rect.centerx, drawn.bottom + 12), "center")
+        if info.get("console"):
+            ghost = self.font(52, True).render(info["console"], True, scale_col(C_ACCENT, 0.22))
+            self.screen.blit(ghost, ghost.get_rect(bottomleft=(26, 438)))
+        x, wid = 234, 386
+        y = 56
+        for line in wrap(self.font(24, True), info.get("name", "Game"), wid, 2):
+            self.text(line, 24, C_TEXT, (x, y), bold=True)
+            y += 30
+        y += 6
+        cx = x
+        for label, color in ((info.get("console") or "?", C_ACCENT),
+                             (info.get("region") or "", C_ACCENT2),
+                             (info.get("size") or "", C_GOLD)):
+            if label:
+                cx = self.chip(cx, y, label, color).right + 6
+        y += 30
+        if info.get("rating"):
+            votes = f"  ({info['votes']:,} ratings)" if info.get("votes") else ""
+            self.text(f"{info['rating']:.1f}/5{votes}", 14, C_GOLD, (x, y))
+        elif self.detail_loading:
+            self.text("Loading details...", 14, C_DIM, (x, y))
+        y += 26
+        pygame.draw.line(self.screen, C_LINE, (x, y), (x + wid, y))
+        y += 12
+        self.text("ABOUT", 11, C_DIM, (x, y), bold=True)
+        y += 18
+        body = info.get("desc") or ("No description on the store page." if not self.detail_loading
+                                    else "")
+        lines = wrap(self.font(15), body, wid, max(1, (382 - y) // 19))
+        for line in lines:
+            self.text(line, 15, C_TEXT if body else C_DIM2, (x, y))
+            y += 19
+        items = self.source.items(info.get("system"))
+        note = (f"ROM file: archive.org - {', '.join(items)}" if items
+                else "No ROM file source for this console yet.")
+        y = max(y + 10, 388)
+        self.text(note, 12, C_OK if items else C_GOLD, (x, y), bold=True)
+        self.text(f"Installs to roms/{info.get('system', '?')}/ and adds the box art.",
+                  12, C_DIM2, (x, y + 18))
+        self.text("Box art and details: romsgames.net", 12, C_DIM2, (x, y + 36))
+        if items:
+            self.footer([("A", "download & install"), ("B", "back")])
+        else:
+            self.footer([("B", "back")])
+
+    def draw_consoles(self):
+        self.chrome("consoles", f"{len(CONSOLES)} listed")
+        self.text("Pick a console, then browse its games.", 14, C_DIM, (24, 58))
+        for n in range(self.console_top, min(len(CONSOLES), self.console_top + CONSOLE_ROWS)):
+            slug, label, system, short = CONSOLES[n]
+            y = 84 + (n - self.console_top) * 70
+            rect = pygame.Rect(12, y, 616, 66)
+            selected = n == self.console_sel
+            pygame.draw.rect(self.screen, C_PANEL2 if selected else C_PANEL, rect, border_radius=8)
+            pygame.draw.rect(self.screen, C_ACCENT if selected else C_LINE, rect,
+                             2 if selected else 1, border_radius=8)
+            badge = pygame.Rect(rect.x + 12, rect.y + 9, 56, 48)
+            pygame.draw.rect(self.screen, scale_col(C_ACCENT, 0.18), badge, border_radius=6)
+            pygame.draw.rect(self.screen, C_ACCENT if selected else C_LINE, badge, 1, border_radius=6)
+            self.text(short, 13, C_ACCENT, badge.center, "center", bold=True)
+            self.text(label, 18, C_TEXT, (rect.x + 80, rect.y + 8), bold=True)
+            self.text(f"roms/{system}", 13, C_DIM, (rect.x + 80, rect.y + 34))
+            has_source = bool(self.source.items(system))
+            self.text("archive.org" if has_source else "browse only", 12,
+                      C_OK if has_source else C_GOLD, (rect.right - 14, rect.centery),
+                      "midright", bold=True)
+        if len(CONSOLES) > CONSOLE_ROWS:
+            frac = self.console_sel / max(1, len(CONSOLES) - 1)
+            top = 84 + int(frac * (CONSOLE_ROWS * 70 - 40))
+            pygame.draw.rect(self.screen, C_LINE, (W - 4, top, 3, 40), border_radius=1)
+        self.footer([("A", "browse"), ("B", "back"), ("START", "search")])
+
+    def draw_install(self):
+        job = self.job or {}
+        state = job.get("state", "running")
+        title = {"running": "Installing", "done": "Installed", "error": "Not installed"}[state]
+        color = {"running": C_ACCENT, "done": C_OK, "error": C_ERR}[state]
+        if state == "done" and (job.get("result") or {}).get("already"):
+            title = "Already on disk"
+        self.chrome(title.lower(), "")
+        panel = pygame.Rect(44, 76, 552, 344)
+        pygame.draw.rect(self.screen, C_PANEL, panel, border_radius=12)
+        pygame.draw.rect(self.screen, color, panel, 2, border_radius=12)
+        pygame.draw.circle(self.screen, scale_col(color, 0.22), (88, 124), 25)
+        pygame.draw.circle(self.screen, color, (88, 124), 25, 2)
+        icon = {"running": ">>", "done": "OK", "error": "!"}[state]
+        self.text(icon, 15 if icon != ">>" else 14, color, (88, 124), "center", bold=True)
+        self.text(title.upper(), 14, color, (128, 108), bold=True)
+        name = job.get("name", "")
+        for line in wrap(self.font(20, True), name, 430, 1):
+            self.text(line, 20, C_TEXT, (128, 128), bold=True)
+        y = 182
+        if state == "running":
+            stage = job.get("stage", "")
+            self.text(stage, 14, color, (68, y), bold=True)
+            frac = clamp(job.get("frac") or 0, 0, 1)
+            bar = pygame.Rect(68, y + 26, 504, 16)
+            pygame.draw.rect(self.screen, C_PANEL2, bar, border_radius=8)
+            if frac > 0:
+                fill = pygame.Rect(bar.x, bar.y, max(8, int(bar.w * frac)), bar.h)
+                pygame.draw.rect(self.screen, color, fill, border_radius=8)
+            self.text(job.get("text", ""), 13, C_DIM, (68, y + 52))
+            self.text(f"{int(frac * 100)}%", 13, C_DIM, (572, y + 52), "midright")
+            info = job.get("info") or {}
+            system = info.get("system") or "?"
+            self.text(f"Installs to roms/{system}/  -  box art and gamelist entry included",
+                      12, C_DIM2, (68, 300))
+            self.text("B cancels while the download runs.", 12, C_DIM2, (68, 352))
+        elif state == "done":
+            summary = job.get("result") or {}
+            info = job.get("info") or {}
+            console = info.get("console") or SYSTEM_LABEL.get(info.get("system"), ("", ""))[0]
+            self.text(ellipsize(self.font(14, True), summary.get("relpath", ""), 500), 14,
+                      C_TEXT, (68, y), bold=True)
+            where = f"{human_size(summary.get('size', 0))} in {summary.get('folder', '')}"
+            self.text(ellipsize(self.font(13), where, 500), 13, C_DIM, (68, y + 22))
+            image = summary.get("image") or "no box art"
+            self.text(ellipsize(self.font(13), f"Box art: {image}", 500), 13, C_DIM,
+                      (68, y + 44))
+            self.text("Menu entry added" if summary.get("gamelist")
+                      else "Menu entry was already there", 13, C_DIM, (68, y + 66))
+            if summary.get("already"):
+                self.text("Already on disk - nothing was downloaded", 13, C_GOLD,
+                          (68, y + 90))
+            else:
+                self.text("Unpacked into the console folder", 13, C_DIM, (68, y + 90))
+            self.text("The menu refreshes when you leave ROM Shelf.", 13, C_ACCENT,
+                      (68, y + 116))
+            look = f'Look for "{job.get("name", "")}" under {console or "its console"}.'
+            self.text(ellipsize(self.font(14, True), look, 500), 14, C_OK,
+                      (68, y + 142), bold=True)
+        else:
+            err = job.get("error", "Something went wrong")
+            lines = wrap(self.font(14), err, 500, 5)
+            for n, line in enumerate(lines):
+                self.text(line, 14, C_ERR, (68, y + n * 19))
+            self.text("Full details are in .romshelf/romshelf.log", 12, C_DIM2,
+                      (68, y + 19 * len(lines) + 20))
+        if state == "running":
+            self.footer([("B", "cancel")])
+        else:
+            self.footer([("A", "close"), ("B", "close"), ("Y", "refresh & exit")])
+
+    # ---------------------------------------------------------- demo/screenshot
+    def setup_demo(self, screen="results"):
+        self.results = [{"name": n, "system": s, "url": u, "image": img,
+                         "console": SYSTEM_LABEL[s][1]} for n, s, u, img in DEMO_RESULTS]
+        self.query = "mario"
+        self.kb_index = 21
+        self.detail = dict(DEMO_INFO)
+        self.detail_loading = False
+        self.results_loading = False
+        self.results_title = "Search: mario"
+        self.results_source = ("search", "mario")
+        self.results_page = self.results_pages = 1
+        self.sel = 1
+        self.home_sel = 0
+        self.console_sel = 0
+        self.console_top = 0
+        if screen in ("install", "done", "error"):
+            self.state = "install"
+            self.job = {
+                "state": {"install": "running", "done": "done", "error": "error"}[screen],
+                "stage": "Downloading", "frac": 0.62, "text": "3.2 MB of 5.1 MB",
+                "name": "Super Mario World", "info": DEMO_INFO,
+            }
+            if screen == "done":
+                self.job.update(frac=1.0, result={
+                    "relpath": "Super Mario World (USA).sfc", "size": 524288,
+                    "folder": "/userdata/roms/snes",
+                    "image": "images/Super Mario World (USA)-image.jpg",
+                    "gamelist": True, "reloaded": True})
+            if screen == "error":
+                self.job["error"] = ("'Super Mario World' is not in the SNES No-Intro set, "
+                                     "so there is nothing to download")
+        else:
+            self.state = screen if screen in ("home", "keyboard", "results", "detail",
+                                              "consoles") else "results"
+
+
+def main(argv):
+    def opt(name, default=None):
+        if name in argv:
+            i = argv.index(name)
+            if i + 1 < len(argv):
+                return argv[i + 1]
+        return default
+
+    # Knulli's audio server (PipeWire) is only reachable with XDG_RUNTIME_DIR set.
+    # EmulationStation passes it on; this covers starting the app from an SSH shell.
+    if sys.platform.startswith("linux") and "XDG_RUNTIME_DIR" not in os.environ \
+            and os.path.exists("/var/run/pipewire-0"):
+        os.environ["XDG_RUNTIME_DIR"] = "/var/run"
+
+    shot = opt("--screenshot")
+    headless = bool(shot) or "--headless" in argv
+    if headless:
+        pygame.font.init()
+        screen = pygame.Surface((W, H))
+    else:
+        pygame.mixer.pre_init(22050, -16, 1, 512)
+        pygame.init()
+        pygame.display.set_caption("ROM Shelf")
+        if "--windowed" in argv:
+            screen = pygame.display.set_mode((W, H))
+        else:
+            info = pygame.display.Info()
+            flags = pygame.FULLSCREEN
+            if (info.current_w, info.current_h) != (W, H):
+                flags |= pygame.SCALED
+            screen = pygame.display.set_mode((W, H), flags)
+        pygame.mouse.set_visible(False)
+
+    app = App(screen, headless=headless, roms=opt("--roms", DEFAULT_ROMS),
+              offline="--offline" in argv)
+    if "--demo" in argv:
+        app.setup_demo(opt("--screen", "results"))
+    elif shot:
+        app.state = opt("--screen", "home")
+
+    if shot:
+        wait = float(opt("--wait", 0) or 0)
+        if wait > 0:
+            app.run(seconds=wait)
+        app.draw()
+        pygame.image.save(app.screen, shot)
+        print(f"saved {shot}")
+    else:
+        frames = int(opt("--frames", 0) or 0)
+        n = app.run(frames=frames)
+        if headless:
+            print(f"ran {n} frames, state {app.state}")
+    pygame.quit()
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
