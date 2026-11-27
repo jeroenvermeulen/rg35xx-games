@@ -18,6 +18,7 @@ device copy. Deploying without checking first throws away the on-device edits.
    | `neonbricks/neonbricks.pygame` | `/userdata/roms/pygame/neonbricks/neonbricks.pygame` |
    | `romshelf/romshelf.pygame` | `/userdata/roms/pygame/romshelf/romshelf.pygame` |
    | `pocketcoder/pocketcoder.pygame` | `/userdata/roms/pygame/pocketcoder/pocketcoder.pygame` |
+   | `pocketcoder/words.txt` | `/userdata/roms/pygame/pocketcoder/words.txt` |
    | `retrotrivia/*` | `/userdata/roms/pygame/retrotrivia/*` (no deploy script yet) |
 
    Over USB (adb):

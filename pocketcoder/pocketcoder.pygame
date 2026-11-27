@@ -61,6 +61,7 @@ Command line:
 """
 import bisect
 import copy
+import heapq
 import json
 import math
 import os
@@ -1619,6 +1620,10 @@ me: the a
 my: game
 """
 MID_FALLBACK = ("the", "and", "to")       # after a word nothing is known about
+# A bigger word list, most frequent first, made by tools/make_wordlist.py. Optional:
+# without it the built-in lists above are all there is.
+WORDS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "words.txt")
+TYPO_POOL = 8000               # typos are only corrected to the most common words
 SENTENCE_SPLIT = re.compile(r"[.!?]+(?=\s|$)|\n")
 
 
@@ -1641,6 +1646,12 @@ def words_in(text):
 def sentences(text):
     """The words of each sentence; a dot inside a word (file.py) ends nothing."""
     return [ws for ws in (words_in(part) for part in SENTENCE_SPLIT.split(text)) if ws]
+
+
+def prefixed(sorted_words, prefix):
+    """The words of a sorted list that start with `prefix`."""
+    lo = bisect.bisect_left(sorted_words, prefix)
+    return sorted_words[lo:bisect.bisect_left(sorted_words, prefix + "\uffff", lo)]
 
 
 def one_edit(a, b):
@@ -1675,7 +1686,7 @@ class Suggester:
     identifiers Claude mentioned) and from what the user sent before, which is
     kept in `path` so it carries over to new chats. Completions of the word
     being typed come first; for 3 letters or more, words one typo away fill
-    any slots left.
+    any slots left, but only when what was typed isn't a word itself.
 
     Between words it guesses the next one from word pairs: the pairs the user
     sent (which count most), the pairs in the chat and a small built-in table.
@@ -1684,15 +1695,18 @@ class Suggester:
     LEARN_LIMIT = 4000
     PAIR_LIMIT = 8000
 
-    def __init__(self, path=None):
+    def __init__(self, path=None, words_file="default", background=False):
         self.path = path
-        self.base = {}                    # lower -> score from the built-in lists
+        self.base = {}                    # lower -> score from the word lists
         n = len(COMMON_WORDS)
         for rank, w in enumerate(COMMON_WORDS):
             self.base.setdefault(w.lower(), 2.0 - 1.5 * rank / n)
         for w in APP_WORDS:
-            self.base.setdefault(w, 1.4)
+            self.base.setdefault(w, 0.95)
         self.forms = {w.lower(): w for w in COMMON_WORDS + APP_WORDS}
+        self.common = set(self.base)      # words a typo may be corrected to
+        self.base_sorted = sorted(self.base)
+        self.common_sorted = sorted(self.common)
         self.learned = {}                 # word as typed -> times sent
         self.chat = {}                    # lower -> times seen in the chat
         self.chat_forms = {}
@@ -1708,6 +1722,45 @@ class Suggester:
         self.cache = {}
         self._index()
         self.load()
+        words_file = WORDS_FILE if words_file == "default" else words_file
+        if words_file and background:     # takes a while on the handheld: not at startup
+            threading.Thread(target=self.add_word_list, args=(words_file,),
+                             daemon=True).start()
+        elif words_file:
+            self.add_word_list(words_file)
+
+    def add_word_list(self, path):
+        """Add a word list file; its first words score highest. The new tables
+        are built on the side and swapped in, so suggestions work meanwhile."""
+        big = self.read_words(path)
+        if not big:
+            return
+        base, forms, common = dict(self.base), dict(self.forms), set(self.common)
+        scale = math.log(1 + len(big))
+        for rank, w in enumerate(big):
+            key = w.lower()
+            score = 2.0 - 1.6 * math.log(1 + rank) / scale
+            if score > base.get(key, 0.0):
+                base[key] = score
+            forms.setdefault(key, w)
+            if rank < TYPO_POOL:
+                common.add(key)
+        base_sorted, common_sorted = sorted(base), sorted(common)
+        self.base, self.forms, self.common = base, forms, common
+        self.base_sorted, self.common_sorted = base_sorted, common_sorted
+        self.cache = {}
+
+    @staticmethod
+    def read_words(path):
+        """The words of a word list file: one per line, # starts a comment."""
+        if not path:
+            return []
+        try:
+            with open(path, encoding="utf-8") as f:
+                return [line.strip() for line in f
+                        if line.strip() and not line.startswith("#")]
+        except OSError:
+            return []
 
     def _index(self):
         self.cache = {}
@@ -1715,7 +1768,7 @@ class Suggester:
         for w, n in self.learned.items():
             learned[w.lower()] = learned.get(w.lower(), 0) + n
         self.learned_lower = learned
-        self.keys = sorted(set(self.base) | set(learned) | set(self.chat))
+        self.extra_sorted = sorted(set(learned) | set(self.chat))
 
     def form(self, key):
         """How to write a word: as the user, the word list or the chat wrote it."""
@@ -1857,20 +1910,15 @@ class Suggester:
         if hit is not None:
             return hit
         p = typed.lower()
-        start = bisect.bisect_left(self.keys, p)
-        found = []
-        for key in self.keys[start:]:
-            if not key.startswith(p):
-                break
-            if key != p:
-                found.append(key)
-        found.sort(key=lambda k: (-self.score(k), len(k), k))
-        out = found[:n]
-        if len(out) < n and len(p) >= 3:
-            near = [k for k in self.keys if k not in out and k != p
-                    and (one_edit(p, k) or (len(k) > len(p) and one_edit(p, k[:len(p)])))]
-            near.sort(key=lambda k: (-self.score(k), len(k), k))
-            out += near[:n - len(out)]
+        base = self.base
+        # The best few list words: only learned and chat words can overtake them.
+        found = set(heapq.nlargest(n + 1, prefixed(self.base_sorted, p), key=base.get))
+        found.update(prefixed(self.extra_sorted, p))
+        found.discard(p)
+        out = sorted(found, key=lambda k: (-self.score(k), len(k), k))[:n]
+        known = p in self.common or p in self.learned_lower or p in self.chat
+        if len(out) < n and len(p) >= 3 and not known:
+            out += self.typo_fixes(p, set(out))[:n - len(out)]
         words = []
         for key in out:
             w = match_case(typed, self.form(key))
@@ -1880,6 +1928,24 @@ class Suggester:
             self.cache.clear()
         self.cache[(typed, n)] = words
         return words
+
+    def typo_fixes(self, p, skip):
+        """Common or learned words one typo away from `p`, or whose start is.
+        Fixing the whole word ("crah" -> "crash") beats fixing its start ("crazy")."""
+        letters = "abcdefghijklmnopqrstuvwxyz"
+        splits = [(p[:i], p[i:]) for i in range(len(p) + 1)]
+        same = {a + c + b[1:] for a, b in splits if b for c in letters} | \
+            {a + b[1] + b[0] + b[2:] for a, b in splits if len(b) > 1}
+        edits = same | {a + b[1:] for a, b in splits if b} | \
+            {a + c + b for a, b in splits for c in letters}
+        learned, chat, common = self.learned_lower, self.chat, self.common
+        whole = {e for e in edits if e in common or e in learned or e in chat}
+        starts = set()
+        for v in same:
+            starts.update(k for k in prefixed(self.common_sorted, v) if len(k) > len(p))
+        starts.update(k for k in learned if len(k) > len(p) and one_edit(p, k[:len(p)]))
+        near = (whole | starts) - skip - {p}
+        return sorted(near, key=lambda k: (k not in whole, -self.score(k), len(k), k))
 
 
 # ---------------------------------------------------------------- sounds -----
@@ -2005,7 +2071,8 @@ class App:
         self.was_running = False
         self.was_pending = False
         self.games = []
-        self.words = Suggester(os.path.join(self.config_dir, "words.json"))
+        self.words = Suggester(os.path.join(self.config_dir, "words.json"),
+                               background=not headless)
         self.start_agent()
 
     def start_agent(self):

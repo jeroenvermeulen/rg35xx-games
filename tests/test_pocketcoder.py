@@ -25,6 +25,8 @@ SPEC = importlib.util.spec_from_loader("pocketcoder", LOADER)
 pc = importlib.util.module_from_spec(SPEC)
 sys.modules["pocketcoder"] = pc
 LOADER.exec_module(pc)
+# The tests use the built-in word lists only, so they don't depend on words.txt.
+REAL_WORDS_FILE, pc.WORDS_FILE = pc.WORDS_FILE, None
 
 
 # ---------------------------------------------------------------- fake API --
@@ -588,6 +590,24 @@ class AppTests(unittest.TestCase):
         w.set_chat(["Edit BALL_SPEED in neonbricks/neonbricks.pygame"])
         self.assertEqual(w.suggest("BALL")[0], "BALL_SPEED")
         self.assertEqual(w.suggest("neo")[0], "neonbricks")
+
+    def test_a_word_list_file_adds_words_and_real_words_get_no_typo_fixes(self):
+        self.assertIn("fix", pc.Suggester().suggest("fit"))       # "fit" is unknown
+        path = self.d.base / "words.txt"
+        path.write_text("# comment\nthe\nwith\nfirst\nfit\nfits\nfitness\nfitting\n")
+        w = pc.Suggester(words_file=str(path))
+        self.assertEqual(w.suggest("fit"), ["fits", "fitness", "fitting"])
+        path.write_text("fit\n")                       # a word, nothing to finish it
+        self.assertEqual(pc.Suggester(words_file=str(path)).suggest("fit"), [])
+        self.assertEqual(pc.Suggester(words_file=str(self.d.base / "none")).suggest("xq"),
+                         [])
+
+    @unittest.skipUnless(os.path.exists(REAL_WORDS_FILE), "no words.txt; see make_wordlist")
+    def test_the_shipped_word_list(self):
+        w = pc.Suggester(words_file=REAL_WORDS_FILE)
+        self.assertIn("fits", w.suggest("fit"))
+        self.assertIn("the", w.suggest("teh"))
+        self.assertNotIn("with", w.suggest("fit"))
 
     def test_suggestions_learn_what_the_user_sends(self):
         path = str(self.d.cfg / "words.json")
