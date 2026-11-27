@@ -218,18 +218,23 @@ def surface(w, h):
     return s.convert() if pygame.display.get_surface() else s
 
 
-def load_hiscore():
+def load_save():
+    """save.json holds {"hiscore": int, "music": bool}; missing or broken -> defaults."""
+    data = {"hiscore": 0, "music": True}
     try:
         with open(SAVE_PATH) as f:
-            return int(json.load(f).get("hiscore", 0))
-    except (OSError, ValueError, AttributeError):
-        return 0
+            d = json.load(f)
+        data["hiscore"] = int(d.get("hiscore", 0))
+        data["music"] = bool(d.get("music", True))
+    except (OSError, ValueError, AttributeError, TypeError):
+        pass
+    return data
 
 
-def save_hiscore(v):
+def write_save(data):
     try:
         with open(SAVE_PATH, "w") as f:
-            json.dump({"hiscore": v}, f)
+            json.dump(data, f)
     except OSError:
         pass
 
@@ -333,11 +338,77 @@ class Input:
 
 
 # ---------------------------------------------------------------- sound ----
+# Music: "Midnight Drive" by congusbongus, CC0 (public domain)
+# https://opengameart.org/content/midnight-drive
+MUSIC_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "midnight_drive.ogg")
+
+def _tone(rate, f0, f1, n, wave, vol, decay):
+    """One note as a list of floats: frequency sweeps f0 -> f1, fades out."""
+    out = []
+    phase = 0.0
+    attack = rate * 0.004
+    for i in range(n):
+        t = i / n
+        phase += (f0 + (f1 - f0) * t) / rate
+        p = phase % 1.0
+        if wave == "square":
+            v = 1.0 if p < 0.5 else -1.0
+        elif wave == "tri":
+            v = 4.0 * abs(p - 0.5) - 1.0
+        elif wave == "noise":
+            v = random.uniform(-1.0, 1.0)
+        else:
+            v = math.sin(6.283185 * p)
+        out.append(v * min(1.0, i / attack) * (1.0 - t) ** decay * vol)
+    return out
+
+
+def render_music(rate):
+    """A looping synthwave tune (A minor, Am-F-C-G at 128 bpm) as a list of floats."""
+    step = int(rate * 60.0 / 128 / 4)                 # samples per 16th note
+    prog = [(45, (69, 72, 76)), (41, (65, 69, 72)),   # (bass note, chord) as MIDI
+            (48, (67, 72, 76)), (43, (67, 71, 74))]
+    arps = ([0, 1, 2, 3, 2, 1, 0, 1, 0, 1, 2, 3, 2, 1, 2, 1],
+            [3, 2, 1, 0, 1, 2, 3, 2, 3, 2, 1, 2, 3, 1, 2, 0])
+    total = step * 16 * len(prog) * len(arps)
+    out = [0.0] * total
+    cache = {}
+
+    def put(start, key):
+        if key not in cache:
+            cache[key] = _tone(rate, *key)
+        s = cache[key]
+        end = min(start + len(s), total)
+        out[start:end] = [a + b for a, b in zip(out[start:end], s)]
+
+    def hz(m):
+        return 440.0 * 2 ** ((m - 69) / 12.0)
+
+    pos = 0
+    for arp in arps:
+        for bass, chord in prog:
+            tones = list(chord) + [chord[0] + 12]
+            for s in range(16):
+                p = pos + s * step
+                f = hz(tones[arp[s]])
+                put(p, (f, f, step, "square", 0.06, 2.5))                 # arpeggio
+                if s % 2 == 0:
+                    b = hz(bass + (12 if s % 4 == 2 else 0))
+                    put(p, (b, b, step * 2, "tri", 0.30, 1.2))            # bass
+                if s % 4 == 0:
+                    put(p, (150.0, 45.0, step * 2, "sine", 0.45, 2.0))    # kick
+                elif s % 4 == 2:
+                    put(p, (0.0, 0.0, step // 2, "noise", 0.05, 4.0))     # hi-hat
+            pos += step * 16
+    return out
+
+
 class Sounds:
     """Tiny synthesizer: all effects are generated at startup, no asset files."""
 
     def __init__(self, enabled=True):
         self.sounds = {}
+        self.music = None
         if not enabled:
             return
         try:
@@ -367,6 +438,37 @@ class Sounds:
         # rising pentatonic notes for brick combos
         for i, f in enumerate((523, 587, 659, 784, 880, 1047, 1175, 1319)):
             self._add(f"brick{i}", [(f, f * 0.98, 0.08, sq)], 0.18)
+        # background music: stream a Knulli track (CC-BY 4.0, knulli.org) if present
+        self.stream = False
+        try:
+            pygame.mixer.music.load(MUSIC_FILE)
+            pygame.mixer.music.set_volume(0.5)
+            self.stream = self.music = True
+            return
+        except (pygame.error, OSError):
+            pass
+        # fallback: synth tune loops on channel 0, kept free of sound effects
+        buf = array.array("h")
+        for v in render_music(self.rate):
+            buf.extend([int(max(-1.0, min(1.0, v)) * 32767)] * self.channels)
+        self.music = pygame.mixer.Sound(buffer=buf.tobytes())
+        pygame.mixer.set_reserved(1)
+        self.music_ch = pygame.mixer.Channel(0)
+        self.music_ch.set_volume(0.6)
+
+    def set_music(self, on):
+        if not self.music:
+            return
+        if self.stream:
+            if on and not pygame.mixer.music.get_busy():
+                pygame.mixer.music.play(-1)
+            elif not on:
+                pygame.mixer.music.stop()
+            return
+        if on and not self.music_ch.get_busy():
+            self.music_ch.play(self.music, loops=-1)
+        elif not on:
+            self.music_ch.stop()
 
     def _add(self, name, parts, vol):
         rate = self.rate
@@ -452,7 +554,9 @@ class Game:
         self.ball_glow = self.make_ball_glow()
         self.paddle_glow = self.glow(PADDLE_W, PADDLE_H, C_CYAN, strength=0.7)
         self.title_layer = self.make_title_layer()
-        self.hiscore = load_hiscore()
+        self.save = load_save()
+        self.hiscore = self.save["hiscore"]
+        self.snd.set_music(self.save["music"])
         self.running = True
         self.t = 0.0
         self.shake = 0.0
@@ -652,18 +756,22 @@ class Game:
 
     # ---------------------------------------------------------- states
     def update_title(self, dt):
-        choice = self.run_menu(["START", "EXIT"])
+        choice = self.run_menu(["START", self.music_label(), "EXIT"])
         if self.autoplay and self.state_t > 0.5:
             choice = "START"
-        if choice == "START" or (self.input.hit("start") and self.state_t > 0.2):
+        if choice and choice.startswith("MUSIC"):
+            self.toggle_music()
+        elif choice == "START" or (self.input.hit("start") and self.state_t > 0.2):
             self.new_game()
             self.set_state("play")
         elif choice == "EXIT":
             self.running = False
 
     def update_pause(self, dt):
-        choice = self.run_menu(["RESUME", "QUIT TO TITLE", "EXIT GAME"])
-        if choice == "RESUME" or self.input.hit("start", "b"):
+        choice = self.run_menu(["RESUME", self.music_label(), "QUIT TO TITLE", "EXIT GAME"])
+        if choice and choice.startswith("MUSIC"):
+            self.toggle_music()
+        elif choice == "RESUME" or self.input.hit("start", "b"):
             self.set_state("play")
         elif choice == "QUIT TO TITLE":
             self.check_hiscore()
@@ -685,7 +793,16 @@ class Game:
         if self.score > self.hiscore:
             self.hiscore = self.score
             self.new_hi = True
-            save_hiscore(self.score)
+            self.save["hiscore"] = self.score
+            write_save(self.save)
+
+    def music_label(self):
+        return "MUSIC: ON" if self.save["music"] else "MUSIC: OFF"
+
+    def toggle_music(self):
+        self.save["music"] = not self.save["music"]
+        write_save(self.save)
+        self.snd.set_music(self.save["music"])
 
     def update_play(self, dt):
         inp = self.input
@@ -1080,7 +1197,7 @@ class Game:
             if self.state == "pause":
                 f.blit(self.dim, (0, 0))
                 self.draw_text(f, "PAUSED", 44, C_CYAN, (W // 2, 170), glow=True)
-                self.draw_menu(f, ["RESUME", "QUIT TO TITLE", "EXIT GAME"], 240)
+                self.draw_menu(f, ["RESUME", self.music_label(), "QUIT TO TITLE", "EXIT GAME"], 240)
             elif self.state == "clear":
                 f.blit(self.dim, (0, 0))
                 self.draw_text(f, "LEVEL CLEAR", 44, C_GOLD, (W // 2, 200), glow=True)
@@ -1116,7 +1233,7 @@ class Game:
         f.blit(self.title_layer, (0, 0))
         self.draw_text(f, "NEON", 76, C_CYAN, (W // 2, 105), glow=True)
         self.draw_text(f, "BRICKS", 76, C_PINK, (W // 2, 180), glow=True)
-        self.draw_menu(f, ["START", "EXIT"], 380)
+        self.draw_menu(f, ["START", self.music_label(), "EXIT"], 340)
         self.draw_text(f, f"HI-SCORE  {self.hiscore:06d}", 16, C_GOLD, (W // 2, 248))
         self.draw_text(f, "D-PAD move   A launch / fire   START pause   SELECT+START quit",
                        12, C_DIM, (W // 2, H - 14))
