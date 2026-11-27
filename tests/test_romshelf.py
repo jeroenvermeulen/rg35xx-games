@@ -501,6 +501,52 @@ class NavigationTests(unittest.TestCase):
         self.press("b")                      # then back to the start screen
         self.assertEqual(self.app.state, "home")
 
+    def test_console_grid_moves_by_column_and_row(self):
+        self.app.consoles = [(f"c{n}", f"Console {n}", "snes", "C") for n in range(5)]
+        self.app.state = "consoles"
+        self.app.console_sel = 0
+        self.press("right")
+        self.assertEqual(self.app.console_sel, 1)
+        self.press("right")                  # already in the last column
+        self.assertEqual(self.app.console_sel, 1)
+        self.press("down")
+        self.assertEqual(self.app.console_sel, 1 + rs.CONSOLE_COLS)
+        self.press("down")                   # the last row has one tile: land on it
+        self.assertEqual(self.app.console_sel, 4)
+        self.press("up")
+        self.assertEqual(self.app.console_sel, 4 - rs.CONSOLE_COLS)
+        self.press("left")                   # already in the first column
+        self.assertEqual(self.app.console_sel, 4 - rs.CONSOLE_COLS)
+        self.press("right")
+        self.press("left")
+        self.assertEqual(self.app.console_sel, 4 - rs.CONSOLE_COLS)
+
+    def test_console_grid_scrolls_to_the_selection(self):
+        n = (rs.CONSOLE_ROWS + 3) * rs.CONSOLE_COLS
+        self.app.consoles = [(f"c{i}", f"Console {i}", "snes", "C") for i in range(n)]
+        self.app.state = "consoles"
+        self.app.console_sel = 0
+        for _ in range(rs.CONSOLE_ROWS + 3):
+            self.press("down")
+        row = self.app.console_sel // rs.CONSOLE_COLS
+        self.assertTrue(self.app.console_top <= row < self.app.console_top + rs.CONSOLE_ROWS)
+        self.app.draw()
+
+    def test_held_direction_repeats(self):
+        i = rs.Input()
+        i._set("down", True)
+        self.assertIn("down", i.pressed)
+        i.pressed.clear()
+        i._repeat()                          # not yet: still within the delay
+        self.assertNotIn("down", i.pressed)
+        i.repeat_at["down"] = time.time() - 0.01
+        i._repeat()
+        self.assertIn("down", i.pressed)
+        i._set("down", False)
+        i.pressed.clear()
+        i._repeat()
+        self.assertNotIn("down", i.pressed)
+
     def test_console_browsing_still_goes_back_to_consoles(self):
         self.app.state = "results"
         self.app.results_source = ("console", "super-nintendo")
@@ -667,6 +713,33 @@ class MatchTests(unittest.TestCase):
         "mnt/user/ROMS/Nintendo/N64/Super Mario 64 (USA).zip",
     ]
 
+    def test_redump_alternate_titles_and_store_disc_labels(self):
+        names = ["Ryuuko no Ken 2 ~ Art of Fighting 2 (World) (En,Ja,Es).chd",
+                 "Ryuuko no Ken ~ Art of Fighting (World) (En,Ja,Es).chd",
+                 "Resident Evil 2 (USA) (Disc 1).chd", "Resident Evil 2 (USA) (Disc 2).chd"]
+        self.assertEqual(rs.match_rom("Art of Fighting 2", names),
+                         "Ryuuko no Ken 2 ~ Art of Fighting 2 (World) (En,Ja,Es).chd")
+        self.assertEqual(rs.match_rom("Ryuuko no Ken", names),
+                         "Ryuuko no Ken ~ Art of Fighting (World) (En,Ja,Es).chd")
+        for label in ("Resident Evil 2 - Disc #1", "Resident Evil 2 Disc 2 of 2"):
+            self.assertIn("Resident Evil 2 (USA) (Disc", rs.match_rom(label, names))
+        self.assertIsNone(rs.match_rom("Resident Evil 3", names))
+
+    def test_brand_prefixes_are_ignored(self):
+        names = ["Disney-Pixar Toy Story 3 (USA) (En,Fr,Es).zip",
+                 "Disney-Pixar Cars (Europe).zip", "Disney-Pixar Cars 2 (USA).zip",
+                 "Lara Croft Tomb Raider - Anniversary (USA) (En,Fr,De,Es,It).zip",
+                 "Spider-Man 3 (USA).zip"]
+        self.assertEqual(rs.match_rom("Toy Story 3", names),
+                         "Disney-Pixar Toy Story 3 (USA) (En,Fr,Es).zip")
+        self.assertEqual(rs.match_rom("Cars (v1.02)", names), "Disney-Pixar Cars (Europe).zip")
+        self.assertEqual(rs.match_rom("Tomb Raider - Anniversary", names),
+                         "Lara Croft Tomb Raider - Anniversary (USA) (En,Fr,De,Es,It).zip")
+        # the other way round: the store has the brand, the set does not
+        self.assertEqual(rs.match_rom("Marvel Spider-Man 3", names), "Spider-Man 3 (USA).zip")
+        # a brand never turns a game into its sequel
+        self.assertNotEqual(rs.match_rom("Cars 3", names), "Disney-Pixar Cars 2 (USA).zip")
+
     def test_region_preferences(self):
         self.assertEqual(rs.match_rom("Super Mario World", self.NAMES),
                          "Super Mario World (USA).zip")
@@ -737,6 +810,30 @@ class ExtractTests(unittest.TestCase):
             keep = rs.pick_rom_files(out, "snes")
             self.assertEqual([os.path.basename(p) for p in keep],
                              ["Super Mario World (USA).sfc"])
+
+    def test_not_enough_space_to_unpack(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = self._zip(os.path.join(tmp, "a.zip"), [("Game (USA).iso", b"\0" * 4096)])
+            original = rs.shutil.disk_usage
+            rs.shutil.disk_usage = lambda path: original(tmp)._replace(free=1024)
+            try:
+                with self.assertRaises(rs.InstallError) as ctx:
+                    rs.extract_archive(archive, os.path.join(tmp, "out"))
+                self.assertIn("Not enough space", str(ctx.exception))
+            finally:
+                rs.shutil.disk_usage = original
+            self.assertFalse(os.path.exists(os.path.join(tmp, "out", "Game (USA).iso")))
+
+    def test_unpack_progress_reaches_the_end(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = self._zip(os.path.join(tmp, "a.zip"),
+                                [("Game (USA).iso", os.urandom(3 << 20))])
+            seen = []
+            out = rs.extract_archive(archive, os.path.join(tmp, "out"), seen.append)
+            self.assertEqual(seen[-1], 1.0)
+            self.assertEqual(os.path.getsize(out[0]), 3 << 20)
+            self.assertEqual([os.path.basename(p) for p in rs.pick_rom_files(out, "psp")],
+                             ["Game (USA).iso"])
 
     def test_bad_zip(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -868,6 +965,17 @@ class InstallTests(unittest.TestCase):
 
 
 class SourceCoverageTests(unittest.TestCase):
+    def test_redump_disc_systems_have_sources(self):
+        for system in ("psx", "saturn", "segacd", "dreamcast", "3do", "pcenginecd",
+                       "neogeocd", "cdi"):
+            self.assertTrue(rs.SOURCES.get(system), system)
+            self.assertIn(".chd" if system != "psx" else ".cue", rs.SYSTEM_EXTS[system])
+            self.assertNotIn(system, rs.SEVEN_Z_SYSTEMS)
+
+    def test_psp_installs_from_the_redump_set(self):
+        self.assertEqual(rs.SOURCES["psp"], ["ef_sony_psp_part_1of3", "ef_sony_psp_part_2of3",
+                                             "ef_sony_psp_part_3of3"])
+        self.assertNotIn("psp", rs.SEVEN_Z_SYSTEMS)       # zips: nothing extra needed
     def test_every_source_has_extensions(self):
         for system in rs.SOURCES:
             self.assertTrue(rs.SYSTEM_EXTS.get(system), system)
@@ -948,6 +1056,201 @@ class FakeHttp:
         return self.payload
 
 
+class DownloadTests(unittest.TestCase):
+    """Big files: a dropped connection resumes instead of starting over."""
+
+    def setUp(self):
+        import http.server
+        import threading
+        self.data = os.urandom(300_000)
+        self.requests = []
+        test = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                rng = self.headers.get("Range")
+                test.requests.append(rng)
+                start = int(rng.split("=")[1].split("-")[0]) if rng else 0
+                body = test.data[start:]
+                self.send_response(206 if rng else 200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                if len(test.requests) == 1:      # first try: drop the line halfway
+                    self.wfile.write(body[:len(body) // 2])
+                    self.wfile.flush()
+                    self.connection.shutdown(2)
+                    return
+                self.wfile.write(body)
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}/game.zip"
+        self.tmp = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.tmp.cleanup()
+
+    def test_resumes_after_a_dropped_connection(self):
+        dest = os.path.join(self.tmp.name, "game.zip")
+        done, total = rs.Http().download(self.url, dest)
+        self.assertEqual((done, total), (len(self.data), len(self.data)))
+        with open(dest, "rb") as f:
+            self.assertEqual(f.read(), self.data)
+        self.assertIsNone(self.requests[0])
+        self.assertEqual(self.requests[1], f"bytes={len(self.data) // 2}-")
+        self.assertFalse(os.path.exists(dest + ".part"))
+
+    def test_cancel_removes_the_partial_file(self):
+        import threading
+        cancel = threading.Event()
+        cancel.set()
+        dest = os.path.join(self.tmp.name, "game.zip")
+        with self.assertRaises(rs.HttpError):
+            rs.Http().download(self.url, dest, cancel=cancel)
+        self.assertFalse(os.path.exists(dest + ".part"))
+        self.assertFalse(os.path.exists(dest))
+
+
+class DiscInstallTests(unittest.TestCase):
+    """CHD files install as they are; multi-disc games get an .m3u."""
+
+    def chd(self, path, body=b"disc"):
+        with open(path, "wb") as f:
+            f.write(b"MComprHD" + body * 200)
+        return path
+
+    def test_chd_installs_without_unpacking(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            roms = os.path.join(tmp, "roms")
+            path = self.chd(os.path.join(tmp, "a1b2c3.chd"))
+            self.assertEqual(rs.archive_kind(path), "chd")
+            summary = rs.install_game(roms, "dreamcast", path, "Crazy Taxi (USA).chd",
+                                      "Crazy Taxi", None, "", None, tmp)
+            self.assertEqual(summary["relpath"], "Crazy Taxi (USA).chd")
+            with open(os.path.join(roms, "dreamcast", "Crazy Taxi (USA).chd"), "rb") as f:
+                self.assertTrue(f.read().startswith(b"MComprHD"))
+            self.assertIn("./Crazy Taxi (USA).chd",
+                          open(os.path.join(roms, "dreamcast", "gamelist.xml")).read())
+
+    def test_multi_disc_chd_game_gets_a_playlist(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            roms = os.path.join(tmp, "roms")
+            archives = [(self.chd(os.path.join(tmp, f"{n}.chd"), str(n).encode()),
+                         f"Panzer Dragoon Saga (USA) (Disc {n}).chd") for n in (1, 2, 3, 4)]
+            summary = rs.install_discs(roms, "saturn", archives, "Panzer Dragoon Saga",
+                                       None, "", None, tmp)
+            folder = os.path.join(roms, "saturn")
+            self.assertEqual(summary["relpath"], "Panzer Dragoon Saga (USA).m3u")
+            self.assertEqual(summary["discs"], 4)
+            with open(os.path.join(folder, "Panzer Dragoon Saga (USA).m3u")) as f:
+                self.assertEqual(f.read().splitlines(),
+                                 [f"Panzer Dragoon Saga (USA) (Disc {n}).chd" for n in (1, 2, 3, 4)])
+            gamelist = open(os.path.join(folder, "gamelist.xml")).read()
+            self.assertIn("./Panzer Dragoon Saga (USA).m3u", gamelist)
+            self.assertNotIn("(Disc 1).chd</path>", gamelist)      # one entry, not four
+            self.assertEqual(rs.find_existing_rom(roms, "saturn",
+                                                  "Panzer Dragoon Saga (USA) (Disc 2).chd"),
+                             os.path.join(folder, "Panzer Dragoon Saga (USA).m3u"))
+
+    def test_multi_disc_cue_bin_game(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            roms = os.path.join(tmp, "roms")
+            archives = []
+            for n in (1, 2):
+                base = f"Metal Gear Solid (USA) (Disc {n})"
+                path = os.path.join(tmp, f"{n}.zip")
+                with zipfile.ZipFile(path, "w") as z:
+                    z.writestr(base + ".cue", f'FILE "{base}.bin" BINARY')
+                    z.writestr(base + ".bin", b"x" * 2048)
+                archives.append((path, base + ".zip"))
+            rs.install_discs(roms, "psx", archives, "Metal Gear Solid", None, "", None, tmp)
+            folder = os.path.join(roms, "psx")
+            with open(os.path.join(folder, "Metal Gear Solid (USA).m3u")) as f:
+                self.assertEqual(f.read().splitlines(),
+                                 ["Metal Gear Solid (USA) (Disc 1).cue",
+                                  "Metal Gear Solid (USA) (Disc 2).cue"])
+            self.assertTrue(os.path.exists(os.path.join(folder,
+                                                        "Metal Gear Solid (USA) (Disc 2).bin")))
+
+    def test_no_playlist_means_one_entry_per_disc(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            roms = os.path.join(tmp, "roms")
+            archives = [(self.chd(os.path.join(tmp, f"{n}.chd")), f"BrainDead 13 (USA) (Disc {n}).chd")
+                        for n in (1, 2)]
+            summary = rs.install_discs(roms, "3do", archives, "BrainDead 13", None, "", None,
+                                       tmp, playlist=False)
+            folder = os.path.join(roms, "3do")
+            self.assertFalse(os.path.exists(os.path.join(folder, "BrainDead 13 (USA).m3u")))
+            gamelist = open(os.path.join(folder, "gamelist.xml")).read()
+            for n in (1, 2):
+                self.assertIn(f"./BrainDead 13 (USA) (Disc {n}).chd", gamelist)
+                self.assertIn(f"<name>BrainDead 13 (Disc {n})</name>", gamelist)
+            self.assertEqual(summary["discs"], 2)
+
+    def test_playlist_systems_come_from_es_systems(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = os.path.join(tmp, "es_systems.cfg")
+            with open(cfg, "w") as f:
+                f.write("<systemList><system><name>psx</name><extension>.cue .m3u .chd"
+                        "</extension></system><system><name>3do</name><extension>.iso .chd"
+                        "</extension></system></systemList>")
+            self.assertEqual(rs.playlist_systems(cfg), {"psx"})
+            self.assertIn("psx", rs.playlist_systems(os.path.join(tmp, "missing.cfg")))
+
+    def test_a_failed_disc_leaves_nothing_behind(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            roms = os.path.join(tmp, "roms")
+            good = self.chd(os.path.join(tmp, "1.chd"))
+            bad = os.path.join(tmp, "2.chd")
+            with open(bad, "wb") as f:
+                f.write(b"not an image")
+            with self.assertRaises(rs.InstallError):
+                rs.install_discs(roms, "saturn", [(good, "Game (USA) (Disc 1).chd"),
+                                                  (bad, "Game (USA) (Disc 2).chd")],
+                                 "Game", None, "", None, tmp)
+            self.assertEqual([n for n in os.listdir(os.path.join(roms, "saturn"))
+                              if n.endswith((".chd", ".m3u"))], [])
+
+    def test_bios_check(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            roms = os.path.join(tmp, "roms")
+            os.makedirs(os.path.join(tmp, "bios", "neocd"))
+            self.assertEqual(rs.missing_bios(roms, "pcenginecd"), "syscard3.pce")
+            self.assertIsNone(rs.missing_bios(roms, "psx"))         # built-in BIOS is enough
+            open(os.path.join(tmp, "bios", "syscard3.pce"), "wb").close()
+            self.assertIsNone(rs.missing_bios(roms, "pcenginecd"))
+            self.assertEqual(rs.missing_bios(roms, "neogeocd"), "neocd/front-sp1.bin")
+            open(os.path.join(tmp, "bios", "neocd", "top-sp1.bin"), "wb").close()
+            self.assertIsNone(rs.missing_bios(roms, "neogeocd"))
+
+    def test_sega_cd_bios_follows_the_disc_region(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            roms = os.path.join(tmp, "roms")
+            os.makedirs(os.path.join(tmp, "bios"))
+            self.assertEqual(rs.missing_bios(roms, "segacd", "Dune (Europe) (En,Fr,De,Es,It)"),
+                             "bios_CD_E.bin")
+            self.assertEqual(rs.missing_bios(roms, "segacd", "Dune (USA)"), "bios_CD_U.bin")
+            self.assertEqual(rs.missing_bios(roms, "segacd", "Japan"), "bios_CD_J.bin")
+            self.assertEqual(rs.game_region("Duke Nukem (USA)"), "usa")      # not "uk"
+            self.assertEqual(rs.game_region("Sonic CD (E)"), "europe")
+            open(os.path.join(tmp, "bios", "bios_CD_E.bin"), "wb").close()
+            self.assertIsNone(rs.missing_bios(roms, "segacd", "Dune (Europe)"))
+            self.assertEqual(rs.missing_bios(roms, "segacd", "Dune (USA)"), "bios_CD_U.bin")
+
+    def test_every_listed_bios_file_is_reported(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            roms = os.path.join(tmp, "roms")
+            os.makedirs(os.path.join(tmp, "bios"))
+            self.assertEqual(rs.missing_bios(roms, "intellivision"), "exec.bin and grom.bin")
+            open(os.path.join(tmp, "bios", "exec.bin"), "wb").close()
+            self.assertEqual(rs.missing_bios(roms, "intellivision"), "grom.bin")
+
+
 class SourceTests(unittest.TestCase):
     def test_files_and_find(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -970,9 +1273,28 @@ class SourceTests(unittest.TestCase):
     def test_unknown_system(self):
         with tempfile.TemporaryDirectory() as tmp:
             src = rs.ArchiveSource(tmp, FakeHttp({"files": []}), lambda m: None)
-            self.assertEqual(src.items("psx"), [])
+            self.assertEqual(src.items("zxspectrum"), [])
             with self.assertRaises(rs.SourceError):
-                src.find("psx", "Crash Bandicoot")
+                src.find("zxspectrum", "Manic Miner")
+
+    def test_discs_of_a_multi_disc_game(self):
+        files = {"files": [{"name": n, "size": 100} for n in (
+            "Final Fantasy VII (USA) (Disc 2).zip", "Final Fantasy VII (USA) (Disc 1).zip",
+            "Final Fantasy VII (USA) (Disc 3).zip", "Final Fantasy VII (Europe) (Disc 1).zip",
+            "Crash Bandicoot (USA).zip")]}
+        with tempfile.TemporaryDirectory() as tmp:
+            src = rs.ArchiveSource(tmp, FakeHttp(files), lambda m: None)
+            src.sources["psx"] = ["set"]
+            match = src.find("psx", "Final Fantasy VII")
+            self.assertIn("(USA) (Disc", match["name"])
+            self.assertEqual([d["name"] for d in src.discs("psx", match)],
+                             [f"Final Fantasy VII (USA) (Disc {n}).zip" for n in (1, 2, 3)])
+            crash = src.find("psx", "Crash Bandicoot")
+            self.assertEqual(src.discs("psx", crash), [crash])
+
+    def test_chd_files_are_matched(self):
+        names = ["Crazy Taxi (USA).chd", "Crazy Taxi 2 (USA).chd", "readme.txt"]
+        self.assertEqual(rs.match_rom("Crazy Taxi", names), "Crazy Taxi (USA).chd")
 
     def test_sources_override(self):
         with tempfile.TemporaryDirectory() as tmp:

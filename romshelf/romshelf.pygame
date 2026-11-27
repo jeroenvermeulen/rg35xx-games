@@ -384,7 +384,6 @@ SOURCES = {
     "mastersystem": ["no-intro_sms"],
     "gamegear": ["no-intro_gg"],
     "atari2600": ["nointro-2600"],
-    "segacd": ["rd-se-mcd"],
     "sega32x": ["nointro.32x"],
     "atari5200": ["nointro.atari-5200"],
     "atari7800": ["nointro.atari-7800"],
@@ -400,11 +399,57 @@ SOURCES = {
     "wswanc": ["nointro.wsc"],
     "colecovision": ["NoIntro-Coleco"],
     "intellivision": ["No-Intro_M-I"],
+    # Disc system: Redump, not No-Intro (UMD images, one .iso per zip, A-Z
+    # over three items). Expect 100 MB to 1.8 GB per game.
+    "psp": ["ef_sony_psp_part_1of3", "ef_sony_psp_part_2of3", "ef_sony_psp_part_3of3"],
+    # More Redump sets. PlayStation is one zip (cue + bin) per disc; the rest
+    # are one .chd per disc, which the emulators load as is (no unpacking).
+    "psx": ["ef_Sony_PlayStation1_Redump_Collection_1of4",
+            "ef_Sony_PlayStation1_Redump_Collection_2of4",
+            "ef_Sony_PlayStation1_Redump_Collection_3of4",
+            "ef_Sony_PlayStation1_Redump_Collection_4of4"],
+    "saturn": ["sega-saturn-redump-collection"],
+    "segacd": ["sega-mega-sega-cd-redump-collection"],
+    "dreamcast": ["sega-dreamcast-redump-collection"],
+    "3do": ["3do-redump-collection"],
+    "pcenginecd": ["nec-pc-engine-cd-turbografx-cd-redump-collection"],
+    "neogeocd": ["snk-neo-geo-cd-redump-collection"],
+    "cdi": ["philips-cd-i-redump-collection"],
 }
+# Files in a set that are the ROM itself, saved as they are.
+DIRECT_EXTS = (".chd",)
+# A Redump game on several discs: "Final Fantasy VII (USA) (Disc 2).zip".
+DISC_RE = re.compile(r"\s*\(Disc (\d+)\)", re.I)
+# Systems whose emulator will not start without a BIOS the user supplies in
+# /userdata/bios: a list of (what to tell them, any one of these files) that
+# must all be present; a dict instead picks that list by the game's region.
+# Only real requirements: knulli-systems also lists optional files (PS1,
+# Saturn and Dreamcast run on their emulator's built-in replacement).
+BIOS_NEEDS = {
+    "segacd": {"europe": [("bios_CD_E.bin", ["bios_CD_E.bin"])],
+               "japan": [("bios_CD_J.bin", ["bios_CD_J.bin"])],
+               "usa": [("bios_CD_U.bin", ["bios_CD_U.bin"])]},
+    "3do": [("panafz10.bin", ["panafz10.bin", "panafz1.bin", "panafz10-norsa.bin",
+                              "panafz10e-anvil.bin", "panafz10e-anvil-norsa.bin",
+                              "goldstar.bin", "sanyotry.bin"])],
+    "pcenginecd": [("syscard3.pce", ["syscard3.pce"])],
+    "neogeocd": [("neocd/front-sp1.bin", ["neocd/front-sp1.bin", "neocd/top-sp1.bin",
+                                          "neocd/neocd.bin", "neocd/neocd_f.rom",
+                                          "neocd/neocd_sf.rom", "neocd/neocd_t.rom",
+                                          "neocd/neocd_st.rom", "neocd/neocd_z.rom",
+                                          "neocd/neocd_sz.rom"])],
+    "cdi": [("cdimono1.zip", ["cdimono1.zip"])],
+    "lynx": [("lynxboot.img", ["lynxboot.img"])],
+    "atari5200": [("5200.rom", ["5200.rom"])],
+    "intellivision": [("exec.bin", ["exec.bin"]), ("grom.bin", ["grom.bin"])],
+}
+EUROPE_RE = re.compile(r"\b(europe|uk|germany|france|spain|italy|netherlands|sweden|"
+                       r"australia|pal)\b|\(e\)", re.I)
+JAPAN_RE = re.compile(r"\b(japan|jp)\b|\(j\)", re.I)
 # Items that only exist as one .7z per game; skipped when the device has no
 # 7z/bsdtar to unpack them (zip is handled in Python).
 SEVEN_Z_SYSTEMS = {
-    "gbc", "gba", "segacd", "sega32x", "atari5200", "atari7800", "lynx",
+    "gbc", "gba", "sega32x", "atari5200", "atari7800", "lynx",
     "jaguar", "atarist", "c64", "msx1", "msx2", "pcengine", "wswan", "wswanc",
     "intellivision",
 }
@@ -427,6 +472,10 @@ SYSTEM_EXTS = {
     "saturn": [".cue", ".chd", ".iso"],
     "dreamcast": [".cdi", ".gdi", ".chd", ".dat"],
     "psp": [".iso", ".cso"],
+    "3do": [".chd", ".iso", ".cue"],
+    "pcenginecd": [".chd", ".cue", ".iso"],
+    "neogeocd": [".chd", ".cue", ".iso"],
+    "cdi": [".chd", ".cue", ".iso"],
     "atari2600": [".a26"],
     "atari5200": [".a52", ".bin", ".rom", ".car", ".xex"],
     "atari7800": [".a78", ".bin"],
@@ -458,15 +507,20 @@ MULTI_FILE = {"psx", "saturn", "dreamcast", "segacd", "psp", "mame", "neogeo",
 MIN_ROM_SIZE = 512        # anything smaller is an empty or broken leftover
 
 # ---------------------------------------------------------------- colours ----
-C_BG1 = (10, 10, 26)
-C_BG2 = (30, 16, 44)
-C_PANEL = (20, 22, 42)
-C_PANEL2 = (33, 36, 64)
-C_LINE = (66, 58, 104)
-C_TEXT = (232, 236, 255)
-C_DIM = (138, 138, 176)
-C_DIM2 = (96, 96, 128)
-C_ACCENT = (0, 218, 255)
+C_BG1 = (9, 10, 22)
+C_BG2 = (21, 13, 36)
+C_BAR = (7, 8, 18)             # top bar and footer
+C_PANEL = (21, 23, 44)
+C_PANEL2 = (33, 36, 66)
+C_SEL = (14, 50, 74)           # selected row / tile
+C_LINE = (52, 50, 90)
+C_TEXT = (236, 239, 255)
+C_TEXT2 = (200, 204, 230)      # unselected list text
+C_DIM = (146, 148, 186)
+C_DIM2 = (98, 100, 138)
+C_INK = (6, 9, 20)             # dark text on bright fills
+C_KEY = (206, 210, 232)        # button glyphs in the hints
+C_ACCENT = (0, 214, 255)
 C_ACCENT2 = (255, 92, 200)
 C_GOLD = (255, 198, 60)
 C_OK = (96, 232, 142)
@@ -596,6 +650,26 @@ def supported_systems(path=None):
     return systems - UNSUPPORTED_ON_RG35XX
 
 
+# Systems whose menu lists .m3u playlists (Knulli 2025 on the RG35XX), used
+# when es_systems.cfg can't be read.
+PLAYLIST_SYSTEMS = {"psx", "saturn", "dreamcast", "segacd"}
+
+
+def playlist_systems(path=None):
+    """Systems whose menu shows .m3u files, so a multi-disc game can be one entry."""
+    found = set()
+    try:
+        with open(path or ES_SYSTEMS_CFG, encoding="utf-8", errors="replace") as f:
+            for block in re.findall(r"<system>(.*?)</system>", f.read(), re.S):
+                name = re.search(r"<name>([^<]+)</name>", block)
+                ext = re.search(r"<extension>([^<]*)</extension>", block)
+                if name and ext and ".m3u" in ext.group(1).lower().split():
+                    found.add(name.group(1).strip())
+    except OSError:
+        return set(PLAYLIST_SYSTEMS)
+    return found or set(PLAYLIST_SYSTEMS)
+
+
 # ---------------------------------------------------------------- matching ---
 # The same title handling as tools/fetch_images.py, so a store title
 # ("Legend of Zelda, The: A Link to the Past") lines up with a no-intro file
@@ -627,9 +701,15 @@ ROMAN = {r: str(i) for i, r in enumerate(
     "ii iii iv v vi vii viii ix x xi xii xiii xiv xv xvi xvii xviii xix xx".split(), 2)}
 
 
+# A store's own disc label: "Resident Evil 2 - Disc #1", "Disc 1 of 2", "DISC2OF2".
+# Redump's "(Disc 1)" tag is dropped with the other tags; the install fetches
+# every disc anyway.
+DISC_LABEL = re.compile(r"\bdisc\s*#?\s*\d+(\s*(of|/)\s*\d+)?\b", re.I)
+
+
 def norm(name):
     """Lower-case words only, for comparing titles (accents folded)."""
-    s = unicodedata.normalize("NFKD", title(name).lower())
+    s = unicodedata.normalize("NFKD", DISC_LABEL.sub(" ", title(name)).lower())
     s = "".join(c for c in s if not unicodedata.combining(c))
     s = re.sub(r"[^a-z0-9]+", " ", s).split()
     s = [ROMAN.get(w, w) for w in s]
@@ -682,6 +762,21 @@ def _best(wanted, names):
     return max(names, key=lambda n: candidate_score(wanted, n))
 
 
+# Brands a set may put in front of a title, or a store may leave off: Redump
+# has "Disney-Pixar Toy Story 3" and "Lara Croft Tomb Raider - Anniversary"
+# where the stores say "Toy Story 3" and "Tomb Raider - Anniversary".
+BRAND_PREFIXES = ("disney pixar", "disney s", "disney", "pixar", "lara croft",
+                  "tom clancy s", "sid meier s", "marvel")
+
+
+def unbrand(key):
+    """A normalized title without a leading brand."""
+    for brand in BRAND_PREFIXES:
+        if key.startswith(brand + " "):
+            return key[len(brand) + 1:]
+    return key
+
+
 def match_rom(wanted, names, fuzzy=True):
     """The no-intro file that belongs to `wanted`, or None.
 
@@ -691,13 +786,26 @@ def match_rom(wanted, names, fuzzy=True):
     key = norm(wanted)
     if not key:
         return None
-    entries = [(n, norm(os.path.basename(n))) for n in names
-               if n.lower().endswith((".zip", ".7z", ".rar"))]
+    entries = []
+    for n in names:
+        if not n.lower().endswith((".zip", ".7z", ".rar") + DIRECT_EXTS):
+            continue
+        base = os.path.basename(n)
+        entries.append((n, norm(base)))
+        # Redump's "Ryuuko no Ken 2 ~ Art of Fighting 2": either title counts.
+        if " ~ " in title(base):
+            entries.extend((n, k) for k in (norm(part) for part in title(base).split(" ~ "))
+                           if k)
     if not entries:
         return None
     exact = [n for n, k in entries if k == key]
     if exact:
         return _best(wanted, exact)
+    # Same title once a brand in front is ignored (on either side).
+    bare = unbrand(key)
+    branded = [n for n, k in entries if unbrand(k) == bare]
+    if branded:
+        return _best(wanted, branded)
     want_title = title(wanted)
     want_nums = numbers(key)
     # "Super Mario World" -> "Super Mario World - ..." / "... : ..." subtitle,
@@ -1307,46 +1415,81 @@ class Http:
             raise HttpError(f"bad JSON from {urllib.parse.urlsplit(url).netloc}: {e}")
 
     def download(self, url, dest, progress=None, cancel=None):
-        """Stream to `dest` (via .part). Returns (bytes, total)."""
+        """Stream to `dest` (via .part). Returns (bytes, total).
+
+        A dropped connection resumes where it stopped (HTTP Range), so a
+        1 GB disc image that fails at 90% does not start over.
+        """
         if self.offline:
             raise HttpError("offline mode")
-        for attempt in range(3):
-            try:
-                req = urllib.request.Request(
-                    url, headers={"User-Agent": UA, "Accept-Encoding": "identity"})
-                with urllib.request.urlopen(req, timeout=60, context=self._ctx) as r:
-                    total = int(r.headers.get("Content-Length") or 0)
-                    done = 0
-                    with open(dest + ".part", "wb") as f:
-                        while True:
-                            if cancel is not None and cancel.is_set():
-                                raise HttpError("cancelled")
-                            chunk = r.read(65536)
-                            if not chunk:
-                                break
-                            f.write(chunk)
-                            done += len(chunk)
-                            if progress:
-                                progress(done, total)
-                os.replace(dest + ".part", dest)
-                if total and done != total:
-                    raise HttpError("download ended early")
-                return done, total or done
-            except ssl.SSLError:
-                self.insecure = True
-                self._ctx = ssl._create_unverified_context()
-            except (urllib.error.URLError, OSError, HttpError) as e:
-                if "cancelled" in str(e):
-                    raise
-                reason = getattr(e, "reason", e)
-                if isinstance(reason, ssl.SSLError) and not self.insecure:
+        part = dest + ".part"
+        if os.path.exists(part):
+            os.remove(part)                    # never trust an old leftover
+        done = total = failures = 0
+        last = 0.0
+        try:
+            while True:
+                start = done
+                try:
+                    headers = {"User-Agent": UA, "Accept-Encoding": "identity"}
+                    if done:
+                        headers["Range"] = f"bytes={done}-"
+                    req = urllib.request.Request(url, headers=headers)
+                    with urllib.request.urlopen(req, timeout=60, context=self._ctx) as r:
+                        if done and getattr(r, "status", 200) != 206:
+                            done = 0           # the server ignored the range
+                        length = int(r.headers.get("Content-Length") or 0)
+                        if not done:
+                            total = length
+                        with open(part, "ab" if done else "wb") as f:
+                            while True:
+                                if cancel is not None and cancel.is_set():
+                                    raise HttpError("cancelled")
+                                chunk = r.read(65536)
+                                if not chunk:
+                                    break
+                                f.write(chunk)
+                                done += len(chunk)
+                                if progress and time.time() - last >= 0.1:
+                                    last = time.time()
+                                    progress(done, total)
+                    if total and done < total:
+                        raise HttpError("download ended early")
+                    if progress:
+                        progress(done, total or done)
+                    os.replace(part, dest)
+                    return done, total or done
+                except ssl.SSLError:
                     self.insecure = True
                     self._ctx = ssl._create_unverified_context()
-                    continue
-                if attempt == 2:
-                    raise HttpError(str(reason))
-            time.sleep(1.0)
-        raise HttpError("download failed")
+                    failures += 1
+                except (urllib.error.URLError, OSError, HttpError) as e:
+                    if "cancelled" in str(e):
+                        raise
+                    if isinstance(e, urllib.error.HTTPError):
+                        if e.code == 416:      # range past the end: start over
+                            done = 0
+                        elif e.code in (400, 401, 403, 404, 410):
+                            raise HttpError(f"HTTP {e.code} from "
+                                            f"{urllib.parse.urlsplit(url).netloc}")
+                    reason = getattr(e, "reason", e)
+                    if isinstance(reason, ssl.SSLError) and not self.insecure:
+                        self.insecure = True
+                        self._ctx = ssl._create_unverified_context()
+                        continue
+                    if done > start:           # it was moving: only count stalls
+                        failures = 0
+                    failures += 1
+                    if failures >= 5:
+                        raise HttpError(str(reason))
+                time.sleep(min(5.0, float(failures)))
+        except BaseException:
+            if os.path.exists(part):
+                try:
+                    os.remove(part)
+                except OSError:
+                    pass
+            raise
 
 
 # ---------------------------------------------------------------- catalogue --
@@ -1646,11 +1789,24 @@ class ArchiveSource:
                 break
         if not match:
             return None
-        entry = next(f for f in files if f[0] == match)
-        item = entry[2]
-        return {"name": match, "size": entry[1], "item": item,
+        return self._entry(next(f for f in files if f[0] == match))
+
+    @staticmethod
+    def _entry(f):
+        name, size, item = f
+        return {"name": name, "size": size, "item": item,
                 "url": f"{ARCHIVE}/download/{urllib.parse.quote(item)}/"
-                       f"{urllib.parse.quote(match, safe='/')}"}
+                       f"{urllib.parse.quote(name, safe='/')}"}
+
+    def discs(self, system, match):
+        """Every disc of a multi-disc release, in order; [match] otherwise."""
+        if not DISC_RE.search(match["name"]):
+            return [match]
+        key = DISC_RE.sub("", match["name"])
+        found = [f for f in self.files(system)
+                 if DISC_RE.search(f[0]) and DISC_RE.sub("", f[0]) == key]
+        found.sort(key=lambda f: int(DISC_RE.search(f[0]).group(1)))
+        return [self._entry(f) for f in found] or [match]
 
 
 # ---------------------------------------------------------------- installer --
@@ -1682,6 +1838,8 @@ def archive_kind(path):
         return "7z"
     if head[:6] == b"Rar!\x1a\x07":
         return "rar"
+    if head[:8] == b"MComprHD":
+        return "chd"                       # a disc image, not an archive
     return ""
 
 
@@ -1720,20 +1878,42 @@ def extract_archive(path, dest, progress=None):
     """Extract `path` into `dest` (flattened, no traversal). Returns file paths."""
     os.makedirs(dest, exist_ok=True)
     kind = archive_kind(path)
+    if kind == "chd":                      # nothing to unpack: it is the ROM
+        target = os.path.join(dest, "disc.chd")
+        shutil.move(path, target)
+        if progress:
+            progress(1.0)
+        return [target]
     if kind == "zip":
         try:
             with zipfile.ZipFile(path) as z:
                 infos = [i for i in z.infolist() if not i.is_dir()]
                 if not infos:
                     raise InstallError("the archive is empty")
-                for n, info in enumerate(infos, 1):
+                # Disc images can be far bigger than their zip; check first
+                # rather than fill the card halfway.
+                total = sum(i.file_size for i in infos)
+                free = shutil.disk_usage(dest).free
+                if total + (16 << 20) > free:
+                    raise InstallError(f"Not enough space to unpack: {human_size(total)} "
+                                       f"needed, {human_size(free)} free")
+                done, last = 0, 0.0
+                for info in infos:
                     base = os.path.basename(info.filename.replace("\\", "/"))
                     if not base or base in (".", ".."):
                         continue
                     with z.open(info) as src, open(os.path.join(dest, safe_name(base)), "wb") as out:
-                        shutil.copyfileobj(src, out, 65536)
-                    if progress:
-                        progress(n / len(infos))
+                        while True:
+                            chunk = src.read(1 << 20)
+                            if not chunk:
+                                break
+                            out.write(chunk)
+                            done += len(chunk)
+                            if progress and time.time() - last >= 0.1:
+                                last = time.time()
+                                progress(done / max(1, total))
+                if progress:
+                    progress(1.0)
             return _flatten(dest)
         except zipfile.BadZipFile as e:
             raise InstallError(f"broken zip: {e}")
@@ -1834,9 +2014,45 @@ def menu_entry(folder, system, rom_rel, name, cover, desc, rating):
     return image_rel.replace(os.sep, "/"), added
 
 
+def game_region(text):
+    """'europe', 'japan' or 'usa' from region tags or a region field."""
+    if EUROPE_RE.search(text or ""):
+        return "europe"
+    if JAPAN_RE.search(text or ""):
+        return "japan"
+    return "usa"
+
+
+def missing_bios(roms, system, region=""):
+    """The BIOS file(s) to tell the user about, or None when nothing is missing.
+
+    The BIOS folder sits next to the ROM folder (/userdata/bios). `region` is
+    any text with the game's region in it (a name with tags, or "Europe").
+    """
+    need = BIOS_NEEDS.get(system)
+    if isinstance(need, dict):
+        need = need[game_region(region)]
+    if not need:
+        return None
+    bios = os.path.join(os.path.dirname(os.path.abspath(roms)), "bios")
+    missing = [label for label, files in need
+               if not any(os.path.exists(os.path.join(bios, f)) for f in files)]
+    return " and ".join(missing) or None
+
+
+def disc_set_name(archive_name):
+    """'Final Fantasy VII (USA) (Disc 1).zip' -> 'Final Fantasy VII (USA)'."""
+    return safe_name(strip_ext(DISC_RE.sub("", os.path.basename(archive_name))),
+                     fallback="game")
+
+
 def find_existing_rom(roms, system, archive_name):
     """A real ROM from this archive that is already in the console folder."""
     folder = os.path.join(roms, system)
+    if DISC_RE.search(archive_name):
+        m3u = os.path.join(folder, disc_set_name(archive_name) + ".m3u")
+        if os.path.exists(m3u):
+            return m3u
     stem = safe_name(strip_ext(os.path.basename(archive_name)), fallback="game")
     for ext in SYSTEM_EXTS.get(system, []):
         path = os.path.join(folder, stem + ext)
@@ -1937,6 +2153,86 @@ def install_game(roms, system, archive_path, archive_name, name, cover=None,
         shutil.rmtree(work, ignore_errors=True)
 
 
+def install_discs(roms, system, archives, name, cover=None, desc="", rating=None,
+                  cache_dir=None, progress=None, log=None, playlist=True):
+    """Install a multi-disc game: every disc plus an .m3u that lists them.
+
+    archives are (downloaded path, archive name) per disc, in disc order. The
+    discs land next to each other in the console folder under their own names
+    and the menu entry points at "<game>.m3u"; EmulationStation hides the files
+    a playlist lists, so the game shows up once and the emulator can swap discs.
+    Without `playlist` (the system's menu has no .m3u), every disc gets its own
+    menu entry instead: "<name> (Disc 1)", "<name> (Disc 2)", ...
+    """
+    def step(stage, frac=None, text=None):
+        if progress:
+            progress(stage, frac, text)
+
+    folder = os.path.join(roms, system)
+    os.makedirs(folder, exist_ok=True)
+    base = disc_set_name(archives[0][1])
+    tmp_root = os.path.join(cache_dir or folder, "tmp")
+    os.makedirs(tmp_root, exist_ok=True)
+    exts = SYSTEM_EXTS.get(system) or []
+    entries, size, moved = [], 0, []
+    try:
+        for n, (path, archive_name) in enumerate(archives):
+            label = f"Disc {n + 1} of {len(archives)}"
+            work = os.path.join(tmp_root, hashlib.sha1(path.encode()).hexdigest()[:12])
+            shutil.rmtree(work, ignore_errors=True)
+            try:
+                step("Extracting", n / len(archives), f"Unpacking {label}")
+                paths = extract_archive(path, work, lambda f, n=n, label=label: step(
+                    "Extracting", (n + f) / len(archives), f"Unpacking {label}"))
+                keep = pick_rom_files(paths, system)
+                ext = os.path.splitext(keep[0])[1].lower()
+                if exts and ext not in exts:
+                    raise InstallError(f"{label} holds a {ext} file, which the {system} "
+                                       f"system does not load")
+                stem = safe_name(strip_ext(os.path.basename(archive_name)), fallback="game")
+                for i, src in enumerate(keep):
+                    # The primary file is named after the disc; a CHD comes out
+                    # of extract_archive as "disc.chd", cue/bin keep their names.
+                    own = (stem + ext) if i == 0 and len(keep) == 1 else safe_name(
+                        os.path.basename(src))
+                    dst = os.path.join(folder, own)
+                    if not os.path.exists(dst):
+                        step("Installing", (n + 0.9) / len(archives), f"Copying {label}")
+                        shutil.move(src, dst)
+                        moved.append(dst)
+                    size += os.path.getsize(dst)
+                    if i == 0:
+                        entries.append(own)
+            finally:
+                shutil.rmtree(work, ignore_errors=True)
+        if not playlist:
+            step("Registering", 0.95, "Adding every disc to the menu")
+            image_rel, added = "", False
+            for n, rel in enumerate(entries, 1):
+                image_rel, new = menu_entry(folder, system, rel, f"{name} (Disc {n})",
+                                            cover, desc, rating)
+                added = added or new
+            return {"relpath": entries[0], "size": size, "image": image_rel,
+                    "gamelist": added, "already": False, "folder": folder,
+                    "discs": len(entries)}
+        step("Registering", 0.95, "Writing the disc playlist")
+        m3u_rel = base + ".m3u"
+        tmp = os.path.join(folder, m3u_rel + ".tmp")
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+            f.write("\n".join(entries) + "\n")
+        os.replace(tmp, os.path.join(folder, m3u_rel))
+        image_rel, added = menu_entry(folder, system, m3u_rel, name, cover, desc, rating)
+        return {"relpath": m3u_rel, "size": size, "image": image_rel, "gamelist": added,
+                "already": False, "folder": folder, "discs": len(entries)}
+    except BaseException:
+        for dst in moved:                   # never leave half a game behind
+            try:
+                os.remove(dst)
+            except OSError:
+                pass
+        raise
+
+
 # ---------------------------------------------------------------- input ------
 # Joystick button ids of the Anbernic RG35XX controller (from Knulli's es_input.cfg).
 JOY_BUTTONS = {3: "a", 4: "b", 5: "y", 6: "x", 7: "l1", 8: "r1",
@@ -1957,6 +2253,7 @@ class Input:
         self.typed = ""
         self.quit = False
         self.joys = {}
+        self.repeat_at = {}           # direction -> when it next repeats while held
         pygame.joystick.init()
         for i in range(pygame.joystick.get_count()):
             self._open(i)
@@ -1968,13 +2265,27 @@ class Input:
         except pygame.error:
             pass
 
+    REPEATS = ("up", "down", "left", "right",
+               "stick_up", "stick_down", "stick_left", "stick_right")
+
     def _set(self, name, on):
         if on:
             if name not in self.held:
                 self.pressed.add(name)
+                self.repeat_at[name] = time.time() + REPEAT_DELAY
             self.held.add(name)
         else:
             self.held.discard(name)
+            self.repeat_at.pop(name, None)
+
+    def _repeat(self):
+        """A held direction repeats, so long lists scroll without tapping."""
+        now = time.time()
+        for name in self.REPEATS:
+            at = self.repeat_at.get(name)
+            if name in self.held and at is not None and now >= at:
+                self.pressed.add(name)
+                self.repeat_at[name] = now + REPEAT_RATE
 
     def poll(self):
         self.pressed.clear()
@@ -2021,6 +2332,7 @@ class Input:
                 self._open(e.device_index)
             elif t == pygame.JOYDEVICEREMOVED:
                 self.joys.pop(e.instance_id, None)
+        self._repeat()
 
     def down(self, *names):
         return any(n in self.held for n in names)
@@ -2187,15 +2499,25 @@ class Images:
 
 
 # ---------------------------------------------------------------- app -------
-ROWS = 6              # result rows on screen
-CONSOLE_ROWS = 5      # console rows on screen
+TOP_H, FOOT_H = 40, 30    # top bar and footer heights
+ROWS = 7              # result rows on screen
+CONSOLE_COLS = 2      # the console grid: columns...
+CONSOLE_ROWS = 6      # ...and rows on screen
 SOURCE_ROWS = 4       # source rows on the source picker
 HOME_TILES = (        # the home screen's tiles, (label, subtitle); None = source
     ("SEARCH", "find a game by name"),
     ("CONSOLES", "browse every game"),
     ("SOURCE", None),
 )
-ROW_H, ROW_GAP = 60, 3     # result row height and the gap between rows
+ROW_H, ROW_GAP = 50, 2     # result row height and the gap between rows
+# Install progress, as the steps the install screen shows: (label, stages).
+INSTALL_STEPS = (
+    ("Find", ("Preparing", "Looking up")),
+    ("Download", ("Downloading",)),
+    ("Unpack", ("Box art", "Extracting", "Installing")),
+    ("Add to menu", ("Registering",)),
+)
+REPEAT_DELAY, REPEAT_RATE = 0.32, 0.075   # D-pad auto-repeat, seconds
 
 DEMO_RESULTS = [
     ("Super Mario World", "snes", "/super-nintendo-rom-super-mario-world/",
@@ -2238,6 +2560,7 @@ class App:
         os.makedirs(self.cache, exist_ok=True)
         self.http = Http(offline=offline)
         self.systems = supported_systems()
+        self.playlists = playlist_systems()
         self.catalogues = {key: cls(self.http) for key, cls in CATALOGUES.items()}
         self.catalogue = catalogue if catalogue in self.catalogues else "romspedia"
         self.catalog = self.catalogues[self.catalogue]
@@ -2248,6 +2571,7 @@ class App:
         self.snd = Sounds(not headless)
         self.events = queue.Queue()
         self.fonts = {}
+        self.texts = {}                    # rendered text, reused between frames
         self.bg = None
         self.running = True
         self.gen = 0
@@ -2339,17 +2663,48 @@ class App:
         key = (size, bold)
         if key not in self.fonts:
             name = "DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf"
-            path = "/usr/share/fonts/dejavu/" + name
+            dirs = [os.environ.get("ROMSHELF_FONT_DIR", ""), "/usr/share/fonts/dejavu",
+                    "/usr/share/fonts/truetype/dejavu"]
+            path = next((os.path.join(d, name) for d in dirs
+                         if d and os.path.exists(os.path.join(d, name))), None)
             try:
-                f = (pygame.font.Font(path, size) if os.path.exists(path)
+                f = (pygame.font.Font(path, size) if path
                      else pygame.font.Font(None, int(size * 1.3)))
             except (OSError, pygame.error):
                 f = pygame.font.Font(None, int(size * 1.3))
             self.fonts[key] = f
         return self.fonts[key]
 
+    def text_surf(self, s, size, color, bold=False, spacing=0):
+        """Rendered text, cached: the same labels are drawn every frame."""
+        key = (s, size, tuple(color), bold, spacing)
+        surf = self.texts.get(key)
+        if surf is None:
+            if len(self.texts) > 800:
+                self.texts.clear()
+            f = self.font(size, bold)
+            if spacing:                    # letter-spaced caps for small labels
+                glyphs = [f.render(ch, True, color) for ch in s]
+                w = sum(g.get_width() for g in glyphs) + spacing * max(0, len(s) - 1)
+                surf = pygame.Surface((max(1, w), f.get_height()), pygame.SRCALPHA)
+                x = 0
+                for g in glyphs:
+                    surf.blit(g, (x, 0))
+                    x += g.get_width() + spacing
+            else:
+                surf = f.render(s, True, color)
+            self.texts[key] = surf
+        return surf
+
     def text(self, s, size, color, pos, anchor="topleft", bold=False):
-        surf = self.font(size, bold).render(str(s), True, color)
+        surf = self.text_surf(str(s), size, color, bold)
+        rect = surf.get_rect(**{anchor: pos})
+        self.screen.blit(surf, rect)
+        return rect
+
+    def caps(self, s, color, pos, anchor="topleft", size=10):
+        """A small letter-spaced label (section titles, field names)."""
+        surf = self.text_surf(str(s).upper(), size, color, True, 1)
         rect = surf.get_rect(**{anchor: pos})
         self.screen.blit(surf, rect)
         return rect
@@ -2375,21 +2730,19 @@ class App:
             self.snd.play(sound)
 
     def make_background(self):
+        """Night gradient with two soft glows; drawn once, then blitted."""
         bg = pygame.Surface((W, H))
         for y in range(H):
             t = y / (H - 1)
             pygame.draw.line(bg, tuple(int(C_BG1[i] + (C_BG2[i] - C_BG1[i]) * t)
                                        for i in range(3)), (0, y), (W, y))
-        grid = pygame.Surface((W, H), pygame.SRCALPHA)
-        for x in range(0, W, 32):
-            pygame.draw.line(grid, (255, 255, 255, 5), (x, 0), (x, H))
-        for y in range(0, H, 32):
-            pygame.draw.line(grid, (255, 255, 255, 5), (0, y), (W, y))
-        bg.blit(grid, (0, 0))
-        vignette = pygame.Surface((W, H), pygame.SRCALPHA)
-        for i in range(0, 40):                       # soft edge, no hard banding
-            pygame.draw.rect(vignette, (0, 0, 0, 3), (i, i, W - 2 * i, H - 2 * i), 1)
-        bg.blit(vignette, (0, 0))
+        glow = pygame.Surface((W, H), pygame.SRCALPHA)
+        for (cx, cy), radius, color, steps in (((W - 40, 10), 330, C_ACCENT, 28),
+                                                ((30, H + 30), 280, C_ACCENT2, 22)):
+            for n in range(steps):
+                r = int(radius * (1 - n / steps))
+                pygame.draw.circle(glow, color + (2,), (cx, cy), r)
+        bg.blit(glow, (0, 0))
         return bg
 
     # ---------------------------------------------------------- loop
@@ -2482,8 +2835,17 @@ class App:
     def open_consoles(self):
         self.state = "consoles"
         self.console_sel = clamp(self.console_sel, 0, max(0, len(self.consoles) - 1))
+        self.scroll_consoles()
+
+    def console_grid_rows(self):
+        return (len(self.consoles) + CONSOLE_COLS - 1) // CONSOLE_COLS
+
+    def scroll_consoles(self):
+        """Keep the selected console's row on screen (console_top counts rows)."""
+        row = self.console_sel // CONSOLE_COLS
+        self.console_top = clamp(self.console_top, row - CONSOLE_ROWS + 1, row)
         self.console_top = clamp(self.console_top, 0,
-                                 max(0, len(self.consoles) - CONSOLE_ROWS))
+                                 max(0, self.console_grid_rows() - CONSOLE_ROWS))
 
     def start_search(self):
         q = self.query.strip()
@@ -2570,7 +2932,7 @@ class App:
             self.exit_at = time.time() + 1.3
 
     def _install_worker(self, gen, info):
-        archive = None
+        archives = []                      # downloaded files, removed at the end
         try:
             system = info.get("system")
             name = info.get("name") or ""
@@ -2578,11 +2940,11 @@ class App:
                 raise InstallError(f"No ROM source for {info.get('console') or system}. "
                                    "Add one in .romshelf/sources.json")
             self.events.put((gen, "progress", "Looking up", 0.02,
-                             "Reading the No-Intro file list"))
+                             "Reading the archive.org file list"))
             match = self.source.find(system, name, alternates=info.get("alts"))
             if not match:
                 raise InstallError(f"'{name}' is not in the {info.get('console') or system} "
-                                   "No-Intro set, so there is nothing to download")
+                                   "set on archive.org, so there is nothing to download")
             existing = find_existing_rom(self.roms, system, match["name"])
             if existing:
                 rel = os.path.relpath(existing, os.path.join(self.roms, system))
@@ -2603,26 +2965,41 @@ class App:
                 self.schedule_reload()
                 self.events.put((gen, "installed", info, match, summary))
                 return
+            discs = self.source.discs(system, match)
+            sizes = [d["size"] or 0 for d in discs]
+            # An archive needs room for itself and what it unpacks to; a CHD
+            # is saved as it is.
+            need = sum(sz if d["name"].lower().endswith(DIRECT_EXTS) else sz * 2
+                       for d, sz in zip(discs, sizes)) + (32 << 20)
             free = shutil.disk_usage(self.roms).free
-            if match["size"] and free < match["size"] * 2 + (32 << 20):
+            if sum(sizes) and free < need:
                 raise InstallError(f"Not enough space: {human_size(free)} free, "
-                                   f"{human_size(match['size'])} needed")
+                                   f"{human_size(need)} needed")
             tmp = os.path.join(self.cache, "tmp")
             os.makedirs(tmp, exist_ok=True)
-            ext = os.path.splitext(match["name"])[1].lower() or ".zip"
-            archive = os.path.join(tmp, hashlib.sha1(match["name"].encode()).hexdigest()[:12] + ext)
+            total = sum(sizes)
+            fetched = []
+            for n, disc in enumerate(discs):
+                ext = os.path.splitext(disc["name"])[1].lower() or ".zip"
+                path = os.path.join(tmp, hashlib.sha1(disc["name"].encode()).hexdigest()[:12]
+                                    + ext)
+                archives.append(path)
+                before = sum(sizes[:n])
+                label = f"Disc {n + 1} of {len(discs)}: " if len(discs) > 1 else ""
 
-            def on_bytes(done, total):
-                frac = 0.05 + 0.72 * ((done / total) if total else 0)
-                text = (f"{human_size(done)} of {human_size(total)}" if total
-                        else human_size(done))
-                self.events.put((gen, "progress", "Downloading", frac, text))
+                def on_bytes(done, size, before=before, label=label):
+                    whole = total or size
+                    frac = 0.05 + 0.72 * (((before + done) / whole) if whole else 0)
+                    text = (f"{human_size(before + done)} of {human_size(whole)}" if whole
+                            else human_size(done))
+                    self.events.put((gen, "progress", "Downloading", frac, label + text))
 
-            self.events.put((gen, "progress", "Downloading", 0.05,
-                             human_size(match["size"]) if match["size"] else "Starting"))
-            self.http.download(match["url"], archive, on_bytes, self.cancel)
-            if self.cancel.is_set():
-                raise InstallError("Cancelled")
+                self.events.put((gen, "progress", "Downloading", 0.05,
+                                 label + (human_size(total) if total else "Starting")))
+                self.http.download(disc["url"], path, on_bytes, self.cancel)
+                if self.cancel.is_set():
+                    raise InstallError("Cancelled")
+                fetched.append((path, disc["name"]))
             cover = b""
             if info.get("image"):
                 self.events.put((gen, "progress", "Box art", 0.8, "Downloading the cover"))
@@ -2630,12 +3007,20 @@ class App:
                     cover = self.http.get_bytes(info["image"], timeout=25)
                 except Exception as e:                            # art is optional
                     self.log(f"box art {info['image']}: {e}")
-            summary = install_game(
-                self.roms, system, archive, match["name"], name or match["name"], cover,
-                info.get("desc", ""), info.get("rating"), self.cache,
-                lambda stage, frac, text: self.events.put(
-                    (gen, "progress", stage, 0.82 + 0.16 * (frac or 0), text)),
-                self.log)
+
+            def on_step(stage, frac, text):
+                self.events.put((gen, "progress", stage, 0.82 + 0.16 * (frac or 0), text))
+
+            if len(fetched) > 1:
+                summary = install_discs(self.roms, system, fetched, name or match["name"],
+                                        cover, info.get("desc", ""), info.get("rating"),
+                                        self.cache, on_step, self.log,
+                                        playlist=system in self.playlists)
+            else:
+                summary = install_game(
+                    self.roms, system, fetched[0][0], match["name"], name or match["name"],
+                    cover, info.get("desc", ""), info.get("rating"), self.cache, on_step,
+                    self.log)
             self.schedule_reload()
             self.events.put((gen, "installed", info, match, summary))
         except InstallError as e:
@@ -2647,11 +3032,12 @@ class App:
             self.log("install failed:\n" + traceback.format_exc())
             self.events.put((gen, "job_error", f"Unexpected error: {e}"))
         finally:
-            if archive and os.path.exists(archive):
-                try:
-                    os.remove(archive)
-                except OSError:
-                    pass
+            for path in archives:
+                if os.path.exists(path):
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        pass
 
     # ---------------------------------------------------------- input
     # QWERTY, in the same order as Knulli's own on-screen keyboard: the number
@@ -2846,14 +3232,22 @@ class App:
 
     def handle_consoles(self):
         i = self.input
-        if i.menu_up() and self.console_sel > 0:
+        n, cols = len(self.consoles), CONSOLE_COLS
+        before = self.console_sel
+        if i.menu_left() and self.console_sel % cols > 0:
             self.console_sel -= 1
-            self.snd.play("move")
-        if i.menu_down() and self.console_sel < len(self.consoles) - 1:
+        if i.menu_right() and self.console_sel % cols < cols - 1 and self.console_sel + 1 < n:
             self.console_sel += 1
+        if i.menu_up() and self.console_sel >= cols:
+            self.console_sel -= cols
+        if i.menu_down():
+            if self.console_sel + cols < n:
+                self.console_sel += cols
+            elif self.console_sel // cols < (n - 1) // cols:
+                self.console_sel = n - 1         # the last row is not full
+        if self.console_sel != before:
             self.snd.play("move")
-        self.console_top = clamp(self.console_top, self.console_sel - CONSOLE_ROWS + 1, self.console_sel)
-        self.console_top = clamp(self.console_top, 0, max(0, len(self.consoles) - CONSOLE_ROWS))
+        self.scroll_consoles()
         if i.hit("a") and self.consoles:
             self.snd.play("ok")
             self.browse(self.consoles[self.console_sel][0])
@@ -2898,40 +3292,86 @@ class App:
                 self.results_page, self.results_pages)
 
     # ---------------------------------------------------------- drawing
-    def chrome(self, title="", subtitle="", accent=C_ACCENT):
+    # Layout: a 40px top bar (logo, where you are, the source), the screen's
+    # content, and a 30px footer with the buttons that work on this screen.
+    def chrome(self, crumb="", right=""):
         s = self.screen
         if self.bg is None:
             self.bg = self.make_background()
         s.blit(self.bg, (0, 0))
-        pygame.draw.rect(s, (10, 10, 26), (0, 0, W, 52))
-        pygame.draw.line(s, C_LINE, (0, 52), (W, 52))
-        pygame.draw.rect(s, accent, (14, 15, 22, 22), border_radius=5)
-        self.text("RS", 12, (6, 8, 20), (25, 26), "center", bold=True)
-        self.text("ROM SHELF", 22, C_TEXT, (46, 26), "midleft", bold=True)
-        x = 46 + self.font(22, True).size("ROM SHELF")[0] + 18
-        if title:
-            room = W - 16 - x
-            if subtitle:
-                room -= self.font(13).size(subtitle)[0] + 24
-            self.text(ellipsize(self.font(14, True), title, max(50, room)), 14, accent,
-                      (x, 27), "midleft", bold=True)
-        if subtitle:
-            self.text(subtitle, 13, C_DIM, (W - 16, 27), "midright")
+        pygame.draw.rect(s, C_BAR, (0, 0, W, TOP_H))
+        pygame.draw.line(s, C_LINE, (0, TOP_H), (W, TOP_H))
+        self.logo(14, 10)
+        x = self.text("ROM SHELF", 15, C_TEXT, (42, TOP_H // 2), "midleft", bold=True).right
+        # Right side, right to left: the source pill, then the screen's own note.
+        pill = self.source_pill(W - 12, TOP_H // 2)
+        edge = pill.x - 12
+        if right:
+            edge = self.text(right, 12, C_DIM, (edge, TOP_H // 2), "midright").x - 12
+        if crumb:
+            x = self.text("/", 15, C_DIM2, (x + 10, TOP_H // 2), "midleft").right
+            self.text(ellipsize(self.font(14, True), crumb, max(40, edge - x - 10)), 14,
+                      C_ACCENT, (x + 10, TOP_H // 2), "midleft", bold=True)
+
+    def logo(self, x, y):
+        """A shelf of three cartridges: the app mark, 20x20."""
+        s = self.screen
+        pygame.draw.rect(s, C_ACCENT, (x, y, 20, 20), border_radius=5)
+        pygame.draw.rect(s, C_INK, (x + 4, y + 5, 3, 10))
+        pygame.draw.rect(s, C_INK, (x + 8, y + 4, 3, 11))
+        pygame.draw.polygon(s, C_INK, [(x + 12, y + 7), (x + 14, y + 6),
+                                       (x + 17, y + 14), (x + 15, y + 15)])
+        pygame.draw.rect(s, C_INK, (x + 3, y + 15, 15, 2))
+
+    def source_pill(self, right, cy):
+        """The active source, top right on every screen."""
+        label = self.catalog.label
+        w = self.font(12, True).size(label)[0] + 30
+        rect = pygame.Rect(right - w, cy - 11, w, 22)
+        pygame.draw.rect(self.screen, C_PANEL, rect, border_radius=11)
+        pygame.draw.rect(self.screen, C_LINE, rect, 1, border_radius=11)
+        pygame.draw.circle(self.screen, C_ACCENT2, (rect.x + 12, cy), 4)
+        self.text(label, 12, C_TEXT2, (rect.x + 21, cy), "midleft", bold=True)
+        return rect
+
+    def heading(self, title, sub="", y=TOP_H + 10):
+        """A screen title under the top bar, with a dim note on the right."""
+        room = W - 32 - (self.font(13).size(sub)[0] + 16 if sub else 0)
+        self.text(ellipsize(self.font(20, True), title, room), 20, C_TEXT, (16, y), bold=True)
+        if sub:
+            self.text(sub, 13, C_DIM, (W - 16, y + 13), "midright")
+
+    # Button glyphs: round face buttons, pills for the rest.
+    def glyph_width(self, key):
+        if key in ("A", "B", "X", "Y"):
+            return 18
+        return self.font(10, True).size(key)[0] + 12
+
+    def glyph(self, key, x, cy, fill=C_KEY, ink=C_INK):
+        w = self.glyph_width(key)
+        if key in ("A", "B", "X", "Y"):
+            pygame.draw.circle(self.screen, fill, (x + 9, cy), 9)
+            self.text(key, 11, ink, (x + 9, cy + 1), "center", bold=True)
+        else:
+            rect = pygame.Rect(x, cy - 9, w, 18)
+            pygame.draw.rect(self.screen, fill, rect, border_radius=9)
+            self.text(key, 10, ink, rect.center, "center", bold=True)
+        return w
+
+    def hints(self, hints, x, cy, right=W - 12, size=12):
+        """Draw (button, label) pairs from x; hints that don't fit are left out."""
+        for key, label in hints:
+            w = self.glyph_width(key) + 5 + self.font(size).size(label)[0]
+            if x + w > right:
+                break
+            x += self.glyph(key, x, cy) + 5
+            x = self.text(label, size, C_DIM, (x, cy), "midleft").right + 14
+        return x
 
     def footer(self, hints):
-        s = self.screen
-        pygame.draw.rect(s, (10, 10, 26), (0, H - 36, W, 36))
-        pygame.draw.line(s, C_LINE, (0, H - 36), (W, H - 36))
-        x = 12
-        for key, label in hints:
-            w = self.font(11, True).size(key)[0] + 12
-            rect = pygame.Rect(x, H - 27, max(22, w), 19)
-            pygame.draw.rect(s, C_PANEL2, rect, border_radius=5)
-            pygame.draw.rect(s, C_LINE, rect, 1, border_radius=5)
-            self.text(key, 11, C_ACCENT, rect.center, "center", bold=True)
-            x = rect.right + 5
-            self.text(label, 12, C_DIM, (x, H - 17), "midleft")
-            x += self.font(12).size(label)[0] + 14
+        pygame.draw.rect(self.screen, C_BAR, (0, H - FOOT_H, W, FOOT_H))
+        pygame.draw.line(self.screen, C_LINE, (0, H - FOOT_H), (W, H - FOOT_H))
+        self.hints(hints, 12, H - FOOT_H // 2)
 
     def toast_draw(self):
         if not self.toast:
@@ -2941,41 +3381,51 @@ class App:
             self.toast = None
             return
         f = self.font(13)
-        lines = wrap(f, text, 430, 2)
-        w = max(f.size(line)[0] for line in lines) + 28
-        h = 18 * len(lines) + 16
-        rect = pygame.Rect((W - w) // 2, H - 48 - h, w, h)
-        panel = pygame.Surface(rect.size, pygame.SRCALPHA)
-        panel.fill((20, 10, 30, 238))
-        self.screen.blit(panel, rect.topleft)
-        pygame.draw.rect(self.screen, C_ACCENT2, rect, 1, border_radius=8)
+        lines = wrap(f, text, 440, 2)
+        w = max(f.size(line)[0] for line in lines) + 40
+        h = 18 * len(lines) + 18
+        rect = pygame.Rect((W - w) // 2, H - FOOT_H - 14 - h, w, h)
+        pygame.draw.rect(self.screen, (4, 5, 12), rect.move(0, 4), border_radius=10)
+        pygame.draw.rect(self.screen, C_PANEL2, rect, border_radius=10)
+        pygame.draw.rect(self.screen, C_ACCENT2, rect, 1, border_radius=10)
+        pygame.draw.rect(self.screen, C_ACCENT2, (rect.x + 10, rect.y + 9, 3, h - 18),
+                         border_radius=2)
         for n, line in enumerate(lines):
-            self.text(line, 13, C_TEXT, (rect.centerx, rect.y + 13 + n * 18), "midtop")
+            self.text(line, 13, C_TEXT, (rect.x + 24, rect.y + 9 + n * 18))
 
-    def button(self, rect, label, selected, size=16):
-        fill = C_PANEL2 if selected else C_PANEL
-        pygame.draw.rect(self.screen, fill, rect, border_radius=10)
-        pygame.draw.rect(self.screen, C_ACCENT if selected else C_LINE, rect,
-                         2 if selected else 1, border_radius=10)
+    def panel(self, rect, selected=False, radius=10, fill=None):
+        """A card; the selected one is filled, outlined and given a soft glow."""
         if selected:
-            pygame.draw.rect(self.screen, scale_col(C_ACCENT, 0.25), rect.inflate(8, 8),
-                             1, border_radius=12)
-        if label:
-            self.text(label, size, C_TEXT if selected else C_DIM, rect.center,
-                      "center", bold=True)
+            pygame.draw.rect(self.screen, scale_col(C_ACCENT, 0.28), rect.inflate(6, 6), 2,
+                             border_radius=radius + 3)
+            pygame.draw.rect(self.screen, C_SEL, rect, border_radius=radius)
+            pygame.draw.rect(self.screen, C_ACCENT, rect, 2, border_radius=radius)
+        else:
+            pygame.draw.rect(self.screen, fill or C_PANEL, rect, border_radius=radius)
 
-    def cover(self, rect, url, radius=8, anchor="center"):
+    def cover(self, rect, url, radius=6, anchor="center", label="", shadow=False):
+        """Box art scaled into rect; a labelled placeholder until it arrives."""
         surf = self.images.get(url, rect.size)
         if surf is not None:
-            r = (surf.get_rect(topleft=rect.topleft) if anchor == "topleft"
-                 else surf.get_rect(center=rect.center))
+            r = surf.get_rect(**{anchor: getattr(rect, anchor)})
+            if shadow:
+                pygame.draw.rect(self.screen, (3, 3, 10), r.move(4, 6), border_radius=radius)
             self.screen.blit(surf, r)
-            pygame.draw.rect(self.screen, C_LINE, r.inflate(2, 2), 1, border_radius=radius)
+            pygame.draw.rect(self.screen, C_LINE, r.inflate(2, 2), 1, border_radius=2)
             return r
-        pygame.draw.rect(self.screen, C_PANEL, rect, border_radius=radius)
-        pygame.draw.rect(self.screen, C_LINE, rect, 1, border_radius=radius)
-        self.text("?", 28, C_DIM2, rect.center, "center", bold=True)
-        return rect
+        r = rect
+        if anchor != "center":               # placeholders keep a box-art shape
+            w = min(rect.w, int(rect.h * 0.75))
+            r = pygame.Rect(0, 0, w, rect.h)
+            setattr(r, anchor, getattr(rect, anchor))
+        pygame.draw.rect(self.screen, C_PANEL2, r, border_radius=radius)
+        pygame.draw.rect(self.screen, C_LINE, r, 1, border_radius=radius)
+        size = 22 if r.w >= 80 else 10
+        text = label or "?"
+        if self.font(size, True).size(text)[0] > r.w - 6:
+            text = text[:4]
+        self.text(text, size, C_DIM2, r.center, "center", bold=True)
+        return r
 
     def chip(self, x, y, text, color=C_ACCENT, height=22):
         f = self.font(12, True)
@@ -2986,313 +3436,502 @@ class App:
         self.text(text, 12, color, rect.center, "center", bold=True)
         return rect
 
+    def status_dot(self, x, cy, ok, text=None):
+        """Green: installs from archive.org. Gold: browse only."""
+        color = C_OK if ok else C_GOLD
+        pygame.draw.circle(self.screen, color, (x + 4, cy), 4)
+        if text is None:
+            text = "installs from archive.org" if ok else "browse only"
+        return self.text(text, 12, color, (x + 14, cy), "midleft")
+
+    def scrollbar(self, x, y, h, first, visible, total):
+        if total <= visible:
+            return
+        pygame.draw.rect(self.screen, C_PANEL2, (x, y, 3, h), border_radius=2)
+        size = max(20, h * visible // total)
+        top = y + (h - size) * first // max(1, total - visible)
+        pygame.draw.rect(self.screen, C_DIM, (x, top, 3, size), border_radius=2)
+
+    def stars(self, x, cy, rating, size=7):
+        """Five stars, filled up to rating (out of 5)."""
+        for n in range(5):
+            cx = x + size + n * (size * 2 + 3)
+            pts = []
+            for k in range(10):
+                r = size if k % 2 == 0 else size * 0.45
+                a = -math.pi / 2 + k * math.pi / 5
+                pts.append((cx + r * math.cos(a), cy + r * math.sin(a)))
+            fill = clamp(rating - n, 0, 1)
+            pygame.draw.polygon(self.screen, C_PANEL2, pts)
+            if fill > 0:
+                clip = self.screen.get_clip()
+                self.screen.set_clip(pygame.Rect(cx - size, cy - size,
+                                                 int(size * 2 * fill), size * 2 + 1))
+                pygame.draw.polygon(self.screen, C_GOLD, pts)
+                self.screen.set_clip(clip)
+        return x + 5 * (size * 2 + 3)
+
+    def icon(self, kind, cx, cy, color, s=1.0):
+        """Line icons drawn from primitives, so there are no asset files."""
+        d = self.screen
+        k = lambda v: int(round(v * s))                     # noqa: E731
+        lw = max(2, k(3))
+        if kind == "search":
+            pygame.draw.circle(d, color, (cx - k(4), cy - k(4)), k(13), lw)
+            pygame.draw.line(d, color, (cx + k(5), cy + k(5)), (cx + k(15), cy + k(15)),
+                             max(3, k(5)))
+        elif kind == "pad":
+            pygame.draw.rect(d, color, (cx - k(24), cy - k(13), k(48), k(26)), lw,
+                             border_radius=k(12))
+            pygame.draw.rect(d, color, (cx - k(16), cy - k(2), k(12), max(2, k(4))))
+            pygame.draw.rect(d, color, (cx - k(12), cy - k(6), max(2, k(4)), k(12)))
+            pygame.draw.circle(d, color, (cx + k(9), cy - k(3)), max(2, k(3)))
+            pygame.draw.circle(d, color, (cx + k(15), cy + k(3)), max(2, k(3)))
+        elif kind == "source":
+            r = k(15)
+            pygame.draw.circle(d, color, (cx, cy), r, lw)
+            pygame.draw.ellipse(d, color, (cx - k(6), cy - r, k(12), r * 2), max(2, k(2)))
+            pygame.draw.line(d, color, (cx - r, cy), (cx + r, cy), max(2, k(2)))
+        elif kind == "check":
+            pygame.draw.lines(d, color, False, [(cx - k(8), cy), (cx - k(2), cy + k(6)),
+                                                (cx + k(9), cy - k(6))], max(3, k(4)))
+        elif kind == "cross":
+            for a, b in (((-7, -7), (7, 7)), ((-7, 7), (7, -7))):
+                pygame.draw.line(d, color, (cx + k(a[0]), cy + k(a[1])),
+                                 (cx + k(b[0]), cy + k(b[1])), max(3, k(4)))
+        elif kind == "down":
+            pygame.draw.line(d, color, (cx, cy - k(9)), (cx, cy + k(4)), max(3, k(4)))
+            pygame.draw.polygon(d, color, [(cx - k(7), cy), (cx + k(7), cy), (cx, cy + k(8))])
+            pygame.draw.line(d, color, (cx - k(9), cy + k(11)), (cx + k(9), cy + k(11)),
+                             max(2, k(3)))
+
+    def spinner(self, cx, cy, label):
+        for n in range(8):
+            ang = time.time() * 5 + n * 0.785
+            x = cx + int(18 * math.cos(ang))
+            y = cy + int(18 * math.sin(ang))
+            pygame.draw.circle(self.screen, scale_col(C_ACCENT, 0.2 + 0.8 * (n / 8)), (x, y), 3)
+        self.text(label, 13, C_DIM, (cx, cy + 34), "center")
+
+    def can_install(self, system):
+        return bool(self.source.items(system))
+
     # ---------------------------------------------------------- screens
     def draw(self):
         getattr(self, "draw_" + self.state, self.draw_home)()
         self.toast_draw()
 
     def draw_home(self):
-        self.chrome("browse & install", f"{human_size(self.free_space())} free")
-        self.text("Fill your handheld from the couch.", 15, C_DIM, (26, 64))
+        free = human_size(self.free_space())
+        self.chrome("", f"{free} free")
+        self.text("What do you want to play?", 24, C_TEXT, (24, 56), bold=True)
+        self.text(ellipsize(self.font(14), f"Find a game on {self.catalog.label}, press A, "
+                            "and it lands in your menu.", 592), 14, C_DIM, (24, 90))
+        icons = ("search", "pad", "source")
+        w, gap = 188, 14
         for n, (label, sub) in enumerate(HOME_TILES):
-            rect = pygame.Rect(24 + n * 200, 92, 192, 124)
-            self.button(rect, "", self.home_sel == n)
-            self.text(label, 21, C_TEXT if self.home_sel == n else C_DIM,
-                      (rect.centerx, rect.y + 44), "center", bold=True)
-            self.text(ellipsize(self.font(12), sub or self.catalog.label, rect.w - 16), 12,
-                      C_DIM2, (rect.centerx, rect.y + 78), "center")
-            if self.home_sel == n:
-                pygame.draw.polygon(self.screen, C_ACCENT, [
-                    (rect.centerx - 7, rect.bottom - 17), (rect.centerx + 7, rect.bottom - 17),
-                    (rect.centerx, rect.bottom - 7)])
-        panel = pygame.Rect(24, 230, 592, 192)
-        pygame.draw.rect(self.screen, C_PANEL, panel, border_radius=10)
-        pygame.draw.rect(self.screen, C_LINE, panel, 1, border_radius=10)
-        self.text("THIS HANDHELD", 12, C_ACCENT, (40, 246), bold=True)
-        rows = [
-            ("ROM folder", self.roms),
-            ("Free space", human_size(self.free_space())),
-            ("Source", self.catalog.label),
-            ("ROM files", "archive.org no-intro sets"),
-        ]
-        y = 272
-        for label, value in rows:
-            self.text(label, 14, C_DIM, (40, y))
-            self.text(ellipsize(self.font(14), value, 410), 14, C_TEXT, (168, y))
-            y += 28
-        self.text("Only download games you own.", 12, C_GOLD, (40, 396), bold=True)
+            sel = self.home_sel == n
+            rect = pygame.Rect(24 + n * (w + gap), 126 - (4 if sel else 0), w, 160)
+            self.panel(rect, sel, 14)
+            self.icon(icons[n], rect.centerx, rect.y + 52, C_ACCENT if sel else C_DIM)
+            self.text(label, 18, C_TEXT if sel else C_TEXT2, (rect.centerx, rect.y + 104),
+                      "center", bold=True)
+            sub_color = C_ACCENT2 if sub is None else (C_DIM if sel else C_DIM2)
+            self.text(ellipsize(self.font(12), sub or self.catalog.label, rect.w - 20), 12,
+                      sub_color, (rect.centerx, rect.y + 130), "center")
+        # What this handheld has to offer, in three columns.
+        box = pygame.Rect(24, 306, 592, 106)
+        pygame.draw.rect(self.screen, C_PANEL, box, border_radius=12)
+        ready = sum(1 for c in self.consoles if self.can_install(c[2]))
+        cols = (
+            ("Free space", free, ellipsize(self.font(12), self.roms, 170)),
+            ("Consoles", f"{ready} of {len(self.consoles)}", "install with one press"),
+            ("ROM files", "archive.org", "No-Intro and Redump sets"),
+        )
+        cw = box.w // 3
+        for n, (label, value, sub) in enumerate(cols):
+            x = box.x + n * cw + 18
+            if n:
+                pygame.draw.line(self.screen, C_LINE, (box.x + n * cw, box.y + 18),
+                                 (box.x + n * cw, box.bottom - 18))
+            self.caps(label, C_DIM, (x, box.y + 18))
+            self.text(value, 20, C_TEXT, (x, box.y + 38), bold=True)
+            self.text(sub, 12, C_DIM2, (x, box.y + 72))
+        pygame.draw.circle(self.screen, C_GOLD, (30, 431), 3)
+        self.text("Only download games you own.", 12, C_GOLD, (40, 431), "midleft", bold=True)
         self.footer([("A", "open"), ("START", "search"), ("X", "source"),
-                     ("L1/R1", "switch"), ("Y", "refresh & exit"),
-                     ("SELECT+START", "quit")])
+                     ("L1/R1", "switch"), ("Y", "refresh & exit")])
 
     def draw_keyboard(self):
-        self.chrome("search", f"{len(self.query)}/40")
-        box = pygame.Rect(24, 58, 592, 46)
-        pygame.draw.rect(self.screen, C_PANEL, box, border_radius=8)
+        self.chrome("Search")
+        self.caps(f"Search {self.catalog.label}", C_DIM, (28, 50))
+        box = pygame.Rect(24, 66, 592, 50)
+        pygame.draw.rect(self.screen, C_PANEL, box, border_radius=12)
         pygame.draw.rect(self.screen, C_ACCENT if self.query else C_LINE, box,
-                         2 if self.query else 1, border_radius=8)
+                         2 if self.query else 1, border_radius=12)
+        self.icon("search", box.x + 26, box.centery, C_ACCENT if self.query else C_DIM2, 0.6)
+        tx = box.x + 50
+        room = box.w - 50 - 70
         shown = self.query or "Type a game name"
-        self.text(ellipsize(self.font(24, True), shown, 540), 24,
-                  C_TEXT if self.query else C_DIM2, (40, box.centery), "midleft", bold=True)
+        self.text(ellipsize(self.font(22, True), shown, room), 22,
+                  C_TEXT if self.query else C_DIM2, (tx, box.centery), "midleft", bold=True)
         if int(time.time() * 2) % 2 == 0:
-            caret_x = 40 + min(self.font(24, True).size(self.query)[0], 540) + 2
-            pygame.draw.rect(self.screen, C_ACCENT, (caret_x, box.y + 11, 2, 24))
+            caret_x = tx + min(self.font(22, True).size(self.query)[0], room) + 2
+            pygame.draw.rect(self.screen, C_ACCENT, (caret_x, box.y + 13, 2, 24))
+        self.text(f"{len(self.query)}/40", 12, C_DIM2, (box.right - 14, box.centery), "midright")
         keys = self.kb_keys()
-        kh, gap = 40, 4
-        kw = (W - 48 - gap * (self.KB_COLS - 1)) // self.KB_COLS
+        kh, gap = 44, 6
+        kw = (592 - gap * (self.KB_COLS - 1)) // self.KB_COLS
+        x0 = (W - (kw * self.KB_COLS + gap * (self.KB_COLS - 1))) // 2
         for n, key in enumerate(keys):
-            if key is None:
-                continue
             row, col = divmod(n, self.KB_COLS)
-            rect = pygame.Rect(24 + col * (kw + gap), 120 + row * (kh + gap), kw, kh)
-            selected = n == self.kb_index
-            pygame.draw.rect(self.screen, C_PANEL2 if selected else C_PANEL, rect, border_radius=6)
-            pygame.draw.rect(self.screen, C_ACCENT if selected else C_LINE, rect,
-                             2 if selected else 1, border_radius=6)
-            label = {"SPACE": "SPACE", "DEL": "DEL"}.get(key, key)
-            size = 11 if label in ("SPACE", "DEL", "CLEAR") else 18
-            self.text(label, size, C_TEXT if selected else C_DIM, rect.center, "center", bold=True)
-        self.text("A type    B delete    X space    Y clear", 13, C_DIM, (24, 308))
-        self.text("START search    SELECT close", 13, C_DIM, (24, 328))
-        panel = pygame.Rect(24, 348, 592, 84)
-        pygame.draw.rect(self.screen, C_PANEL, panel, border_radius=10)
-        pygame.draw.rect(self.screen, C_LINE, panel, 1, border_radius=10)
-        self.text("HOW IT WORKS", 11, C_ACCENT, (40, 358), bold=True)
-        steps = [
-            f"1. Search {self.catalog.label} for the game you want.",
-            "2. Pick a cover, press A, then A again to install.",
-            "3. The ROM, box art and menu entry are written for you.",
-        ]
-        for n, line in enumerate(steps):
-            self.text(line, 13, C_TEXT if n < 2 else C_DIM, (40, 376 + n * 19))
-        self.footer([("A", "type"), ("B", "delete"), ("START", "search"), ("SELECT", "close")])
-
-    def spinner(self, cx, cy, label):
-        self.text(label, 13, C_DIM, (cx, cy - 26), "center")
-        for n in range(8):
-            ang = time.time() * 5 + n * 0.785
-            x = cx + int(22 * math.cos(ang))
-            y = cy + int(22 * math.sin(ang))
-            col = scale_col(C_ACCENT, 0.25 + 0.75 * (n / 8))
-            pygame.draw.circle(self.screen, col, (x, y), 3)
+            rect = pygame.Rect(x0 + col * (kw + gap), 132 + row * (kh + gap), kw, kh)
+            special = len(key) > 1
+            if n == self.kb_index:
+                rect = rect.inflate(4, 4)
+                pygame.draw.rect(self.screen, scale_col(C_ACCENT, 0.3), rect.inflate(6, 6), 2,
+                                 border_radius=11)
+                pygame.draw.rect(self.screen, C_ACCENT, rect, border_radius=9)
+                color = C_INK
+            else:
+                pygame.draw.rect(self.screen, C_PANEL2 if special else C_PANEL, rect,
+                                 border_radius=8)
+                color = C_DIM if special else C_TEXT2
+            self.text(key, 11 if special else 18, color, rect.center, "center", bold=True)
+        # Three steps from a name to a game in the menu.
+        steps = (("Search", f"on {self.catalog.label}"),
+                 ("Pick", "open a game, press A"),
+                 ("Play", "ROM, art and menu entry"))
+        w = (592 - 2 * 12) // 3
+        for n, (title, sub) in enumerate(steps):
+            rect = pygame.Rect(24 + n * (w + 12), 346, w, 84)
+            pygame.draw.rect(self.screen, C_PANEL, rect, border_radius=12)
+            pygame.draw.circle(self.screen, scale_col(C_ACCENT2, 0.25), (rect.x + 26, rect.y + 28), 13)
+            self.text(str(n + 1), 14, C_ACCENT2, (rect.x + 26, rect.y + 29), "center", bold=True)
+            self.text(title, 15, C_TEXT, (rect.x + 48, rect.y + 28), "midleft", bold=True)
+            self.text(ellipsize(self.font(12), sub, rect.w - 28), 12, C_DIM,
+                      (rect.x + 14, rect.y + 54))
+        self.footer([("A", "type"), ("B", "delete"), ("X", "space"), ("Y", "clear"),
+                     ("START", "search"), ("SELECT", "close")])
 
     def draw_results(self):
         items, row, page, pages = self.window()
-        sub = f"{page}/{pages}" if items else ""
-        self.chrome(self.results_title, sub)
+        searching = self.results_source[0] == "search"
+        if searching:
+            title = f'"{self.results_source[1]}"'
+            sub = f"{len(self.results)} game{'s' if len(self.results) != 1 else ''}"
+            if pages > 1:
+                sub += f"  ·  page {page} of {pages}"
+        else:
+            title = self.results_title
+            sub = f"page {page} of {pages}" if pages > 1 else ""
+        self.chrome("Search" if searching else "Consoles")
+        self.heading(title, "" if self.results_loading else sub)
         if self.results_loading:
-            self.spinner(W // 2, 230, "Reading the catalogue...")
+            self.spinner(W // 2, 230, f"Reading {self.catalog.label}...")
             self.footer([("B", "back")])
             return
         if not items:
-            self.text("Nothing found.", 22, C_DIM, (W // 2, 190), "center", bold=True)
-            self.text("Try a shorter name, or browse by console.", 14, C_DIM2,
-                      (W // 2, 226), "center")
+            self.icon("search", W // 2, 190, C_DIM2, 1.4)
+            self.text("Nothing found", 20, C_TEXT2, (W // 2, 250), "center", bold=True)
+            self.text("Try a shorter name, or browse by console.", 14, C_DIM,
+                      (W // 2, 280), "center")
             self.footer([("B", "back"), ("START", "search")])
             return
+        top = 84
         for n, card in enumerate(items):
-            rect = pygame.Rect(12, 52 + n * (ROW_H + ROW_GAP), 616, ROW_H)
-            selected = n == row
-            pygame.draw.rect(self.screen, C_PANEL2 if selected else C_PANEL, rect, border_radius=8)
-            pygame.draw.rect(self.screen, C_ACCENT if selected else C_LINE, rect,
-                             2 if selected else 1, border_radius=8)
-            if selected:
-                pygame.draw.rect(self.screen, C_ACCENT, (rect.x, rect.y + 10, 4, ROW_H - 20),
-                                 border_radius=2)
-            thumb = pygame.Rect(rect.x + 10, rect.y + 3, 46, ROW_H - 6)
-            self.cover(thumb, card.get("image", ""), radius=4)
-            self.text(ellipsize(self.font(18, True), card.get("name", ""), 455), 18, C_TEXT,
-                      (rect.x + 68, rect.y + 7), bold=True)
+            rect = pygame.Rect(12, top + n * (ROW_H + ROW_GAP), 372, ROW_H)
+            sel = n == row
+            if sel:
+                pygame.draw.rect(self.screen, C_SEL, rect, border_radius=8)
+                pygame.draw.rect(self.screen, C_ACCENT, rect, 1, border_radius=8)
+                pygame.draw.rect(self.screen, C_ACCENT, (rect.x, rect.y + 10, 3, ROW_H - 20))
+            elif n + 1 != row and n < len(items) - 1:
+                pygame.draw.line(self.screen, C_PANEL2, (rect.x + 58, rect.bottom + 1),
+                                 (rect.right - 8, rect.bottom + 1))
             system = card.get("system")
-            label = SYSTEM_LABEL.get(system, ("", ""))[0]
-            self.text(label, 13, C_ACCENT, (rect.x + 68, rect.y + 33))
-            if selected:
-                self.text("A >", 13, C_ACCENT, (rect.right - 12, rect.centery), "midright", bold=True)
+            short = SYSTEM_LABEL.get(system, ("", ""))[1]
+            self.cover(pygame.Rect(rect.x + 12, rect.y + 5, 36, ROW_H - 10),
+                       card.get("image", ""), radius=4, label=short)
+            self.text(ellipsize(self.font(15, True), card.get("name", ""), rect.w - 76), 15,
+                      C_TEXT if sel else C_TEXT2, (rect.x + 60, rect.y + 8), bold=True)
+            label = (SYSTEM_LABEL.get(system, ("", ""))[0] or card.get("console")
+                     or system or "")
+            self.text(label, 12, C_ACCENT if sel else C_DIM, (rect.x + 60, rect.y + 29))
+        if searching:
+            first, total = (page - 1) * ROWS, len(self.results)
+        else:
+            first, total = self.top, len(self.results)
+        self.scrollbar(388, top, ROWS * (ROW_H + ROW_GAP) - ROW_GAP, first, ROWS, total)
+        # The selected game, large.
+        card = items[clamp(row, 0, len(items) - 1)]
+        box = pygame.Rect(398, top, 230, ROWS * (ROW_H + ROW_GAP) - ROW_GAP)
+        pygame.draw.rect(self.screen, C_PANEL, box, border_radius=12)
+        system = card.get("system")
+        label, short = SYSTEM_LABEL.get(system, ("", ""))
+        self.cover(pygame.Rect(box.x + 15, box.y + 14, box.w - 30, 206), card.get("image", ""),
+                   anchor="midbottom", label=short, shadow=True)
+        y = box.y + 232
+        for line in wrap(self.font(15, True), card.get("name", ""), box.w - 30, 2):
+            self.text(line, 15, C_TEXT, (box.x + 15, y), bold=True)
+            y += 20
+        self.text(label or card.get("console") or "", 12, C_ACCENT, (box.x + 15, y + 4))
+        self.text(f"roms/{system or '?'}", 12, C_DIM2, (box.x + 15, y + 22))
+        self.status_dot(box.x + 15, box.bottom - 20, self.can_install(system))
         self.footer([("A", "details"), ("B", "back"), ("L1/R1", "page"), ("START", "search")])
 
     def draw_detail(self):
         info = self.detail or {}
-        self.chrome("game", info.get("console", ""))
-        cover_rect = pygame.Rect(20, 58, 196, 262)
-        drawn = self.cover(cover_rect, info.get("image", ""), anchor="topleft")
-        self.text(ellipsize(self.font(11), info.get("url", ""), 220), 11, C_DIM2,
-                  (cover_rect.centerx, drawn.bottom + 12), "center")
-        if info.get("console"):
-            ghost = self.font(52, True).render(info["console"], True, scale_col(C_ACCENT, 0.22))
-            self.screen.blit(ghost, ghost.get_rect(bottomleft=(26, 438)))
-        x, wid = 234, 386
-        y = 56
-        for line in wrap(self.font(24, True), info.get("name", "Game"), wid, 2):
-            self.text(line, 24, C_TEXT, (x, y), bold=True)
-            y += 30
+        system = info.get("system")
+        console = info.get("console") or SYSTEM_LABEL.get(system, ("", ""))[0]
+        self.chrome("Game", console)
+        # Left: the box art and where it came from.
+        col = pygame.Rect(18, 54, 214, 300)
+        art = self.cover(col, info.get("image", ""), anchor="midtop", shadow=True,
+                         label=SYSTEM_LABEL.get(system, ("", ""))[1] or console)
+        self.caps("Art & details", C_DIM2, (col.centerx, art.bottom + 16), "midtop")
+        self.text(ellipsize(self.font(12), info.get("catalogue") or self.catalog.label, 210),
+                  12, C_DIM, (col.centerx, art.bottom + 32), "midtop")
+        # Right: name, facts, description, and the install button.
+        x, wid = 250, 372
+        y = 52
+        for line in wrap(self.font(22, True), info.get("name", "Game"), wid, 2):
+            self.text(line, 22, C_TEXT, (x, y), bold=True)
+            y += 28
         y += 6
         cx = x
-        for label, color in ((info.get("console") or "?", C_ACCENT),
-                             (info.get("region") or "", C_ACCENT2),
+        for label, color in ((console or "?", C_ACCENT), (info.get("region") or "", C_ACCENT2),
                              (info.get("size") or "", C_GOLD)):
             if label:
                 cx = self.chip(cx, y, label, color).right + 6
-        y += 30
+        y += 32
         if info.get("rating"):
-            votes = f"  ({info['votes']:,} ratings)" if info.get("votes") else ""
-            self.text(f"{info['rating']:.1f}/5{votes}", 14, C_GOLD, (x, y))
+            end = self.stars(x, y + 8, info["rating"])
+            votes = f"  ·  {info['votes']:,} ratings" if info.get("votes") else ""
+            self.text(f"{info['rating']:.1f}{votes}", 13, C_DIM, (end + 6, y + 8), "midleft")
+            y += 26
         elif self.detail_loading:
-            self.text("Loading details...", 14, C_DIM, (x, y))
-        y += 26
-        pygame.draw.line(self.screen, C_LINE, (x, y), (x + wid, y))
-        y += 12
-        self.text("ABOUT", 11, C_DIM, (x, y), bold=True)
+            self.text("Loading details...", 13, C_DIM, (x, y))
+            y += 26
+        y += 4
+        self.caps("About", C_DIM, (x, y))
         y += 18
-        body = info.get("desc") or ("No description on the store page." if not self.detail_loading
-                                    else "")
-        lines = wrap(self.font(15), body, wid, max(1, (382 - y) // 19))
-        for line in lines:
-            self.text(line, 15, C_TEXT if body else C_DIM2, (x, y))
+        body = info.get("desc") or ("" if self.detail_loading
+                                    else "No description on the store page.")
+        for line in wrap(self.font(14), body, wid, max(1, (352 - y) // 19)):
+            self.text(line, 14, C_TEXT2 if info.get("desc") else C_DIM2, (x, y))
             y += 19
-        items = self.source.items(info.get("system"))
-        note = (f"ROM file: archive.org - {', '.join(items)}" if items
-                else "No ROM file source for this console yet.")
-        y = max(y + 10, 388)
-        self.text(note, 12, C_OK if items else C_GOLD, (x, y), bold=True)
-        self.text(f"Installs to roms/{info.get('system', '?')}/ and adds the box art.",
-                  12, C_DIM2, (x, y + 18))
-        self.text(f"Box art and details: {info.get('catalogue') or self.catalog.label}", 12,
-                  C_DIM2, (x, y + 36))
+        items = self.source.items(system)
+        btn = pygame.Rect(x, 364, wid, 44)
+        if items and not self.detail_loading:
+            pygame.draw.rect(self.screen, scale_col(C_ACCENT, 0.3), btn.inflate(6, 6), 2,
+                             border_radius=13)
+            pygame.draw.rect(self.screen, C_ACCENT, btn, border_radius=10)
+            gx = btn.centerx - (18 + 10 + self.font(16, True).size("Download & install")[0]) // 2
+            self.glyph("A", gx, btn.centery, C_INK, C_ACCENT)
+            self.text("Download & install", 16, C_INK, (gx + 28, btn.centery), "midleft",
+                      bold=True)
+        elif items:
+            pygame.draw.rect(self.screen, C_PANEL2, btn, border_radius=10)
+            self.text("Loading details...", 15, C_DIM, btn.center, "center", bold=True)
+        else:
+            pygame.draw.rect(self.screen, scale_col(C_GOLD, 0.14), btn, border_radius=10)
+            pygame.draw.rect(self.screen, C_GOLD, btn, 1, border_radius=10)
+            self.text("Browse only - no ROM file source yet", 14, C_GOLD, btn.center,
+                      "center", bold=True)
+        extra = f" +{len(items) - 1}" if len(items) > 1 else ""
+        note = (f"From archive.org  ·  {items[0]}{extra}" if items
+                else "Add one in .romshelf/sources.json")
+        self.text(ellipsize(self.font(11), note, wid), 11, C_DIM, (x, btn.bottom + 8))
+        bios = (missing_bios(self.roms, system,
+                             f"{info.get('region') or ''} {info.get('name') or ''}")
+                if items else None)
+        if bios:
+            self.text(ellipsize(self.font(11, True), f"Needs a BIOS to play: {bios} in "
+                                f"{os.path.dirname(self.roms)}/bios", wid), 11, C_GOLD,
+                      (x, btn.bottom + 23), bold=True)
+        else:
+            self.text(f"Into roms/{system or '?'}/ with box art and a menu entry", 11,
+                      C_DIM2, (x, btn.bottom + 23))
         if items:
             self.footer([("A", "download & install"), ("B", "back")])
         else:
             self.footer([("B", "back")])
 
     def draw_consoles(self):
-        self.chrome("consoles", self.catalog.label)
-        self.text(f"Pick a console, then browse its games. Source: {self.catalog.label}.",
-                  14, C_DIM, (24, 58))
-        for n in range(self.console_top, min(len(self.consoles),
-                                             self.console_top + CONSOLE_ROWS)):
+        self.chrome("Consoles")
+        ready = sum(1 for c in self.consoles if self.can_install(c[2]))
+        self.heading("Pick a console", f"{len(self.consoles)} on this handheld  ·  {ready} install")
+        self.scroll_consoles()
+        top, gap, th = 84, 6, 54
+        tw = (W - 24 - 8 - 10) // CONSOLE_COLS
+        first = self.console_top * CONSOLE_COLS
+        for n in range(first, min(len(self.consoles), first + CONSOLE_ROWS * CONSOLE_COLS)):
             slug, label, system, short = self.consoles[n][:4]
-            y = 84 + (n - self.console_top) * 70
-            rect = pygame.Rect(12, y, 616, 66)
-            selected = n == self.console_sel
-            pygame.draw.rect(self.screen, C_PANEL2 if selected else C_PANEL, rect, border_radius=8)
-            pygame.draw.rect(self.screen, C_ACCENT if selected else C_LINE, rect,
-                             2 if selected else 1, border_radius=8)
-            badge = pygame.Rect(rect.x + 12, rect.y + 9, 56, 48)
-            pygame.draw.rect(self.screen, scale_col(C_ACCENT, 0.18), badge, border_radius=6)
-            pygame.draw.rect(self.screen, C_ACCENT if selected else C_LINE, badge, 1, border_radius=6)
-            self.text(short, 13, C_ACCENT, badge.center, "center", bold=True)
-            self.text(label, 18, C_TEXT, (rect.x + 80, rect.y + 8), bold=True)
-            self.text(f"roms/{system}", 13, C_DIM, (rect.x + 80, rect.y + 34))
-            has_source = bool(self.source.items(system))
-            self.text("archive.org" if has_source else "browse only", 12,
-                      C_OK if has_source else C_GOLD, (rect.right - 14, rect.centery),
-                      "midright", bold=True)
-        if len(self.consoles) > CONSOLE_ROWS:
-            frac = self.console_sel / max(1, len(self.consoles) - 1)
-            top = 84 + int(frac * (CONSOLE_ROWS * 70 - 40))
-            pygame.draw.rect(self.screen, C_LINE, (W - 4, top, 3, 40), border_radius=1)
+            row, col = divmod(n - first, CONSOLE_COLS)
+            rect = pygame.Rect(12 + col * (tw + 8), top + row * (th + gap), tw, th)
+            sel = n == self.console_sel
+            self.panel(rect, sel, 10)
+            ok = self.can_install(system)
+            color = C_ACCENT if ok else C_GOLD
+            badge = pygame.Rect(rect.x + 8, rect.y + 7, 54, 40)
+            pygame.draw.rect(self.screen, scale_col(color, 0.2 if sel else 0.14), badge,
+                             border_radius=8)
+            self.text(short, 13 if len(short) < 5 else 11, color, badge.center, "center",
+                      bold=True)
+            self.text(ellipsize(self.font(15, True), label, rect.w - 84), 15,
+                      C_TEXT if sel else C_TEXT2, (rect.x + 72, rect.y + 9), bold=True)
+            sub = f"roms/{system}" + ("" if ok else "  ·  browse only")
+            self.text(sub, 12, C_DIM if ok else scale_col(C_GOLD, 0.8), (rect.x + 72, rect.y + 31))
+        self.scrollbar(W - 8, top, CONSOLE_ROWS * (th + gap) - gap, self.console_top,
+                       CONSOLE_ROWS, self.console_grid_rows())
         self.footer([("A", "browse"), ("B", "back"), ("X", "source"),
                      ("L1/R1", "switch"), ("START", "search")])
 
     def draw_sources(self):
         keys = self.catalogue_keys()
-        self.chrome("sources", f"{self.source_sel + 1}/{len(keys)}")
-        self.text("Where ROM Shelf looks for games. A picks, B goes back.", 13, C_DIM,
-                  (24, 58))
+        self.chrome("Sources", f"{self.source_sel + 1}/{len(keys)}")
+        self.heading("Where to look for games", "ROM files: archive.org")
         for n in range(self.source_top, min(len(keys), self.source_top + SOURCE_ROWS)):
             key = keys[n]
             catalog = self.catalogues[key]
-            y = 84 + (n - self.source_top) * 74
-            rect = pygame.Rect(12, y, 616, 70)
-            selected = n == self.source_sel
+            rect = pygame.Rect(12, 84 + (n - self.source_top) * 88, 616, 80)
+            sel = n == self.source_sel
             active = key == self.catalogue
-            pygame.draw.rect(self.screen, C_PANEL2 if selected else C_PANEL, rect,
-                             border_radius=8)
-            pygame.draw.rect(self.screen, C_ACCENT if selected else C_LINE, rect,
-                             2 if selected else 1, border_radius=8)
-            badge = pygame.Rect(rect.x + 12, rect.y + 11, 54, 48)
-            pygame.draw.rect(self.screen, scale_col(C_ACCENT, 0.18), badge, border_radius=6)
-            pygame.draw.rect(self.screen, C_ACCENT if selected else C_LINE, badge, 1,
-                             border_radius=6)
-            self.text(getattr(catalog, "short", "??"), 16, C_ACCENT, badge.center,
-                      "center", bold=True)
-            self.text(getattr(catalog, "label", key), 19, C_TEXT, (rect.x + 78, rect.y + 8),
-                      bold=True)
-            self.text(ellipsize(self.font(13), getattr(catalog, "note", ""), 380), 13,
-                      C_DIM, (rect.x + 78, rect.y + 36))
+            self.panel(rect, sel, 12)
+            badge = pygame.Rect(rect.x + 12, rect.y + 12, 56, 56)
+            pygame.draw.rect(self.screen, scale_col(C_ACCENT2 if active else C_ACCENT,
+                                                    0.22 if sel else 0.15),
+                             badge, border_radius=12)
+            self.text(getattr(catalog, "short", "??"), 17, C_ACCENT2 if active else C_ACCENT,
+                      badge.center, "center", bold=True)
+            self.text(getattr(catalog, "label", key), 18, C_TEXT if sel else C_TEXT2,
+                      (rect.x + 84, rect.y + 16), bold=True)
+            self.text(ellipsize(self.font(13), getattr(catalog, "note", ""), 400), 13,
+                      C_DIM, (rect.x + 84, rect.y + 44))
+            # A radio button: the filled one is in use.
+            rc = (rect.right - 30, rect.centery)
+            pygame.draw.circle(self.screen, C_ACCENT2 if active else C_LINE, rc, 11, 2)
             if active:
-                self.chip(rect.right - 98, rect.y + 24, "ACTIVE", C_OK)
-        if len(keys) > SOURCE_ROWS:
-            frac = self.source_sel / max(1, len(keys) - 1)
-            top = 84 + int(frac * (SOURCE_ROWS * 74 - 44))
-            pygame.draw.rect(self.screen, C_LINE, (W - 4, top, 3, 44), border_radius=1)
+                pygame.draw.circle(self.screen, C_ACCENT2, rc, 6)
+                self.caps("In use", C_ACCENT2, (rect.right - 50, rect.centery), "midright")
+        self.scrollbar(W - 6, 84, SOURCE_ROWS * 88 - 8, self.source_top, SOURCE_ROWS, len(keys))
         self.footer([("A", "use this source"), ("B", "back"), ("L1/R1", "move")])
+
+    def install_step(self, job):
+        """Index into INSTALL_STEPS for the job's stage (kept while cancelling)."""
+        stage = job.get("stage", "")
+        for n, (_label, stages) in enumerate(INSTALL_STEPS):
+            if stage in stages:
+                job["step"] = n
+                return n
+        return job.get("step", 0)
 
     def draw_install(self):
         job = self.job or {}
         state = job.get("state", "running")
+        summary = job.get("result") or {}
         title = {"running": "Installing", "done": "Installed", "error": "Not installed"}[state]
         color = {"running": C_ACCENT, "done": C_OK, "error": C_ERR}[state]
-        if state == "done" and (job.get("result") or {}).get("already"):
+        if state == "done" and summary.get("already"):
             title = "Already on disk"
-        self.chrome(title.lower(), "")
-        panel = pygame.Rect(44, 76, 552, 344)
-        pygame.draw.rect(self.screen, C_PANEL, panel, border_radius=12)
-        pygame.draw.rect(self.screen, color, panel, 2, border_radius=12)
-        pygame.draw.circle(self.screen, scale_col(color, 0.22), (88, 124), 25)
-        pygame.draw.circle(self.screen, color, (88, 124), 25, 2)
-        icon = {"running": ">>", "done": "OK", "error": "!"}[state]
-        self.text(icon, 15 if icon != ">>" else 14, color, (88, 124), "center", bold=True)
-        self.text(title.upper(), 14, color, (128, 108), bold=True)
-        name = job.get("name", "")
-        for line in wrap(self.font(20, True), name, 430, 1):
-            self.text(line, 20, C_TEXT, (128, 128), bold=True)
-        y = 182
+        info = job.get("info") or {}
+        system = info.get("system") or "?"
+        console = info.get("console") or SYSTEM_LABEL.get(info.get("system"), ("", ""))[0]
+        self.chrome(title)
+        # Left: the game's art.
+        col = pygame.Rect(24, 58, 170, 232)
+        art = self.cover(col, info.get("image", ""), anchor="midtop", shadow=True,
+                         label=SYSTEM_LABEL.get(info.get("system"), ("", ""))[1] or console)
+        if console:
+            self.caps(console, C_DIM, (col.centerx, art.bottom + 16), "midtop")
+        # Right: status, name, then progress / receipt / error.
+        x, wid = 216, 404
+        pygame.draw.circle(self.screen, scale_col(color, 0.2), (x + 18, 78), 18)
+        pygame.draw.circle(self.screen, color, (x + 18, 78), 18, 2)
+        self.icon({"running": "down", "done": "check", "error": "cross"}[state],
+                  x + 18, 78, color, 0.8)
+        self.caps(title, color, (x + 48, 70), "midleft", 11)
+        y = 104
+        for line in wrap(self.font(20, True), job.get("name", ""), wid, 2):
+            self.text(line, 20, C_TEXT, (x, y), bold=True)
+            y += 26
+        y = max(y + 14, 172)
         if state == "running":
-            stage = job.get("stage", "")
-            self.text(stage, 14, color, (68, y), bold=True)
+            current = self.install_step(job)
+            sx = [x + 10 + n * (wid - 20) // (len(INSTALL_STEPS) - 1)
+                  for n in range(len(INSTALL_STEPS))]
+            for n, (label, _stages) in enumerate(INSTALL_STEPS):
+                if n:
+                    pygame.draw.line(self.screen, color if n <= current else C_PANEL2,
+                                     (sx[n - 1] + 10, y + 8), (sx[n] - 10, y + 8), 2)
+                if n < current:
+                    pygame.draw.circle(self.screen, color, (sx[n], y + 8), 7)
+                elif n == current:
+                    pulse = 0.5 + 0.5 * math.sin(time.time() * 6)
+                    pygame.draw.circle(self.screen, scale_col(color, 0.25 + 0.3 * pulse),
+                                       (sx[n], y + 8), 11)
+                    pygame.draw.circle(self.screen, color, (sx[n], y + 8), 7)
+                else:
+                    pygame.draw.circle(self.screen, C_PANEL2, (sx[n], y + 8), 7)
+                anchor = "midtop" if 0 < n < len(INSTALL_STEPS) - 1 else (
+                    "topleft" if n == 0 else "topright")
+                lx = sx[n] - 10 if n == 0 else sx[n] + 10 if n == len(INSTALL_STEPS) - 1 else sx[n]
+                self.text(label, 12, C_TEXT2 if n <= current else C_DIM2, (lx, y + 22),
+                          anchor, bold=n == current)
+            y += 62
             frac = clamp(job.get("frac") or 0, 0, 1)
-            bar = pygame.Rect(68, y + 26, 504, 16)
-            pygame.draw.rect(self.screen, C_PANEL2, bar, border_radius=8)
+            bar = pygame.Rect(x, y, wid, 12)
+            pygame.draw.rect(self.screen, C_PANEL2, bar, border_radius=6)
             if frac > 0:
-                fill = pygame.Rect(bar.x, bar.y, max(8, int(bar.w * frac)), bar.h)
-                pygame.draw.rect(self.screen, color, fill, border_radius=8)
-            self.text(job.get("text", ""), 13, C_DIM, (68, y + 52))
-            self.text(f"{int(frac * 100)}%", 13, C_DIM, (572, y + 52), "midright")
-            info = job.get("info") or {}
-            system = info.get("system") or "?"
-            self.text(f"Installs to roms/{system}/  -  box art and gamelist entry included",
-                      12, C_DIM2, (68, 300))
-            self.text("B cancels while the download runs.", 12, C_DIM2, (68, 352))
+                pygame.draw.rect(self.screen, color, (bar.x, bar.y, max(12, int(bar.w * frac)),
+                                                      bar.h), border_radius=6)
+            self.text(job.get("stage", ""), 14, color, (x, y + 24), bold=True)
+            self.text(f"{int(frac * 100)}%", 14, C_TEXT, (bar.right, y + 24), "topright",
+                      bold=True)
+            self.text(ellipsize(self.font(13), job.get("text", ""), wid), 13, C_DIM,
+                      (x, y + 46))
+            self.text(f"Installs to roms/{system}/ with box art and a menu entry", 12,
+                      C_DIM2, (x, 418))
         elif state == "done":
-            summary = job.get("result") or {}
-            info = job.get("info") or {}
-            console = info.get("console") or SYSTEM_LABEL.get(info.get("system"), ("", ""))[0]
-            self.text(ellipsize(self.font(14, True), summary.get("relpath", ""), 500), 14,
-                      C_TEXT, (68, y), bold=True)
-            where = f"{human_size(summary.get('size', 0))} in {summary.get('folder', '')}"
-            self.text(ellipsize(self.font(13), where, 500), 13, C_DIM, (68, y + 22))
-            image = summary.get("image") or "no box art"
-            self.text(ellipsize(self.font(13), f"Box art: {image}", 500), 13, C_DIM,
-                      (68, y + 44))
-            self.text("Menu entry added" if summary.get("gamelist")
-                      else "Menu entry was already there", 13, C_DIM, (68, y + 66))
+            discs = summary.get("discs")
+            rows = (
+                ("File", summary.get("relpath", "") + (f"  ({discs} discs)" if discs else "")),
+                ("Where", f"{human_size(summary.get('size', 0))} in {summary.get('folder', '')}"),
+                ("Box art", summary.get("image") or "none"),
+                ("Menu", "entry added" if summary.get("gamelist") else "entry was already there"),
+            )
+            for label, value in rows:
+                self.caps(label, C_DIM2, (x, y + 3))
+                self.text(ellipsize(self.font(13), value, wid - 70), 13, C_TEXT2, (x + 70, y))
+                y += 24
+            bios = missing_bios(self.roms, info.get("system"),
+                                f"{summary.get('relpath', '')} {info.get('region') or ''}")
             if summary.get("already"):
-                self.text("Already on disk - nothing was downloaded", 13, C_GOLD,
-                          (68, y + 90))
-            else:
-                self.text("Unpacked into the console folder", 13, C_DIM, (68, y + 90))
-            self.text("The menu refreshes when you leave ROM Shelf.", 13, C_ACCENT,
-                      (68, y + 116))
+                self.text("Already on disk - nothing was downloaded", 12, C_GOLD, (x, y + 2),
+                          bold=True)
+            elif bios:
+                self.text(ellipsize(self.font(12, True), f"Add {bios} to the bios folder to "
+                                    "play it", wid), 12, C_GOLD, (x, y + 2), bold=True)
+            box = pygame.Rect(x, 344, wid, 76)
+            pygame.draw.rect(self.screen, scale_col(C_OK, 0.13), box, border_radius=12)
+            pygame.draw.rect(self.screen, scale_col(C_OK, 0.6), box, 1, border_radius=12)
             look = f'Look for "{job.get("name", "")}" under {console or "its console"}.'
-            self.text(ellipsize(self.font(14, True), look, 500), 14, C_OK,
-                      (68, y + 142), bold=True)
+            for n, line in enumerate(wrap(self.font(14, True), look, wid - 32, 2)):
+                self.text(line, 14, C_OK, (box.x + 16, box.y + 12 + n * 19), bold=True)
+            self.text("The menu refreshes when you leave ROM Shelf (Y: now).", 12, C_DIM,
+                      (box.x + 16, box.bottom - 22))
         else:
             err = job.get("error", "Something went wrong")
-            lines = wrap(self.font(14), err, 500, 5)
+            box = pygame.Rect(x, y, wid, 0)
+            lines = wrap(self.font(14), err, wid - 32, 6)
+            box.h = 26 + 19 * len(lines)
+            pygame.draw.rect(self.screen, scale_col(C_ERR, 0.13), box, border_radius=12)
+            pygame.draw.rect(self.screen, scale_col(C_ERR, 0.6), box, 1, border_radius=12)
             for n, line in enumerate(lines):
-                self.text(line, 14, C_ERR, (68, y + n * 19))
+                self.text(line, 14, C_TEXT, (box.x + 16, box.y + 13 + n * 19))
             self.text("Full details are in .romshelf/romshelf.log", 12, C_DIM2,
-                      (68, y + 19 * len(lines) + 20))
+                      (x, box.bottom + 14))
         if state == "running":
             self.footer([("B", "cancel")])
         else:
@@ -3330,8 +3969,8 @@ class App:
                     "image": "images/Super Mario World (USA)-image.jpg",
                     "gamelist": True, "reloaded": True})
             if screen == "error":
-                self.job["error"] = ("'Super Mario World' is not in the SNES No-Intro set, "
-                                     "so there is nothing to download")
+                self.job["error"] = ("'Super Mario World' is not in the SNES set on "
+                                     "archive.org, so there is nothing to download")
         else:
             self.state = screen if screen in ("home", "keyboard", "results", "detail",
                                               "consoles", "sources") else "results"

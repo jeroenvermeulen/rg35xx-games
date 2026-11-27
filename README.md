@@ -63,7 +63,7 @@ The catalogue you browse is the **source**. It is a first-class part of the app:
 
 - **Titles, covers, descriptions, regions, sizes and ratings** come from the source's public catalogue pages (the same ones their own search boxes read). emu-land and planetemu show a screenshot where the others have box art, and emu-land serves its pages behind an [Anubis](https://github.com/TecharoHQ/anubis) browser check; the app's non-browser user agent is allowed through, and the app says so in its log if that ever changes. When a store renames a game, the no-intro match still works: emu-land's alternate titles are tried as well, and titles that use the same words in another order (e.g. *Adventures of Captain Comic, The* vs the no-intro *Captain Comic - The Adventure*) are accepted.
 - **planetemu.net** lists its games under their No-Intro names (so *Super Mario World (USA)* matches the archive.org file exactly) and gives the file name and size. Its covers are AVIF screenshots, which some pygame builds cannot decode; when they cannot, the app shows no cover for that game.
-- **The ROM file** comes from the Internet Archive's no-intro sets. The stores hand out their own download links only after an invisible reCAPTCHA (or, for emu-land, a JavaScript download button), and their `robots.txt` disallows those download paths; an app on a handheld can neither solve that challenge nor should work around it. Archive.org serves the no-intro sets directly, one archive per game, so the download button does the same job without touching anyone's access control.
+- **The ROM file** comes from the Internet Archive's no-intro sets (for PSP, a Redump set: disc images are catalogued by Redump, not No-Intro, under the same naming style). The stores hand out their own download links only after an invisible reCAPTCHA (or, for emu-land, a JavaScript download button), and their `robots.txt` disallows those download paths; an app on a handheld can neither solve that challenge nor should work around it. Archive.org serves the no-intro sets directly, one archive per game, so the download button does the same job without touching anyone's access control.
 
 Supported consoles (the rest are still browsable, marked **browse only**). Only systems this handheld has an emulator for are listed at all:
 
@@ -79,7 +79,7 @@ Supported consoles (the rest are still browsable, marked **browse only**). Only 
 | Genesis / Mega Drive | `megadrive` | `no-intro_md` | zip |
 | Master System | `mastersystem` | `no-intro_sms` | zip |
 | Game Gear | `gamegear` | `no-intro_gg` | zip |
-| Sega CD | `segacd` | `rd-se-mcd` | 7z* |
+| Sega CD | `segacd` | `sega-mega-sega-cd-redump-collection` (Redump) | chd |
 | 32X | `sega32x` | `nointro.32x` | 7z* |
 | Atari 2600 | `atari2600` | `nointro-2600` | zip |
 | Atari 5200 | `atari5200` | `nointro.atari-5200` | 7z* |
@@ -96,6 +96,16 @@ Supported consoles (the rest are still browsable, marked **browse only**). Only 
 | WonderSwan Color | `wswanc` | `nointro.wsc` | 7z* |
 | ColecoVision | `colecovision` | `NoIntro-Coleco` | zip |
 | Intellivision | `intellivision` | `No-Intro_M-I` | 7z* |
+| PSP | `psp` | `ef_sony_psp_part_1of3`, `..._2of3`, `..._3of3` (Redump) | zip |
+| PlayStation | `psx` | `ef_Sony_PlayStation1_Redump_Collection_1of4` … `_4of4` (Redump) | zip |
+| Saturn | `saturn` | `sega-saturn-redump-collection` (Redump) | chd |
+| Dreamcast | `dreamcast` | `sega-dreamcast-redump-collection` (Redump) | chd |
+| 3DO | `3do` | `3do-redump-collection` (Redump) | chd |
+| PC Engine CD | `pcenginecd` | `nec-pc-engine-cd-turbografx-cd-redump-collection` (Redump) | chd |
+| Neo Geo CD | `neogeocd` | `snk-neo-geo-cd-redump-collection` (Redump) | chd |
+| CD-i | `cdi` | `philips-cd-i-redump-collection` (Redump) | chd |
+
+A `chd` set holds one compressed disc image per game, which the emulators load as it is: it is saved straight into the console folder, nothing is unpacked.
 
 \* These sets only exist as one `.7z` per game in the archive. They are hidden automatically when the device has no `7z`/`bsdtar` to unpack them; the zip sets are unpacked in Python and need nothing extra.
 
@@ -112,7 +122,7 @@ The script copies the app to `/userdata/roms/pygame/romshelf/romshelf.pygame`, r
 
 | Action | Handheld |
 |---|---|
-| Move / scroll | D-pad / stick |
+| Move / scroll (hold to keep scrolling) | D-pad / stick |
 | Select / type a letter | A |
 | Back / delete a letter (from results: to where the search started) | B |
 | Space (in the on-screen keyboard) | X |
@@ -128,20 +138,30 @@ The on-screen keyboard is QWERTY with the number row on top, the same order as K
 
 The **SOURCE** tile on the home screen (and **X** from the home or consoles screen) opens the source picker, where **A** applies a source, **B** leaves it unchanged and **L1/R1** move the highlight. On the home and consoles screens **L1/R1** switch source without opening the picker.
 
+Consoles are shown as a two-column grid: the D-pad moves across and down it.
+
 From a search result list, **B** (or **SELECT**) returns to where you opened the search: the home screen, or the console list if you started searching from there. **START** on the results reopens the keyboard with your query so you can refine it.
 
 When you browse a console on emu-land or planetemu, **L1/R1** step through its A–Z groups (plus **Top** for emu-land), because that is how those catalogues list their games.
 
 ### What an install does
 
-1. Finds the matching file in the console's no-intro set (same title handling as `tools/fetch_images.py`: region tags, `Title, The`, `&` vs `_`, no sequels; plus alternate titles and same-words-in-another-order titles, so a store rename still installs).
-2. Downloads the archive to `/userdata/roms/.romshelf/tmp` and checks free space first.
+1. Finds the matching file in the console's no-intro or Redump set (same title handling as `tools/fetch_images.py`: region tags, `Title, The`, `&` vs `_`, no sequels; plus alternate titles and same-words-in-another-order titles, so a store rename still installs; and a brand in front is ignored, so *Toy Story 3* finds Redump's *Disney-Pixar Toy Story 3*).
+2. Downloads the archive to `/userdata/roms/.romshelf/tmp` and checks free space first. A dropped connection resumes where it stopped instead of starting over, which matters for PSP images of up to 1.8 GB.
+   Before unpacking, the unpacked size is checked against the free space too, because a disc image can be several times bigger than its zip.
 3. Unpacks it into `/userdata/roms/<system>/`. Single-file systems keep one ROM; disc systems (cue + bin) get a subfolder. Paths in the archive are flattened, so a zip cannot write outside the folder.
 4. Saves the box art to `/userdata/roms/<system>/images/<rom>-image.jpg` (`.png` when the source has transparency, `.webp` when the catalogue serves WebP) - the same place Knulli's scraper uses.
 5. Adds a `<game>` entry to that system's `gamelist.xml`, after backing it up to `gamelist.xml.before-romshelf-<timestamp>`.
 6. Schedules EmulationStation's menu reload for when you leave ROM Shelf. ES blocks its reload while a game is running, so a helper waits for the app to exit and only then refreshes the lists. The done screen tells you what to look for and under which console.
 
 If the ROM is already in the folder, nothing is downloaded again: the file is kept, its box art and menu entry are refreshed, and the app reports **Already on disk** instead of stopping.
+
+### Disc games
+
+- **Multi-disc games.** Redump keeps every disc as its own file. When the match is one disc of a set, ROM Shelf downloads all of them. On systems whose menu shows `.m3u` playlists (read from `es_systems.cfg`; on the RG35XX: PlayStation, Saturn, Sega CD and Dreamcast) it also writes `<game>.m3u` and adds only that to the menu: EmulationStation hides the discs a playlist lists, and the emulator swaps discs from its menu. On the other systems each disc gets its own menu entry, *Game (Disc 1)*, *Game (Disc 2)*.
+- **BIOS files.** 3DO (`panafz10.bin`), PC Engine CD (`syscard3.pce`), Neo Geo CD (`neocd/front-sp1.bin` or another Neo Geo CD BIOS) and CD-i (`cdimono1.zip`) only start with a BIOS in `/userdata/bios`. ROM Shelf never downloads one; the details and done screens say which file is missing. PlayStation, Saturn and Dreamcast run without one (their emulators ship a replacement).
+- **Names.** Redump titles some games "Japanese title ~ English title" (*Ryuuko no Ken 2 ~ Art of Fighting 2*); either half matches. A store's own disc label (*Resident Evil 2 - Disc #1*, *Disc 1 of 2*) is ignored, since every disc is fetched anyway.
+- **Space.** A CHD needs only its own size free; a zip needs room for the zip and what it unpacks to, which is checked again before unpacking.
 
 ### When something is not in the set
 
@@ -178,7 +198,7 @@ python3 romshelf/romshelf.pygame --headless --demo --screen results \
 python3 -m unittest discover -s tests -v                      # tests
 ```
 
-`--screen` accepts `home`, `keyboard`, `results`, `detail`, `consoles`, `sources`, `install`, `done` and `error`; `--source` picks `romspedia` (default), `emuland`, `romsgames` or `planetemu`; `--offline` keeps every request off the network. The app writes its cache and log under `--roms`, so a desktop run never touches a real device.
+`--screen` accepts `home`, `keyboard`, `results`, `detail`, `consoles`, `sources`, `install`, `done` and `error`; `--source` picks `romspedia` (default), `emuland`, `romsgames` or `planetemu`; `--offline` keeps every request off the network. Set `ROMSHELF_FONT_DIR` to a folder with `DejaVuSans.ttf` and `DejaVuSans-Bold.ttf` so desktop screenshots use the device's font. The app writes its cache and log under `--roms`, so a desktop run never touches a real device.
 
 ## Menu images for your ROMs
 
