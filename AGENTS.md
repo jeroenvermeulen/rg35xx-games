@@ -1,0 +1,67 @@
+# Notes for coding agents
+
+## The device may have newer code than this repo
+
+Pocket Coder (`pocketcoder/`) is a coding agent that runs on the handheld. It can
+edit any file under `/userdata/roms/pygame` on the device, and create new games
+there. Those edits exist only on the device until someone copies them back.
+
+So the copy in this repo may be out of date, and every `deploy.sh` overwrites the
+device copy. Deploying without checking first throws away the on-device edits.
+
+### Before you edit a game or app
+
+1. Fetch the device copy of the files you're about to change:
+
+   | Repo | Device |
+   |---|---|
+   | `neonbricks/neonbricks.pygame` | `/userdata/roms/pygame/neonbricks/neonbricks.pygame` |
+   | `romshelf/romshelf.pygame` | `/userdata/roms/pygame/romshelf/romshelf.pygame` |
+   | `pocketcoder/pocketcoder.pygame` | `/userdata/roms/pygame/pocketcoder/pocketcoder.pygame` |
+
+   Over USB (adb):
+
+   ```sh
+   adb pull /userdata/roms/pygame/neonbricks/neonbricks.pygame /tmp/device-neonbricks.pygame
+   # if adb pull fails: adb shell base64 FILE | base64 -d > OUT   (adb exec-out doesn't work)
+   ```
+
+   Over SSH:
+
+   ```sh
+   SSHPASS="$(cat ~/.config/knulli/sshpass)" sshpass -e scp -o PubkeyAuthentication=no \
+       root@knulli.local:/userdata/roms/pygame/neonbricks/neonbricks.pygame /tmp/device-neonbricks.pygame
+   ```
+
+2. Diff it against the repo copy. If they differ, the device has changes that
+   aren't in the repo. Copy the device version into the repo and commit it on
+   its own (for example "Neon Bricks: changes made on the device with Pocket
+   Coder") before you start your own edits. That way your work builds on what's
+   on the device, and the history shows which changes came from where. If the
+   repo also has changes the device lacks (an older deploy), merge the two
+   rather than picking one side.
+
+3. Look for games Pocket Coder created: list `/userdata/roms/pygame` and compare
+   with the folders here. A new game the user wants to keep belongs in the repo
+   as its own folder.
+
+4. Then make your edits, run the tests in `tests/`, and deploy.
+
+If the device can't be reached (it's often not on Wi-Fi, and may not be plugged
+in), say so before editing, and don't deploy over the device copy without
+checking it first.
+
+### Pocket Coder backups
+
+Before its first change to a file in a chat, Pocket Coder saves the original in
+`/userdata/system/.pocketcoder/backups/<time>/<path>`. These show what a file
+looked like before an on-device edit, which helps when you merge. Don't read or
+copy anything else from `/userdata/system/.pocketcoder`: the `api_key` file there
+holds the user's Claude API key.
+
+## Reaching the device
+
+The RG35XX-2024 runs Knulli. Use adb when it's plugged in over USB. SSH needs a
+password: put `SSHPASS="$(cat ~/.config/knulli/sshpass)"` in front of a
+`deploy.sh` call, and never print the password. See `README.md` for each app's
+install steps.
