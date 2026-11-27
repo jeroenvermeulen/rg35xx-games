@@ -199,6 +199,29 @@ def wrap(font, text, width):
     return out
 
 
+def wrap_spans(font, text, width):
+    """Like wrap(), but as (start, end) indexes into `text`, so a cursor index can be
+    placed on a line. The space or newline a line breaks at belongs to no line."""
+    spans = []
+    i = 0
+    for para in text.split("\n"):
+        end = i + len(para)
+        while font.size(text[i:end])[0] > width:
+            n = i + 1                        # text[i:n] fits; grow it while it does
+            while n < end and font.size(text[i:n + 1])[0] <= width:
+                n += 1
+            sp = text.rfind(" ", i + 1, n + 1)
+            if sp > i:
+                spans.append((i, sp))
+                i = sp + 1
+            else:
+                spans.append((i, n))
+                i = n
+        spans.append((i, end))
+        i = end + 1
+    return spans
+
+
 def ellipsize(font, text, width):
     text = str(text)
     if font.size(text)[0] <= width:
@@ -1284,12 +1307,13 @@ TEXT_KEYS = {          # while typing on a desktop keyboard
     pygame.K_LEFT: "left", pygame.K_RIGHT: "right", pygame.K_UP: "up", pygame.K_DOWN: "down",
     pygame.K_RETURN: "start", pygame.K_ESCAPE: "select", pygame.K_BACKSPACE: "b",
     pygame.K_PAGEUP: "l1", pygame.K_PAGEDOWN: "r1",
+    pygame.K_HOME: "l2", pygame.K_END: "r2",
 }
 REPEAT_DELAY, REPEAT_RATE = 0.32, 0.07
 
 
 class Input:
-    REPEATS = ("up", "down", "left", "right", "b", "l1", "r1")
+    REPEATS = ("up", "down", "left", "right", "b", "l1", "r1", "l2", "r2")
 
     def __init__(self):
         self.held = set()
@@ -1579,8 +1603,11 @@ class App:
         self.agent = None
         self.state = "setup"
         self.draft = ""
+        self.cursor = 0                    # where the next character goes in the draft
+        self.draft_top = 0                 # first draft line shown in the message box
+        self.blink_at = 0.0
         self.quick = 0
-        self.scroll = 0                    # rows up from the newest line
+        self.scroll = 0                   # rows up from the newest line
         self.menu_sel = 0
         self.toast = None
         self.was_running = False
@@ -2022,11 +2049,41 @@ class App:
                 out.append(q)
         return out
 
+    def set_draft(self, text):
+        self.draft = text[:MAX_DRAFT]
+        self.cursor = len(self.draft)
+        self.blink_at = time.time()
+
+    def type_text(self, text):
+        """Insert at the cursor; what doesn't fit in MAX_DRAFT is dropped."""
+        self.cursor = clamp(self.cursor, 0, len(self.draft))
+        text = text[:MAX_DRAFT - len(self.draft)]
+        self.draft = self.draft[:self.cursor] + text + self.draft[self.cursor:]
+        self.cursor += len(text)
+        self.blink_at = time.time()
+
+    def delete_back(self):
+        self.cursor = clamp(self.cursor, 0, len(self.draft))
+        if self.cursor:
+            self.draft = self.draft[:self.cursor - 1] + self.draft[self.cursor:]
+            self.cursor -= 1
+        self.blink_at = time.time()
+
+    def move_cursor(self, d):
+        self.cursor = clamp(self.cursor + d, 0, len(self.draft))
+        self.blink_at = time.time()
+
     def handle_compose(self):
         i = self.input
         kb = self.kb
         if i.typed:
-            self.draft = (self.draft + i.typed)[:MAX_DRAFT]
+            self.type_text(i.typed)
+        if i.hit("l2"):
+            self.move_cursor(-1)
+            self.snd.play("move")
+        if i.hit("r2"):
+            self.move_cursor(1)
+            self.snd.play("move")
         if i.hit("left"):
             kb.move(-1, 0)
             self.snd.play("move")
@@ -2043,23 +2100,23 @@ class App:
             prompts = self.quick_prompts()
             if prompts:
                 self.quick = (self.quick + (1 if i.hit("r1") else -1)) % len(prompts)
-                self.draft = prompts[self.quick]
+                self.set_draft(prompts[self.quick])
                 self.snd.play("move")
         if i.hit("a"):
             out = kb.press()
             if out == "DEL":
-                self.draft = self.draft[:-1]
+                self.delete_back()
                 self.snd.play("back")
             elif out == "SEND":
                 self.send()
                 return
             elif out:
-                self.draft = (self.draft + out)[:MAX_DRAFT]
+                self.type_text(out)
                 self.snd.play("move")
         if i.hit("b"):
-            self.draft = self.draft[:-1]
+            self.delete_back()
         if i.hit("x"):
-            self.draft = (self.draft + " ")[:MAX_DRAFT]
+            self.type_text(" ")
         if i.hit("y"):
             kb.shift = not kb.shift
         if i.hit("start"):
@@ -2073,7 +2130,7 @@ class App:
             self.say("Type something first, or pick a quick prompt with L1 / R1.")
             return
         if self.agent.submit(self.draft):
-            self.draft = ""
+            self.set_draft("")
             self.scroll = 0
             self.state = "chat"
             self.snd.play("ok")
@@ -2087,13 +2144,18 @@ class App:
                          border_radius=12)
         f = self.font(15)
         if self.draft:
-            lines = wrap(f, self.draft, box.w - 28)
-            shown = lines[-4:]
-            for n, line in enumerate(shown):
-                self.text(line, 15, C_TEXT, (box.x + 14, box.y + 10 + n * 20))
-            if int(time.time() * 2) % 2 == 0:
-                cx = box.x + 14 + f.size(shown[-1])[0] + 1
-                pygame.draw.rect(s, C_ACCENT, (cx, box.y + 12 + (len(shown) - 1) * 20, 2, 17))
+            spans = wrap_spans(f, self.draft, box.w - 28)
+            self.cursor = clamp(self.cursor, 0, len(self.draft))
+            at = next(n for n, (_, end) in enumerate(spans) if self.cursor <= end)
+            # scroll the 4 visible lines only as far as needed to show the cursor
+            top = clamp(self.draft_top, at - 3, at)
+            self.draft_top = top = clamp(top, 0, max(0, len(spans) - 4))
+            for n, (a, b) in enumerate(spans[top:top + 4]):
+                self.text(self.draft[a:b], 15, C_TEXT, (box.x + 14, box.y + 10 + n * 20))
+            if int((time.time() - self.blink_at) * 2) % 2 == 0:
+                a = spans[at][0]
+                cx = box.x + 14 + f.size(self.draft[a:self.cursor])[0] + 1
+                pygame.draw.rect(s, C_ACCENT, (cx, box.y + 12 + (at - top) * 20, 2, 17))
         else:
             self.text("Ask Claude something...", 15, C_DIM2, (box.x + 14, box.y + 10))
             self.text("L1 / R1: pick a ready-made prompt", 13, C_DIM2,
@@ -2131,7 +2193,7 @@ class App:
                 self.text(label, 11 if special else 17, color, rect.center, "center",
                           bold=True)
         self.footer([("A", "type"), ("B", "delete"), ("X", "space"), ("Y", "caps"),
-                     ("START", "send"), ("SELECT", "back")])
+                     ("L2/R2", "cursor"), ("START", "send"), ("SELECT", "back")])
 
     # ---------------------------------------------------------- approve
     def handle_approve(self):
@@ -2326,7 +2388,7 @@ class App:
             self.agent.running = True
             self.agent.status = "Writing"
         if screen == "compose":
-            self.draft = "Also make the paddle a bit smaller on later lev"
+            self.set_draft("Also make the paddle a bit smaller on later lev")
             self.kb.row, self.kb.col = 2, 4
         if screen == "approve":
             self.agent.running = True

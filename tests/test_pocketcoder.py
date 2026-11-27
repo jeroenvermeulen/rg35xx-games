@@ -545,6 +545,55 @@ class AppTests(unittest.TestCase):
         self.assertEqual(kb.press(), "Q")
         self.assertEqual(kb.press(), "q")   # shift is for one letter
 
+    def test_draft_edits_at_the_cursor(self):
+        app = self.app()
+        app.set_draft("helo")
+        app.move_cursor(-1)
+        app.type_text("l")
+        self.assertEqual((app.draft, app.cursor), ("hello", 4))
+        app.move_cursor(-10)
+        self.assertEqual(app.cursor, 0)
+        app.delete_back()                   # nothing before the cursor
+        self.assertEqual(app.draft, "hello")
+        app.move_cursor(2)
+        app.delete_back()
+        self.assertEqual((app.draft, app.cursor), ("hllo", 1))
+        app.move_cursor(99)
+        self.assertEqual(app.cursor, 4)
+        app.set_draft("x" * (pc.MAX_DRAFT - 1))
+        app.move_cursor(-5)
+        app.type_text("abc")                # only one character fits
+        self.assertEqual(len(app.draft), pc.MAX_DRAFT)
+        self.assertEqual(app.draft[-6:], "axxxxx")
+
+    def test_l2_r2_move_the_cursor(self):
+        app = self.app()
+        app.state = "compose"
+        app.set_draft("abc")
+        app.input.pressed = {"l2"}
+        app.handle_compose()
+        app.handle_compose()
+        self.assertEqual(app.cursor, 1)
+        app.input.pressed = {"r2"}
+        app.handle_compose()
+        self.assertEqual(app.cursor, 2)
+
+    def test_draft_lines_cover_the_text(self):
+        font = pygame.font.Font(None, 15)
+        text = "word " * 60 + "\n\n" + "x" * 200 + "\nend"
+        spans = pc.wrap_spans(font, text, 200)
+        for a, b in spans:
+            self.assertLessEqual(font.size(text[a:b])[0], 200)
+        joined = "".join(text[a:b] for a, b in spans)
+        self.assertEqual(joined.replace(" ", ""), text.replace(" ", "").replace("\n", ""))
+        self.assertEqual(spans[-1], (len(text) - 3, len(text)))
+        app = self.app()                    # a cursor anywhere draws
+        app.state = "compose"
+        app.set_draft(text)
+        for c in (0, 7, 300, 320, len(text)):
+            app.cursor = c
+            app.draw()
+
     def test_quick_prompts_name_the_games(self):
         app = self.app()
         self.assertIn("Make neonbricks a little harder.", app.quick_prompts())

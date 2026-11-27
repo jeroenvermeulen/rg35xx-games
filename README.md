@@ -228,7 +228,7 @@ The script checks that the device can reach `api.anthropic.com` over verified HT
 | menu: new chat, effort, auto-approve | Select | Backspace |
 | quit | Select + Start | Backspace + Enter |
 
-On the keyboard screen, A types the highlighted key, B deletes, X adds a space and Y switches capitals. L1 / R1 pick a ready-made prompt, Start sends, and Select goes back with the draft kept. On the approval card, A allows, B says no (Claude stops and waits for you), and Y allows every edit, or every command, for the rest of the chat.
+On the keyboard screen, A types the highlighted key, B deletes, X adds a space and Y switches capitals. L2 / R2 move the text cursor left and right (Home / End on a desktop keyboard), so you can fix a typo mid-sentence: typing and deleting happen at the cursor. L1 / R1 pick a ready-made prompt, Start sends, and Select goes back with the draft kept. On the approval card, A allows, B says no (Claude stops and waits for you), and Y allows every edit, or every command, for the rest of the chat.
 
 ### What Claude can and can't do
 
