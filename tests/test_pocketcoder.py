@@ -1,0 +1,564 @@
+"""Tests for Pocket Coder. Run: python3 -m unittest discover -s tests -v
+
+The app is a .pygame file, so it is loaded by path instead of imported. The
+agent loop runs against a local fake of the Messages API that streams
+server-sent events, so no API key or network is needed."""
+import http.server
+import importlib.util
+import json
+import os
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from importlib.machinery import SourceFileLoader
+from pathlib import Path
+
+os.environ.setdefault("SDL_AUDIODRIVER", "dummy")
+import pygame  # noqa: E402
+
+ROOT = Path(__file__).resolve().parents[1]
+APP = str(ROOT / "pocketcoder" / "pocketcoder.pygame")
+LOADER = SourceFileLoader("pocketcoder", APP)
+SPEC = importlib.util.spec_from_loader("pocketcoder", LOADER)
+pc = importlib.util.module_from_spec(SPEC)
+sys.modules["pocketcoder"] = pc
+LOADER.exec_module(pc)
+
+
+# ---------------------------------------------------------------- fake API --
+def sse(events):
+    out = []
+    for data in events:
+        out.append(f"event: {data['type']}\ndata: {json.dumps(data)}\n\n")
+    return "".join(out).encode()
+
+
+def message(blocks, stop="end_turn", usage=None, model=pc.MODEL):
+    """The SSE events of one streamed message made of `blocks`."""
+    ev = [{"type": "message_start", "message": {
+        "id": "msg_1", "type": "message", "role": "assistant", "model": model,
+        "content": [], "stop_reason": None,
+        "usage": usage or {"input_tokens": 1000, "output_tokens": 1}}}]
+    for i, b in enumerate(blocks):
+        kind = b["type"]
+        if kind == "text":
+            ev.append({"type": "content_block_start", "index": i,
+                       "content_block": {"type": "text", "text": ""}})
+            text = b["text"]
+            for part in (text[:len(text) // 2], text[len(text) // 2:]):
+                ev.append({"type": "content_block_delta", "index": i,
+                           "delta": {"type": "text_delta", "text": part}})
+        elif kind == "thinking":
+            ev.append({"type": "content_block_start", "index": i,
+                       "content_block": {"type": "thinking", "thinking": "", "signature": ""}})
+            ev.append({"type": "content_block_delta", "index": i,
+                       "delta": {"type": "thinking_delta", "thinking": b["thinking"]}})
+            ev.append({"type": "content_block_delta", "index": i,
+                       "delta": {"type": "signature_delta", "signature": b["signature"]}})
+        elif kind == "tool_use":
+            ev.append({"type": "content_block_start", "index": i, "content_block": {
+                "type": "tool_use", "id": b["id"], "name": b["name"], "input": {}}})
+            raw = b.get("raw", json.dumps(b.get("input", {})))
+            for part in (raw[:5], raw[5:]):
+                ev.append({"type": "content_block_delta", "index": i,
+                           "delta": {"type": "input_json_delta", "partial_json": part}})
+        else:
+            ev.append({"type": "content_block_start", "index": i, "content_block": b})
+        ev.append({"type": "content_block_stop", "index": i})
+    ev.append({"type": "message_delta", "delta": {"stop_reason": stop},
+               "usage": {"output_tokens": 50}})
+    ev.append({"type": "message_stop"})
+    return ev
+
+
+class FakeApi:
+    """A local HTTP server that answers each POST with the next script entry."""
+
+    def __init__(self, script):
+        self.script = list(script)
+        self.requests = []
+        fake = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                n = int(self.headers.get("content-length", 0))
+                body = json.loads(self.rfile.read(n))
+                fake.requests.append({"headers": dict(self.headers), "body": body})
+                step = fake.script.pop(0) if fake.script else ("events", message(
+                    [{"type": "text", "text": "out of script"}]))
+                kind, payload = step
+                if kind == "status":
+                    code, err = payload
+                    data = json.dumps({"type": "error", "error": err}).encode()
+                    self.send_response(code)
+                    self.send_header("content-type", "application/json")
+                    self.send_header("content-length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+                self.send_response(200)
+                self.send_header("content-type", "text/event-stream")
+                self.end_headers()
+                if kind == "stall":
+                    self.wfile.write(sse(payload))
+                    self.wfile.flush()
+                    time.sleep(5)
+                    return
+                self.wfile.write(sse(payload))
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_port}/v1/messages"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class Dirs:
+    def __init__(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        base = Path(self.tmp.name).resolve()
+        self.base = base
+        self.ws = base / "roms" / "pygame"
+        self.cfg = base / "system" / ".pocketcoder"
+        (self.ws / "neonbricks").mkdir(parents=True)
+        self.cfg.mkdir(parents=True)
+        (self.cfg / "api_key").write_text("sk-secret\n")
+        self.game = self.ws / "neonbricks" / "neonbricks.pygame"
+        self.game.write_text("BALL_SPEED = 5.2\nSPEED_UP = 0.04\nprint('hi')\n")
+        (base / "system" / "logs").mkdir()
+        (base / "system" / "logs" / "es.log").write_text("boom\n")
+
+    def cleanup(self):
+        self.tmp.cleanup()
+
+
+def run_agent(agent, text, answers=("yes",), timeout=10):
+    """Send `text` and answer approval cards from `answers` until the turn ends."""
+    answers = list(answers)
+    asked = []
+    assert agent.submit(text)
+    end = time.time() + timeout
+    while agent.running and time.time() < end:
+        if agent.pending:
+            asked.append(agent.pending["title"])
+            agent.answer(answers.pop(0) if answers else "yes")
+        time.sleep(0.01)
+    assert not agent.running, "agent did not finish"
+    return asked
+
+
+# ---------------------------------------------------------------- tests -----
+class StreamTests(unittest.TestCase):
+    def build(self, blocks, stop="end_turn"):
+        b = pc.MessageBuilder()
+        lines = sse(message(blocks, stop)).split(b"\n")
+        for event, data in pc.parse_sse(lines):
+            b.feed(event, data)
+        return b
+
+    def test_rebuilds_blocks_exactly(self):
+        b = self.build([
+            {"type": "thinking", "thinking": "plan it", "signature": "sig=="},
+            {"type": "text", "text": "Looking."},
+            {"type": "tool_use", "id": "toolu_1", "name": "bash",
+             "input": {"command": "ls -la"}},
+        ], stop="tool_use")
+        msg = b.result()
+        self.assertTrue(b.done)
+        self.assertEqual(msg["stop_reason"], "tool_use")
+        self.assertEqual(msg["content"][0], {"type": "thinking", "thinking": "plan it",
+                                             "signature": "sig=="})
+        self.assertEqual(msg["content"][1], {"type": "text", "text": "Looking."})
+        self.assertEqual(msg["content"][2]["input"], {"command": "ls -la"})
+        self.assertEqual(msg["usage"]["output_tokens"], 50)
+        self.assertEqual(msg["usage"]["input_tokens"], 1000)
+
+    def test_invalid_tool_json_is_kept_for_an_error_result(self):
+        b = self.build([{"type": "tool_use", "id": "t", "name": "bash",
+                         "raw": '{"command": "ls'}], stop="tool_use")
+        block = b.result()["content"][0]
+        self.assertEqual(block["input"], {})
+        self.assertEqual(block["_invalid_json"], '{"command": "ls')
+        text, is_error, denied = pc.Tools("/", "/", "/nonexistent", None, pc.Transcript(),
+                                          threading.Event()).run(block)
+        self.assertTrue(is_error)
+        self.assertIn("INVALID_JSON", text)
+        self.assertNotIn("_invalid_json", pc.history_content([block])[0])
+
+    def test_stream_error_event_raises(self):
+        b = pc.MessageBuilder()
+        with self.assertRaises(pc.ApiError) as ctx:
+            b.feed("error", {"type": "error", "error": {"type": "overloaded_error",
+                                                        "message": "Overloaded"}})
+        self.assertTrue(ctx.exception.retry)
+
+    def test_fallback_drops_thinking_and_tools_before_the_switch(self):
+        content = [
+            {"type": "thinking", "thinking": "a", "signature": "s"},
+            {"type": "text", "text": "partial"},
+            {"type": "tool_use", "id": "t1", "name": "bash", "input": {}},
+            {"type": "fallback", "from": {"model": "x"}, "to": {"model": "y"}},
+            {"type": "thinking", "thinking": "b", "signature": "s2"},
+            {"type": "text", "text": "rest"},
+        ]
+        kept = pc.history_content(content)
+        self.assertEqual([b["type"] for b in kept],
+                         ["text", "fallback", "thinking", "text"])
+        self.assertEqual(pc.history_content(content[:2]), content[:2])
+
+
+class SafetyTests(unittest.TestCase):
+    def setUp(self):
+        self.d = Dirs()
+        self.ws, self.cfg = str(self.d.ws), str(self.d.cfg)
+
+    def tearDown(self):
+        self.d.cleanup()
+
+    def safe(self, cmd):
+        return pc.is_safe_command(cmd, self.ws, self.cfg)
+
+    def test_read_only_commands_run_without_asking(self):
+        for cmd in ("ls -la", "grep -n SPEED neonbricks/neonbricks.pygame",
+                    "grep -rn SPEED .", "tail -n 50 /userdata/system/logs/es.log",
+                    "find . -name '*.pygame'", "wc -l neonbricks/neonbricks.pygame"):
+            self.assertTrue(self.safe(cmd), cmd)
+
+    def test_everything_else_asks(self):
+        for cmd in ("rm -rf neonbricks", "ls; rm x", "cat a | sh", "echo hi > f",
+                    "ls $(pwd)", "python3 game.pygame", "find . -delete",
+                    "find . -exec rm {} +", "cat ../../system/.pocketcoder/api_key",
+                    f"cat {self.cfg}/api_key", f"grep -r sk- {self.d.base}/system",
+                    "grep -R key /", "/bin/ls", "curl http://example.com", "ls ~",
+                    "cat /userdata/system/.pocket*/api_key", 'grep "$HOME" x',
+                    "grep 'unterminated", "find . -name '*' -delete"):
+            self.assertFalse(self.safe(cmd), cmd)
+
+    def test_paths_are_confined(self):
+        t = pc.Tools(self.ws, str(self.d.base), self.cfg, None, pc.Transcript(),
+                     threading.Event())
+        self.assertEqual(t.resolve("neonbricks/neonbricks.pygame", write=True),
+                         str(self.d.game))
+        self.assertTrue(t.resolve(str(self.d.base / "system/logs/es.log")))
+        with self.assertRaises(ValueError):
+            t.resolve(str(self.d.base / "system/logs/es.log"), write=True)
+        with self.assertRaises(ValueError):
+            t.resolve("../../system/.pocketcoder/api_key")
+        with self.assertRaises(ValueError):
+            t.resolve("/etc/passwd")
+        os.symlink(self.cfg, self.d.ws / "sneaky")
+        with self.assertRaises(ValueError):
+            t.resolve("sneaky/api_key")
+        os.symlink("/tmp", self.d.ws / "out")
+        with self.assertRaises(ValueError):
+            t.resolve("out/x.txt", write=True)
+
+
+class EditorTests(unittest.TestCase):
+    def setUp(self):
+        self.d = Dirs()
+        self.asked = []
+        self.answer = "yes"
+
+        def ask(kind, title, lines):
+            self.asked.append((kind, title, lines))
+            if self.answer == "no":
+                return "no"
+            return "yes"
+
+        self.t = pc.Tools(str(self.d.ws), str(self.d.base), str(self.d.cfg), ask,
+                          pc.Transcript(), threading.Event())
+
+    def tearDown(self):
+        self.d.cleanup()
+
+    def edit(self, **args):
+        return self.t.run({"id": "t", "name": "str_replace_based_edit_tool", "input": args})
+
+    def test_view_file_and_range(self):
+        text, err, _ = self.edit(command="view", path="neonbricks/neonbricks.pygame")
+        self.assertFalse(err)
+        self.assertIn("     1\tBALL_SPEED = 5.2", text)
+        text, err, _ = self.edit(command="view", path="neonbricks/neonbricks.pygame",
+                                 view_range=[2, -1])
+        self.assertNotIn("BALL_SPEED", text)
+        self.assertIn("     2\tSPEED_UP", text)
+        self.assertEqual(self.asked, [])           # reading never asks
+
+    def test_view_folder(self):
+        text, err, _ = self.edit(command="view", path=".")
+        self.assertIn("neonbricks/neonbricks.pygame", text)
+
+    def test_str_replace_once_with_backup(self):
+        text, err, _ = self.edit(command="str_replace", path="neonbricks/neonbricks.pygame",
+                                 old_str="BALL_SPEED = 5.2", new_str="BALL_SPEED = 5.8")
+        self.assertFalse(err, text)
+        self.assertIn("BALL_SPEED = 5.8", self.d.game.read_text())
+        self.assertEqual(self.asked[0][0], "edit")
+        self.assertIn("- BALL_SPEED = 5.2", self.asked[0][2])
+        backups = list((self.d.cfg / "backups").rglob("neonbricks.pygame"))
+        self.assertEqual(len(backups), 1)
+        self.assertIn("BALL_SPEED = 5.2", backups[0].read_text())
+
+    def test_str_replace_needs_exactly_one_match(self):
+        text, err, _ = self.edit(command="str_replace", path="neonbricks/neonbricks.pygame",
+                                 old_str="NOPE", new_str="x")
+        self.assertTrue(err)
+        self.assertIn("not found", text)
+        self.edit(command="insert", path="neonbricks/neonbricks.pygame", insert_line=0,
+                  insert_text="SPEED_UP = 1")
+        text, err, _ = self.edit(command="str_replace", path="neonbricks/neonbricks.pygame",
+                                 old_str="SPEED_UP", new_str="x")
+        self.assertTrue(err)
+        self.assertIn("2 times", text)
+
+    def test_insert_and_create(self):
+        self.edit(command="insert", path="neonbricks/neonbricks.pygame", insert_line=1,
+                  insert_text="# tuned")
+        self.assertEqual(self.d.game.read_text().split("\n")[1], "# tuned")
+        text, err, _ = self.edit(command="create", path="tiny/tiny.pygame",
+                                 file_text="print('tiny')\n")
+        self.assertFalse(err, text)
+        self.assertEqual((self.d.ws / "tiny" / "tiny.pygame").read_text(), "print('tiny')\n")
+
+    def test_denied_edit_changes_nothing(self):
+        self.answer = "no"
+        text, err, denied = self.edit(command="str_replace",
+                                      path="neonbricks/neonbricks.pygame",
+                                      old_str="5.2", new_str="9.9")
+        self.assertTrue(err and denied)
+        self.assertIn("5.2", self.d.game.read_text())
+
+    def test_writes_outside_workspace_refused(self):
+        text, err, _ = self.edit(command="create", path=str(self.d.base / "system/x"),
+                                 file_text="x")
+        self.assertTrue(err)
+        self.assertFalse((self.d.base / "system" / "x").exists())
+        self.assertEqual(self.asked, [])
+
+
+class AgentTests(unittest.TestCase):
+    def setUp(self):
+        self.d = Dirs()
+        self.fake = None
+
+    def tearDown(self):
+        if self.fake:
+            self.fake.close()
+        self.d.cleanup()
+
+    def agent(self, script):
+        self.fake = FakeApi(script)
+        tr = pc.Transcript()
+        return pc.Agent(pc.Api("sk-test", self.fake.url), tr, str(self.d.ws),
+                        str(self.d.base), str(self.d.cfg)), tr
+
+    def test_tool_loop_round_trip(self):
+        thinking = {"type": "thinking", "thinking": "check files", "signature": "SIG"}
+        agent, tr = self.agent([
+            ("events", message([thinking,
+                                {"type": "tool_use", "id": "toolu_1", "name": "bash",
+                                 "input": {"command": "ls neonbricks"}}], "tool_use")),
+            ("events", message([{"type": "text", "text": "There is one game."}])),
+        ])
+        asked = run_agent(agent, "What is here?")
+        self.assertEqual(asked, [])                 # ls runs without asking
+        r1, r2 = self.fake.requests
+        h = {k.lower(): v for k, v in r1["headers"].items()}
+        self.assertEqual(h["x-api-key"], "sk-test")
+        self.assertEqual(h["anthropic-version"], pc.API_VERSION)
+        self.assertEqual(h["anthropic-beta"], pc.FALLBACK_BETA)
+        b = r1["body"]
+        self.assertEqual(b["model"], "claude-opus-5-5")
+        self.assertTrue(b["stream"])
+        self.assertEqual(b["thinking"], {"type": "adaptive", "display": "summarized"})
+        self.assertEqual(b["output_config"], {"effort": "medium"})
+        self.assertEqual(b["fallbacks"], "default")
+        self.assertNotIn("temperature", b)
+        first = b["messages"][0]["content"]
+        self.assertIn("neonbricks/neonbricks.pygame", first[0]["text"])
+        self.assertEqual(first[1], {"type": "text", "text": "What is here?"})
+        # The second request replays the first answer unchanged, then the result.
+        msgs = r2["body"]["messages"]
+        self.assertEqual(msgs[1]["role"], "assistant")
+        self.assertEqual(msgs[1]["content"][0], thinking)
+        self.assertEqual(msgs[2]["content"][0]["tool_use_id"], "toolu_1")
+        self.assertIn("neonbricks.pygame", msgs[2]["content"][0]["content"])
+        self.assertEqual(agent.messages[-1]["content"],
+                         [{"type": "text", "text": "There is one game."}])
+        items, _ = tr.snapshot()
+        self.assertEqual([i["kind"] for i in items],
+                         ["user", "think", "tool", "assistant"])
+        saved = json.loads((self.d.cfg / "chat.json").read_text())
+        self.assertEqual(saved["messages"], agent.messages)
+        self.assertGreater(agent.cost, 0)
+
+    def test_command_runs_after_approval_without_screen_or_key(self):
+        agent, _ = self.agent([
+            ("events", message([{"type": "tool_use", "id": "t1", "name": "bash", "input": {
+                "command": "echo $SDL_VIDEODRIVER ${ANTHROPIC_API_KEY:-nokey} > out.txt"}}],
+                "tool_use")),
+            ("events", message([{"type": "text", "text": "ok"}])),
+        ])
+        os.environ["ANTHROPIC_API_KEY"] = "sk-leak"
+        try:
+            asked = run_agent(agent, "go")
+        finally:
+            del os.environ["ANTHROPIC_API_KEY"]
+        self.assertEqual(asked, ["Run this command?"])
+        self.assertEqual((self.d.ws / "out.txt").read_text().strip(), "dummy nokey")
+
+    def test_denied_command_stops_the_turn(self):
+        agent, tr = self.agent([
+            ("events", message([{"type": "tool_use", "id": "t1", "name": "bash",
+                                 "input": {"command": "rm -rf neonbricks"}},
+                                {"type": "tool_use", "id": "t2", "name": "bash",
+                                 "input": {"command": "ls"}}], "tool_use")),
+        ])
+        run_agent(agent, "clean up", answers=["no"])
+        self.assertEqual(len(self.fake.requests), 1)
+        self.assertTrue(self.d.game.exists())
+        results = agent.messages[-1]["content"]
+        self.assertEqual([r["tool_use_id"] for r in results], ["t1", "t2"])
+        self.assertTrue(all(r["is_error"] for r in results))
+        # The next message joins the unanswered tool results in one user turn.
+        self.fake.script.append(("events", message([{"type": "text", "text": "ok"}])))
+        run_agent(agent, "just list them")
+        sent = self.fake.requests[-1]["body"]["messages"][-1]["content"]
+        self.assertEqual([b["type"] for b in sent], ["tool_result", "tool_result", "text"])
+
+    def test_refusal_forgets_the_unanswered_message(self):
+        agent, tr = self.agent([("events", message([], "refusal"))])
+        run_agent(agent, "something")
+        self.assertEqual(agent.messages, [])
+        items, _ = tr.snapshot()
+        self.assertEqual(items[-1]["kind"], "error")
+
+    def test_retries_when_busy_and_drops_a_refused_extra(self):
+        agent, _ = self.agent([
+            ("status", (529, {"type": "overloaded_error", "message": "Overloaded"})),
+            ("status", (400, {"type": "invalid_request_error",
+                              "message": "fallbacks: not supported for this model"})),
+            ("events", message([{"type": "text", "text": "hello"}])),
+        ])
+        agent.retry_scale = 0
+        run_agent(agent, "hi", timeout=20)
+        self.assertEqual(len(self.fake.requests), 3)
+        self.assertIn("fallbacks", self.fake.requests[1]["body"])
+        self.assertNotIn("fallbacks", self.fake.requests[2]["body"])
+        self.assertEqual(agent.messages[-1]["role"], "assistant")
+
+    def test_bad_key_reports_clearly(self):
+        agent, tr = self.agent([("status", (401, {"type": "authentication_error",
+                                                  "message": "invalid x-api-key"}))])
+        run_agent(agent, "hi")
+        items, _ = tr.snapshot()
+        self.assertIn("API key was rejected", items[-1]["text"])
+
+    def test_out_of_credits_says_so(self):
+        agent, tr = self.agent([("status", (400, {
+            "type": "invalid_request_error",
+            "message": "Your credit balance is too low to access the Anthropic API. "
+                       "Please go to Plans & Billing to upgrade or purchase credits."}))])
+        run_agent(agent, "where does the sun go at night")
+        self.assertEqual(len(self.fake.requests), 1)          # not retried
+        items, _ = tr.snapshot()
+        self.assertEqual(items[-1]["kind"], "error")
+        self.assertIn("out of credits", items[-1]["text"])
+        self.assertIn("platform.claude.com", items[-1]["text"])
+
+    def test_stop_while_streaming(self):
+        agent, tr = self.agent([
+            ("stall", message([{"type": "text", "text": "a long answer"}])[:3]),
+        ])
+        agent.submit("hi")
+        end = time.time() + 5
+        while not any(i["kind"] == "assistant" for i in tr.snapshot()[0]):
+            self.assertLess(time.time(), end)
+            time.sleep(0.01)
+        t0 = time.time()
+        agent.interrupt()
+        agent.thread.join(3)
+        self.assertFalse(agent.running)
+        self.assertLess(time.time() - t0, 2)
+        self.assertEqual([m["role"] for m in agent.messages], ["user"])
+        items, _ = tr.snapshot()
+        self.assertTrue(any(i.get("cut") for i in items))
+        self.assertEqual(items[-1]["text"], "Stopped.")
+
+    def test_chat_survives_a_restart(self):
+        agent, _ = self.agent([("events", message([{"type": "text", "text": "hey"}]))])
+        run_agent(agent, "hi")
+        again = pc.Agent(pc.Api("k", self.fake.url), pc.Transcript(), str(self.d.ws),
+                         str(self.d.base), str(self.d.cfg))
+        self.assertTrue(again.load())
+        self.assertEqual(again.messages, agent.messages)
+        self.assertTrue(again.new_chat())
+        self.assertFalse((self.d.cfg / "chat.json").exists())
+
+
+class AppTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        pygame.font.init()               # no display needed (none exists on the device)
+
+    def setUp(self):
+        self.d = Dirs()
+
+    def tearDown(self):
+        self.d.cleanup()
+
+    def app(self):
+        return pc.App(pygame.Surface((pc.W, pc.H)), headless=True, workspace=str(self.d.ws),
+                      read_root=str(self.d.base), config_dir=str(self.d.cfg),
+                      api_url="http://127.0.0.1:9/v1/messages")
+
+    def test_every_screen_draws(self):
+        for screen in ("chat", "compose", "approve", "menu", "setup"):
+            app = self.app()
+            app.setup_demo(screen)
+            app.draw()
+            app.run(frames=3)
+
+    def test_setup_without_key(self):
+        (self.d.cfg / "api_key").unlink()
+        app = self.app()
+        self.assertEqual(app.state, "setup")
+        app.draw()
+
+    def test_keyboard_moves_to_the_nearest_key(self):
+        kb = pc.Keyboard()
+        kb.row, kb.col = 3, 5               # "n"
+        kb.move(0, 1)
+        self.assertEqual(kb.key(), "SPACE")
+        kb.move(0, -1)
+        self.assertIn(kb.key(), "cvbnm")
+        kb.row, kb.col = 1, 0
+        kb.shift = True
+        self.assertEqual(kb.press(), "Q")
+        self.assertEqual(kb.press(), "q")   # shift is for one letter
+
+    def test_quick_prompts_name_the_games(self):
+        app = self.app()
+        self.assertIn("Make neonbricks a little harder.", app.quick_prompts())
+
+    def test_long_text_wraps_inside_the_chat(self):
+        app = self.app()
+        app.transcript.add("assistant", "word " * 200 + "\n```\n" + "x" * 300 + "\n```")
+        rows = app.all_rows()
+        font = app.font(15)
+        for text, style, *_ in rows:
+            if style == "body":
+                self.assertLessEqual(font.size(text)[0], pc.CHAT_W)
+        self.assertTrue(any(s == "code" for _, s, *_ in rows))
+
+
+if __name__ == "__main__":
+    unittest.main()

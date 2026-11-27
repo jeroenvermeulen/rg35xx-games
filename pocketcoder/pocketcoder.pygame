@@ -1,0 +1,2394 @@
+#!/usr/bin/env python3
+"""
+Pocket Coder - a coding agent that lives on the handheld, powered by Claude.
+
+Built for the Anbernic RG35XX-2024 running Knulli, as a game of Knulli's
+"Pygame" system (/userdata/roms/pygame). Runs anywhere pygame 2 is available.
+
+You ask for something ("make Neon Bricks harder", "why did ROM Shelf crash?")
+with the on-screen keyboard or a quick prompt. Claude reads the games in the
+Pygame folder, proposes edits and shell commands, and you approve each one
+with A (or B to say no). Answers stream in on the screen as they are written.
+
+The agent talks to the Claude API (https://api.anthropic.com) directly over
+HTTPS with Python's standard library, so nothing has to be installed on the
+device. It needs Wi-Fi and an API key in /userdata/system/.pocketcoder/api_key
+(or ANTHROPIC_API_KEY in the environment).
+
+What Claude may do:
+  * read files under /userdata (never the .pocketcoder folder with the key),
+  * write files only inside the Pygame folder, each change approved by you
+    (Y on the approval card: allow every edit for the rest of this chat),
+    with a backup of the old file in /userdata/system/.pocketcoder/backups,
+  * run shell commands in the Pygame folder: read-only ones such as ls, cat
+    or grep run straight away, every other command waits for your approval.
+    Commands get no screen (SDL's dummy video and audio drivers) and have
+    60 seconds to finish.
+
+The chat is saved after every turn and comes back when you start the app
+again; "New chat" in the menu starts over.
+
+Controls                     handheld            keyboard
+  write a message            A / Start           Enter
+  scroll                     D-pad up / down     arrow keys
+  page up / down             L1 / R1             Q / E
+  jump to the newest line    X                   C
+  stop Claude                B                   X
+  menu (new chat, effort)    Select              Backspace
+  quit                       Select + Start      Backspace + Enter
+
+On the keyboard screen: A types the highlighted key, B deletes, X adds a
+space, Y switches capitals, L1 / R1 pick a quick prompt, Start sends and
+Select goes back (the draft is kept).
+
+Command line:
+  --windowed            run in a window instead of fullscreen
+  --headless            no video/audio output (for testing)
+  --screenshot FILE     render a screen to FILE and exit
+  --screen NAME         screen for --screenshot: chat, compose, approve, menu,
+                        setup
+  --demo                fill the screens with demo data
+  --workspace DIR       folder Claude may change (default /userdata/roms/pygame)
+  --read-root DIR       folder Claude may read (default /userdata)
+  --config DIR          key, saved chat and backups (default
+                        /userdata/system/.pocketcoder)
+  --frames N            stop after N frames (headless smoke test)
+"""
+import copy
+import json
+import math
+import os
+import shlex
+import shutil
+import signal
+import socket
+import ssl
+import subprocess
+import sys
+import threading
+import time
+import traceback
+import urllib.error
+import urllib.request
+
+import pygame
+
+W, H = 640, 480
+FPS = 30
+DEFAULT_WORKSPACE = "/userdata/roms/pygame"
+DEFAULT_READ_ROOT = "/userdata"
+DEFAULT_CONFIG = "/userdata/system/.pocketcoder"
+
+API_URL = "https://api.anthropic.com/v1/messages"
+API_VERSION = "2026-10-21"
+MODEL = "claude-opus-5-5"
+FALLBACK_BETA = "server-side-fallback-2026-07-01"
+MAX_TOKENS = 64000
+EFFORTS = ("low", "medium", "high", "xhigh")
+DEFAULT_EFFORT = "medium"
+MAX_STEPS = 40                 # model calls per message, so a loop can't run away
+UA = "PocketCoder/1.0 (Anbernic RG35XX; Knulli)"
+# Claude Opus 5.5, dollars per million tokens: input, output, cache write, cache read.
+PRICE = (4.00, 20.00, 5.00, 0.20)
+
+CMD_TIMEOUT = 60
+OUTPUT_LIMIT = 12000           # characters of tool output sent back to Claude
+VIEW_LIMIT = 20000
+CA_FILES = ("/etc/ssl/certs/ca-certificates.crt", "/etc/ssl/cert.pem",
+            "/etc/pki/tls/certs/ca-bundle.crt")
+
+SYSTEM_PROMPT = """You are Pocket Coder, a coding agent running directly on an Anbernic RG35XX \
+handheld (Allwinner H700, 4x Cortex-A53, 1 GB RAM, 640x480 screen) under Knulli, a \
+Batocera-based Linux. The user talks to you with a gamepad and an on-screen keyboard, so \
+their messages are short and typing is slow, and they read your replies on the small screen.
+
+Workspace: {workspace} is Knulli's Pygame system. Each game is a folder holding one \
+<name>.pygame file, a Python 3 script using pygame 2, which EmulationStation launches. \
+gamelist.xml in the workspace holds the menu entries. System logs are in /userdata/system/logs.
+
+Tools: str_replace_based_edit_tool can read files under {read_root} and write only inside \
+the workspace. bash runs each command in a fresh /bin/sh started in the workspace, with a \
+{timeout} second limit and no stdin. Commands have no screen: this SDL build has no headless \
+video driver, so pygame.display.init() fails in bash and a game cannot be run or played from \
+there. Test logic that doesn't need the display (fonts, Surfaces and pygame.image work without \
+it), and tell the user to quit Pocket Coder and start the game from the menu to try it. The \
+user approves every file change and most commands before they run; if they say no, stop and \
+ask what they want instead.
+
+Pygame on this device: controller buttons arrive as joystick events: A=3, B=4, Y=5, X=6, \
+L1=7, R1=8, Select=9, Start=10, Menu=11, L2=13, R2=14, the D-pad as hat 0. Games run \
+fullscreen at 640x480 and quit on Select+Start. Check syntax with `python3 -m py_compile \
+<file>`. After adding a game, add a <game> entry to gamelist.xml and reload the menu with \
+`curl -s http://localhost:1234/reloadgames`.
+
+How to work: files can be thousands of lines, so search with grep and view line ranges \
+instead of whole files. Prefer small str_replace edits over rewriting files. Check that \
+what you changed compiles. Keep replies short: a few plain sentences, no tables and no \
+headings, a short list only when it really helps. Ask before large or risky changes."""
+
+TOOLS = [
+    {"type": "bash_20250124", "name": "bash"},
+    {"type": "text_editor_20250728", "name": "str_replace_based_edit_tool",
+     "max_characters": VIEW_LIMIT},
+]
+
+# Commands that only look at things run without asking. Anything with shell
+# syntax (pipes, redirection, globs, variables, substitution) still asks.
+SAFE_COMMANDS = {"ls", "cat", "head", "tail", "wc", "grep", "pwd", "file", "stat", "du",
+                 "df", "find", "tree", "date", "uname", "free", "uptime", "which", "md5sum"}
+SHELL_CHARS = set(";&|<>$`*?[]{}()!\n\\~#")
+FIND_ACTIONS = {"-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0",
+                "-fprintf", "-fls"}
+
+# ---------------------------------------------------------------- colours ----
+C_BG1 = (9, 10, 22)
+C_BG2 = (21, 13, 36)
+C_BAR = (7, 8, 18)
+C_PANEL = (21, 23, 44)
+C_PANEL2 = (33, 36, 66)
+C_SEL = (14, 50, 74)
+C_USER = (24, 30, 58)
+C_LINE = (52, 50, 90)
+C_TEXT = (236, 239, 255)
+C_TEXT2 = (200, 204, 230)
+C_DIM = (146, 148, 186)
+C_DIM2 = (98, 100, 138)
+C_INK = (6, 9, 20)
+C_KEY = (206, 210, 232)
+C_ACCENT = (0, 214, 255)
+C_ACCENT2 = (255, 92, 200)
+C_CLAY = (232, 140, 96)        # Claude's lines
+C_GOLD = (255, 198, 60)
+C_OK = (96, 232, 142)
+C_ERR = (255, 104, 92)
+C_ADD = (120, 230, 150)
+C_DEL = (255, 128, 120)
+
+
+# ---------------------------------------------------------------- helpers ----
+def clamp(v, lo, hi):
+    return max(lo, min(hi, v))
+
+
+def scale_col(col, f):
+    return tuple(clamp(int(c * f), 0, 255) for c in col)
+
+
+def wrap(font, text, width):
+    """Lines of text that fit `width` pixels; long words are split."""
+    out = []
+    for para in str(text).split("\n"):
+        words = para.split(" ")
+        line = ""
+        for word in words:
+            cand = word if not line else line + " " + word
+            if font.size(cand)[0] <= width:
+                line = cand
+                continue
+            if line:
+                out.append(line)
+                line = ""
+            while font.size(word)[0] > width and len(word) > 1:
+                n = len(word)
+                while n > 1 and font.size(word[:n])[0] > width:
+                    n -= 1
+                out.append(word[:n])
+                word = word[n:]
+            line = word
+        out.append(line)
+    return out
+
+
+def ellipsize(font, text, width):
+    text = str(text)
+    if font.size(text)[0] <= width:
+        return text
+    while text and font.size(text + "...")[0] > width:
+        text = text[:-1]
+    return text + "..."
+
+
+def clip_output(text, limit=OUTPUT_LIMIT):
+    """Keep the start and the end of long output: errors are usually last."""
+    if len(text) <= limit:
+        return text
+    head = limit // 3
+    tail = limit - head
+    cut = len(text) - head - tail
+    return f"{text[:head]}\n... [{cut} characters cut] ...\n{text[-tail:]}"
+
+
+def human_cost(dollars):
+    return f"${dollars:.2f}" if dollars >= 0.01 or dollars == 0 else "<$0.01"
+
+
+def inside(path, root):
+    return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
+
+
+def shell_syntax(cmd):
+    """Does the shell see anything but plain words? Text in single quotes is
+    literal; in double quotes only $, ` and \\ still do something."""
+    quote = None
+    for ch in cmd:
+        if quote == "'":
+            quote = None if ch == "'" else quote
+        elif quote == '"':
+            if ch == '"':
+                quote = None
+            elif ch in "$`\\":
+                return True
+        elif ch in "'\"":
+            quote = ch
+        elif ch in SHELL_CHARS:
+            return True
+    return quote is not None
+
+
+def is_safe_command(cmd, workspace, config_dir):
+    """A read-only command that may run without asking the user.
+
+    It must be one plain command from SAFE_COMMANDS (no shell syntax at all),
+    may not touch Pocket Coder's own folder (the API key lives there), and a
+    recursive grep, the one listed command that reads whole trees of files,
+    must stay inside the workspace."""
+    if not cmd.strip() or shell_syntax(cmd):
+        return False
+    try:
+        args = shlex.split(cmd)
+    except ValueError:
+        return False
+    if not args or args[0] not in SAFE_COMMANDS:
+        return False
+    if args[0] == "find" and any(a in FIND_ACTIONS for a in args):
+        return False
+    workspace = os.path.realpath(workspace)
+    config_dir = os.path.realpath(config_dir)
+    operands = [a for a in args[1:] if not a.startswith("-")]
+    for a in operands:
+        if ".pocketcoder" in a or inside(os.path.realpath(os.path.join(workspace, a)),
+                                         config_dir):
+            return False
+    if args[0] == "grep":
+        recursive = any(a in ("--recursive", "--dereference-recursive")
+                        or (a.startswith("-") and not a.startswith("--")
+                            and ("r" in a or "R" in a)) for a in args[1:])
+        if recursive:
+            for a in operands[1:]:            # the first operand is the pattern
+                if not inside(os.path.realpath(os.path.join(workspace, a)), workspace):
+                    return False
+    return True
+
+
+def message_cost(usage):
+    """Dollars for one response's usage block."""
+    u = usage or {}
+    p_in, p_out, p_cw, p_cr = PRICE
+    return ((u.get("input_tokens") or 0) * p_in + (u.get("output_tokens") or 0) * p_out
+            + (u.get("cache_creation_input_tokens") or 0) * p_cw
+            + (u.get("cache_read_input_tokens") or 0) * p_cr) / 1e6
+
+
+# ---------------------------------------------------------------- API --------
+class ApiError(Exception):
+    def __init__(self, msg, status=0, retry=False, wait=0.0, field=None, billing=False):
+        super().__init__(msg)
+        self.status = status
+        self.billing = billing      # the account needs credits; nothing in the chat is wrong
+        self.retry = retry
+        self.wait = wait
+        self.field = field          # an optional request field the API refused
+
+
+class Cancelled(Exception):
+    pass
+
+
+def parse_sse(lines):
+    """(event, data) pairs from an iterable of server-sent-event lines (bytes)."""
+    event, data = None, []
+    for raw in lines:
+        line = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw
+        line = line.rstrip("\r\n")
+        if not line:
+            if data:
+                payload = "\n".join(data)
+                try:
+                    yield event, json.loads(payload)
+                except ValueError:
+                    pass
+            event, data = None, []
+            continue
+        if line.startswith(":"):
+            continue
+        if line.startswith("event:"):
+            event = line[6:].strip()
+        elif line.startswith("data:"):
+            data.append(line[5:].lstrip(" "))
+    if data:
+        try:
+            yield event, json.loads("\n".join(data))
+        except ValueError:
+            pass
+
+
+class MessageBuilder:
+    """Rebuilds the assistant message from stream events, exactly as sent.
+
+    The blocks go back to the API unchanged on the next request (thinking
+    blocks with their signatures included), so nothing here may reformat them.
+    `on_block(index, block)` and `on_delta(index, block, kind, text)` let the
+    UI follow along."""
+
+    def __init__(self, on_block=None, on_delta=None):
+        self.message = None
+        self.content = []
+        self.raw_json = {}
+        self.done = False
+        self.got_output = False
+        self.on_block = on_block or (lambda i, b: None)
+        self.on_delta = on_delta or (lambda i, b, k, t: None)
+
+    def feed(self, event, data):
+        kind = data.get("type") or event
+        if kind == "message_start":
+            self.message = dict(data.get("message") or {})
+            self.content = list(self.message.get("content") or [])
+        elif kind == "content_block_start":
+            index = data.get("index", len(self.content))
+            block = copy.deepcopy(data.get("content_block") or {})
+            while len(self.content) <= index:
+                self.content.append(None)
+            self.content[index] = block
+            if block.get("type") == "tool_use":
+                self.raw_json[index] = ""
+            self.got_output = True
+            self.on_block(index, block)
+        elif kind == "content_block_delta":
+            index = data.get("index", 0)
+            block = self.content[index] if 0 <= index < len(self.content) else None
+            delta = data.get("delta") or {}
+            dt = delta.get("type")
+            if block is None:
+                return
+            if dt == "text_delta":
+                block["text"] = block.get("text", "") + delta.get("text", "")
+                self.on_delta(index, block, "text", delta.get("text", ""))
+            elif dt == "thinking_delta":
+                block["thinking"] = block.get("thinking", "") + delta.get("thinking", "")
+                self.on_delta(index, block, "thinking", delta.get("thinking", ""))
+            elif dt == "signature_delta":
+                block["signature"] = delta.get("signature", "")
+            elif dt == "input_json_delta":
+                self.raw_json[index] = self.raw_json.get(index, "") + delta.get("partial_json", "")
+                self.on_delta(index, block, "input", delta.get("partial_json", ""))
+            elif dt == "citations_delta":
+                block.setdefault("citations", []).append(delta.get("citation"))
+        elif kind == "content_block_stop":
+            index = data.get("index", 0)
+            if index in self.raw_json and 0 <= index < len(self.content):
+                raw = self.raw_json.pop(index)
+                block = self.content[index]
+                try:
+                    block["input"] = json.loads(raw) if raw.strip() else {}
+                    if not isinstance(block["input"], dict):
+                        raise ValueError("tool input is not an object")
+                except ValueError:
+                    block["input"] = {}
+                    block["_invalid_json"] = raw
+            self.on_delta(index, self.content[index] if 0 <= index < len(self.content)
+                          else None, "stop", "")
+        elif kind == "message_delta":
+            if self.message is None:
+                self.message = {}
+            delta = data.get("delta") or {}
+            for key in ("stop_reason", "stop_sequence", "stop_details"):
+                if key in delta:
+                    self.message[key] = delta[key]
+            usage = dict(self.message.get("usage") or {})
+            usage.update(data.get("usage") or {})
+            self.message["usage"] = usage
+        elif kind == "message_stop":
+            self.done = True
+        elif kind == "error":
+            err = data.get("error") or {}
+            etype = err.get("type", "")
+            raise ApiError(err.get("message") or etype or "stream error",
+                           retry=etype in ("overloaded_error", "api_error", "rate_limit_error"))
+
+    def result(self):
+        msg = dict(self.message or {})
+        msg["content"] = [b for b in self.content if b is not None]
+        return msg
+
+
+def history_content(content):
+    """The assistant blocks to keep in the conversation.
+
+    After a mid-answer fallback (a `fallback` block marks where another model
+    took over), the thinking and tool calls before the last switch point are
+    left out, as the API asks; text and the fallback blocks stay in place."""
+    blocks = [{k: v for k, v in b.items() if not k.startswith("_")} for b in content]
+    last = max((i for i, b in enumerate(blocks) if b.get("type") == "fallback"), default=-1)
+    if last < 0:
+        return blocks
+    keep = []
+    for i, b in enumerate(blocks):
+        if i < last and b.get("type") not in ("text", "fallback"):
+            continue
+        keep.append(b)
+    return keep
+
+
+def ssl_context():
+    ctx = ssl.create_default_context()
+    for path in CA_FILES:
+        if os.path.exists(path):
+            try:
+                ctx.load_verify_locations(path)
+            except (OSError, ssl.SSLError):
+                continue
+            break
+    return ctx
+
+
+class Api:
+    """POST /v1/messages with streaming, over urllib (no extra packages)."""
+
+    def __init__(self, key, url=API_URL, timeout=300):
+        self.key = key
+        self.url = url
+        self.timeout = timeout
+        self.ctx = ssl_context() if url.startswith("https") else None
+        self.resp = None
+        self.cancelled = False
+        self.lock = threading.Lock()
+
+    def cancel(self):
+        """Stop the request in flight: shutting the socket ends the blocked read."""
+        self.cancelled = True
+        with self.lock:
+            resp = self.resp
+        if resp is None:
+            return
+        try:
+            sock = resp.fp.raw._sock
+            sock.shutdown(socket.SHUT_RDWR)
+        except Exception:
+            pass
+        try:
+            resp.close()
+        except Exception:
+            pass
+
+    def stream(self, body, builder):
+        self.cancelled = False
+        headers = {
+            "content-type": "application/json",
+            "x-api-key": self.key,
+            "anthropic-version": API_VERSION,
+            "user-agent": UA,
+            "accept": "text/event-stream",
+        }
+        if "fallbacks" in body:
+            headers["anthropic-beta"] = FALLBACK_BETA
+        req = urllib.request.Request(self.url, data=json.dumps(body).encode("utf-8"),
+                                     headers=headers, method="POST")
+        try:
+            resp = urllib.request.urlopen(req, timeout=self.timeout, context=self.ctx)
+        except urllib.error.HTTPError as e:
+            raise self.http_error(e, body) from None
+        except urllib.error.URLError as e:
+            if self.cancelled:
+                raise Cancelled() from None
+            raise self.net_error(e.reason) from None
+        except (socket.timeout, TimeoutError):
+            raise ApiError("The connection timed out.", retry=True) from None
+        except OSError as e:
+            if self.cancelled:
+                raise Cancelled() from None
+            raise self.net_error(e) from None
+        with self.lock:
+            self.resp = resp
+        try:
+            for event, data in parse_sse(resp):
+                if self.cancelled:
+                    raise Cancelled()
+                builder.feed(event, data)
+                if builder.done:
+                    break
+        except (OSError, ValueError, AttributeError) as e:
+            if self.cancelled:
+                raise Cancelled() from None
+            raise ApiError(f"The connection dropped ({type(e).__name__}).",
+                           retry=not builder.got_output) from None
+        finally:
+            with self.lock:
+                self.resp = None
+            try:
+                resp.close()
+            except Exception:
+                pass
+        if self.cancelled:
+            raise Cancelled()
+        if not builder.done:
+            raise ApiError("The answer was cut off.", retry=not builder.got_output)
+        return builder.result()
+
+    @staticmethod
+    def net_error(reason):
+        text = str(reason)
+        if isinstance(reason, ssl.SSLError) or "CERTIFICATE" in text.upper():
+            return ApiError("Secure connection failed. Check the date and time in "
+                            "Knulli's system settings.")
+        return ApiError("Can't reach api.anthropic.com. Is Wi-Fi on?", retry=True)
+
+    @staticmethod
+    def http_error(e, body):
+        try:
+            payload = json.loads(e.read().decode("utf-8", "replace"))
+            msg = (payload.get("error") or {}).get("message") or str(payload)
+        except Exception:
+            msg = e.reason if isinstance(e.reason, str) else str(e)
+        status = e.code
+        if status == 401:
+            return ApiError("The API key was rejected (401).", status)
+        if status == 403:
+            return ApiError(f"Not allowed (403): {msg}", status)
+        if status in (400, 402) and ("credit balance" in str(msg).lower()
+                                     or "billing" in str(msg).lower()):
+            return ApiError("This API key's account is out of credits. Add credits at "
+                            "platform.claude.com under Billing (a claude.ai Pro or Max plan "
+                            "doesn't include API usage), then send your message again.",
+                            status, billing=True)
+        if status == 400:
+            field = next((f for f in ("fallbacks", "cache_control", "display")
+                          if f in str(msg) and (f in body or f == "display")), None)
+            return ApiError(f"Bad request: {msg}", status, field=field)
+        if status == 429:
+            wait = float(e.headers.get("retry-after") or 10)
+            return ApiError("Rate limited; trying again shortly.", status, True, wait)
+        if status >= 500:
+            return ApiError(f"Claude is busy ({status}); trying again.", status, True, 4.0)
+        return ApiError(f"HTTP {status}: {msg}", status)
+
+
+# ---------------------------------------------------------------- transcript -
+class Transcript:
+    """What the screen shows; written by the agent thread, read by the UI."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.items = []
+        self.next_id = 1
+        self.ver = 0
+
+    def add(self, kind, text="", **extra):
+        with self.lock:
+            item = {"id": self.next_id, "ver": 0, "kind": kind, "text": text}
+            item.update(extra)
+            self.next_id += 1
+            self.items.append(item)
+            self.ver += 1
+            return item
+
+    def update(self, item, append=None, **fields):
+        with self.lock:
+            if append:
+                item["text"] = item.get("text", "") + append
+            item.update(fields)
+            item["ver"] = item.get("ver", 0) + 1
+            self.ver += 1
+
+    def snapshot(self):
+        with self.lock:
+            return [dict(i) for i in self.items], self.ver
+
+    def clear(self):
+        with self.lock:
+            self.items = []
+            self.ver += 1
+
+    def load(self, items):
+        with self.lock:
+            self.items = [dict(i) for i in items]
+            self.next_id = max([i.get("id", 0) for i in self.items] + [0]) + 1
+            self.ver += 1
+
+
+# ---------------------------------------------------------------- tools ------
+class Denied(Exception):
+    pass
+
+
+class Tools:
+    """Runs Claude's tool calls on the device, inside the allowed folders."""
+
+    def __init__(self, workspace, read_root, config_dir, ask, transcript, cancel):
+        self.workspace = os.path.realpath(workspace)
+        self.read_root = os.path.realpath(read_root)
+        self.config_dir = os.path.realpath(config_dir)
+        self.backup_dir = os.path.join(self.config_dir, "backups")
+        self.ask = ask
+        self.transcript = transcript
+        self.cancel = cancel
+        self.backed_up = set()
+
+    # ---------------------------------------------------------- paths
+    def rel(self, path):
+        try:
+            r = os.path.relpath(path, self.workspace)
+        except ValueError:
+            return path
+        return path if r.startswith("..") else r
+
+    def resolve(self, path, write=False):
+        if not isinstance(path, str) or not path.strip():
+            raise ValueError("No path given.")
+        if "\0" in path:
+            raise ValueError("Invalid path.")
+        full = path if os.path.isabs(path) else os.path.join(self.workspace, path)
+        real = os.path.realpath(full)        # symlinks and .. resolved before the check
+        if write:
+            if not inside(real, self.workspace):
+                raise ValueError(f"{path} is outside the workspace; files can only be "
+                                 f"written inside {self.workspace}.")
+        elif not (inside(real, self.read_root) or inside(real, self.workspace)):
+            raise ValueError(f"{path} is outside the allowed folder; files can only be "
+                             f"read under {self.read_root}.")
+        if inside(real, self.config_dir):
+            raise ValueError(f"{path} is private to Pocket Coder.")
+        return real
+
+    def backup(self, path):
+        if path in self.backed_up or not os.path.isfile(path):
+            return
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        dest = os.path.join(self.backup_dir, stamp, self.rel(path).lstrip(os.sep))
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        shutil.copy2(path, dest)
+        self.backed_up.add(path)
+
+    # ---------------------------------------------------------- dispatch
+    def run(self, block):
+        """(text, is_error, denied) for one tool_use block."""
+        name = block.get("name")
+        args = block.get("input") or {}
+        if "_invalid_json" in block:
+            return json.dumps({"INVALID_JSON": block["_invalid_json"]}), True, False
+        try:
+            if name == "bash":
+                return self.bash(args) + (False,)
+            if name == "str_replace_based_edit_tool":
+                return self.editor(args) + (False,)
+            return f"Unknown tool {name!r}.", True, False
+        except Denied:
+            return "The user declined this action.", True, True
+        except Cancelled:
+            return "Not run: the user stopped this turn.", True, True
+        except (ValueError, OSError) as e:
+            return str(e), True, False
+
+    # ---------------------------------------------------------- bash
+    def bash(self, args):
+        if args.get("restart"):
+            self.transcript.add("tool", "restart shell", status="ok", detail=[])
+            return "The shell was restarted. Each command runs in a fresh shell anyway.", False
+        cmd = args.get("command")
+        if not isinstance(cmd, str) or not cmd.strip():
+            raise ValueError("No command given.")
+        item = self.transcript.add("tool", "$ " + cmd.strip().split("\n")[0], status="run",
+                                   detail=cmd.strip().split("\n")[1:4])
+        if not is_safe_command(cmd, self.workspace, self.config_dir):
+            answer = self.ask("command", "Run this command?", cmd.strip().split("\n"))
+            if answer == "no":
+                self.transcript.update(item, status="denied")
+                raise Denied()
+        self.transcript.update(item, status="run")
+        out, code = self.shell(cmd)
+        tail = [line for line in out.strip().split("\n") if line.strip()][-3:]
+        self.transcript.update(item, status="ok" if code == 0 else "err",
+                               detail=tail, note=f"exit {code}" if code else "")
+        text = clip_output(out) if out.strip() else "(no output)"
+        if code:
+            text += f"\n[exit code {code}]"
+        return text, code != 0
+
+    def shell(self, cmd):
+        env = dict(os.environ)
+        env.update({"SDL_VIDEODRIVER": "dummy", "SDL_AUDIODRIVER": "dummy",
+                    "PYTHONUNBUFFERED": "1", "TERM": "dumb", "PAGER": "cat"})
+        for key in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"):
+            env.pop(key, None)
+        sh = "/bin/bash" if os.path.exists("/bin/bash") else "/bin/sh"
+        proc = subprocess.Popen([sh, "-c", cmd], cwd=self.workspace, env=env,
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, start_new_session=True)
+        deadline = time.time() + CMD_TIMEOUT
+        chunks = []
+        while True:
+            try:
+                data, _ = proc.communicate(timeout=0.25)
+                chunks.append(data or b"")
+                break
+            except subprocess.TimeoutExpired:
+                if self.cancel.is_set() or time.time() > deadline:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except OSError:
+                        proc.kill()
+                    data, _ = proc.communicate()
+                    chunks.append(data or b"")
+                    if self.cancel.is_set():
+                        raise Cancelled()
+                    out = b"".join(chunks).decode("utf-8", "replace")
+                    return out + f"\n[stopped: no result after {CMD_TIMEOUT} s]", 124
+        return b"".join(chunks).decode("utf-8", "replace"), proc.returncode
+
+    # ---------------------------------------------------------- editor
+    def editor(self, args):
+        command = args.get("command")
+        path = args.get("path")
+        if command == "view":
+            return self.view(path, args.get("view_range")), False
+        if command == "create":
+            return self.create(path, args.get("file_text")), False
+        if command == "str_replace":
+            return self.str_replace(path, args.get("old_str"), args.get("new_str", "")), False
+        if command == "insert":
+            return self.insert(path, args.get("insert_line"), args.get("insert_text")), False
+        raise ValueError(f"Unknown command {command!r}; use view, create, str_replace "
+                         "or insert.")
+
+    def view(self, path, view_range=None):
+        real = self.resolve(path)
+        item = self.transcript.add("tool", "read " + self.rel(real), status="ok", detail=[])
+        if os.path.isdir(real):
+            lines = []
+            base = real.rstrip(os.sep).count(os.sep)
+            for top, dirs, files in os.walk(real):
+                dirs[:] = sorted(d for d in dirs if not d.startswith(".")
+                                 and d != "__pycache__")
+                if top.count(os.sep) - base >= 1:
+                    dirs[:] = []
+                for f in sorted(files):
+                    if not f.startswith("."):
+                        lines.append(os.path.relpath(os.path.join(top, f), real))
+                if len(lines) > 400:
+                    lines.append("... (more files)")
+                    break
+            self.transcript.update(item, note=f"{len(lines)} files")
+            return f"Files in {real} (2 levels):\n" + "\n".join(lines)
+        if not os.path.exists(real):
+            self.transcript.update(item, status="err", note="not found")
+            raise ValueError(f"{path} does not exist.")
+        with open(real, "rb") as f:
+            data = f.read(4 * 1024 * 1024)
+        if b"\0" in data[:4096]:
+            self.transcript.update(item, note="binary")
+            return f"{path} is a binary file of {os.path.getsize(real)} bytes."
+        lines = data.decode("utf-8", "replace").split("\n")
+        start, end = 1, len(lines)
+        if view_range:
+            try:
+                start = max(1, int(view_range[0]))
+                end = int(view_range[1]) if len(view_range) > 1 else len(lines)
+            except (TypeError, ValueError, IndexError):
+                raise ValueError("view_range must be [start, end] line numbers.") from None
+            if end == -1 or end > len(lines):
+                end = len(lines)
+            if start > len(lines):
+                raise ValueError(f"The file has only {len(lines)} lines.")
+        body = "\n".join(f"{n:6}\t{lines[n - 1]}" for n in range(start, end + 1))
+        note = f"lines {start}-{end}" if view_range else f"{len(lines)} lines"
+        if len(body) > VIEW_LIMIT:
+            body = body[:VIEW_LIMIT] + ("\n... [cut: view a smaller line range with "
+                                        "view_range]")
+            note += ", cut"
+        self.transcript.update(item, note=note)
+        return body
+
+    def _approve_edit(self, real, title, preview):
+        answer = self.ask("edit", title, preview)
+        if answer == "no":
+            raise Denied()
+
+    def create(self, path, text):
+        if not isinstance(text, str):
+            raise ValueError("file_text is required.")
+        real = self.resolve(path, write=True)
+        if os.path.isdir(real):
+            raise ValueError(f"{path} is a folder.")
+        exists = os.path.exists(real)
+        n = text.count("\n") + 1
+        title = (f"Overwrite {self.rel(real)}?" if exists
+                 else f"Create {self.rel(real)}?")
+        preview = [f"{n} lines, {len(text.encode('utf-8'))} bytes"] + \
+            ["+ " + line for line in text.split("\n")[:14]]
+        self._approve_edit(real, title, preview)
+        self.backup(real)
+        os.makedirs(os.path.dirname(real), exist_ok=True)
+        with open(real, "w", encoding="utf-8") as f:
+            f.write(text)
+        self.backed_up.add(real)
+        self.transcript.add("tool", ("wrote " if exists else "created ") + self.rel(real),
+                            status="ok", detail=[], note=f"{n} lines")
+        return f"{'Overwrote' if exists else 'Created'} {path} ({n} lines)."
+
+    def _read_text(self, real, path):
+        if not os.path.isfile(real):
+            raise ValueError(f"{path} does not exist.")
+        with open(real, encoding="utf-8", errors="surrogateescape") as f:
+            return f.read()
+
+    def _write_text(self, real, text):
+        tmp = real + ".pocketcoder-tmp"
+        with open(tmp, "w", encoding="utf-8", errors="surrogateescape") as f:
+            f.write(text)
+        try:
+            shutil.copymode(real, tmp)
+        except OSError:
+            pass
+        os.replace(tmp, real)
+
+    def str_replace(self, path, old, new):
+        if not isinstance(old, str) or old == "":
+            raise ValueError("old_str is required and must not be empty.")
+        if not isinstance(new, str):
+            new = "" if new is None else str(new)
+        real = self.resolve(path, write=True)
+        text = self._read_text(real, path)
+        count = text.count(old)
+        if count == 0:
+            raise ValueError(f"old_str was not found in {path}. Check whitespace and view "
+                             "the lines again.")
+        if count > 1:
+            lines = [str(text[:m].count("\n") + 1) for m in self._find_all(text, old)][:8]
+            raise ValueError(f"old_str occurs {count} times in {path} (lines "
+                             f"{', '.join(lines)}); include more context so it is unique.")
+        at = text.index(old)
+        line_no = text[:at].count("\n") + 1
+        preview = [f"line {line_no}"] + ["- " + s for s in old.split("\n")[:8]] + \
+            ["+ " + s for s in new.split("\n")[:8]]
+        self._approve_edit(real, f"Edit {self.rel(real)}?", preview)
+        self.backup(real)
+        result = text[:at] + new + text[at + len(old):]
+        self._write_text(real, result)
+        removed, added = old.count("\n") + 1, new.count("\n") + 1 if new else 0
+        self.transcript.add("tool", "edited " + self.rel(real), status="ok",
+                            detail=[], note=f"line {line_no}: -{removed} +{added}")
+        lines = result.split("\n")
+        lo = max(0, line_no - 4)
+        hi = min(len(lines), line_no + new.count("\n") + 3)
+        snippet = "\n".join(f"{n + 1:6}\t{lines[n]}" for n in range(lo, hi))
+        return f"Edited {path}. The lines around the change:\n{snippet}"
+
+    @staticmethod
+    def _find_all(text, sub):
+        i = text.find(sub)
+        while i >= 0:
+            yield i
+            i = text.find(sub, i + 1)
+
+    def insert(self, path, line, new):
+        if not isinstance(new, str):
+            raise ValueError("insert_text is required.")
+        real = self.resolve(path, write=True)
+        text = self._read_text(real, path)
+        lines = text.split("\n")
+        try:
+            line = int(line)
+        except (TypeError, ValueError):
+            raise ValueError("insert_line must be a line number (0 = top).") from None
+        if not 0 <= line <= len(lines):
+            raise ValueError(f"insert_line must be between 0 and {len(lines)}.")
+        preview = [f"after line {line}"] + ["+ " + s for s in new.split("\n")[:14]]
+        self._approve_edit(real, f"Insert into {self.rel(real)}?", preview)
+        self.backup(real)
+        result = "\n".join(lines[:line] + new.split("\n") + lines[line:])
+        self._write_text(real, result)
+        self.transcript.add("tool", "edited " + self.rel(real), status="ok", detail=[],
+                            note=f"+{new.count(chr(10)) + 1} after line {line}")
+        return f"Inserted {new.count(chr(10)) + 1} lines after line {line} of {path}."
+
+
+# ---------------------------------------------------------------- agent ------
+class Agent:
+    """The conversation and the tool loop; runs in a worker thread."""
+
+    def __init__(self, api, transcript, workspace, read_root, config_dir,
+                 effort=DEFAULT_EFFORT):
+        self.api = api
+        self.transcript = transcript
+        self.workspace = workspace
+        self.read_root = read_root
+        self.config_dir = config_dir
+        self.effort = effort
+        self.messages = []
+        self.cost = 0.0
+        self.last_input = 0
+        self.running = False
+        self.status = ""
+        self.pending = None               # approval the UI must answer
+        self.auto_edits = False
+        self.auto_commands = False
+        self.cancel = threading.Event()
+        self.thread = None
+        self.optional = {"fallbacks": True, "cache_control": True, "display": True}
+        self.retry_scale = 1.0            # tests set 0 to skip the waits
+        self.tools = Tools(workspace, read_root, config_dir, self.ask, transcript,
+                           self.cancel)
+        self.system = SYSTEM_PROMPT.format(workspace=workspace, read_root=read_root,
+                                           timeout=CMD_TIMEOUT)
+        self.chat_path = os.path.join(config_dir, "chat.json")
+
+    # ---------------------------------------------------------- state
+    def save(self):
+        items, _ = self.transcript.snapshot()
+        data = {"version": 1, "model": MODEL, "messages": self.messages, "items": items,
+                "cost": self.cost, "effort": self.effort, "last_input": self.last_input}
+        try:
+            os.makedirs(self.config_dir, exist_ok=True)
+            tmp = self.chat_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f)
+            os.replace(tmp, self.chat_path)
+        except OSError:
+            pass
+
+    def load(self):
+        try:
+            with open(self.chat_path, encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            return False
+        if data.get("model") != MODEL or not isinstance(data.get("messages"), list):
+            return False
+        self.messages = data["messages"]
+        self.cost = float(data.get("cost") or 0)
+        self.last_input = int(data.get("last_input") or 0)
+        if data.get("effort") in EFFORTS:
+            self.effort = data["effort"]
+        items = [i for i in data.get("items") or [] if isinstance(i, dict)]
+        for i in items:
+            if i.get("status") == "run":
+                i["status"] = "err"
+        self.transcript.load(items)
+        return True
+
+    def new_chat(self):
+        if self.running:
+            return False
+        self.messages = []
+        self.cost = 0.0
+        self.last_input = 0
+        self.auto_edits = self.auto_commands = False
+        self.tools.backed_up.clear()
+        self.transcript.clear()
+        try:
+            os.remove(self.chat_path)
+        except OSError:
+            pass
+        return True
+
+    def inventory(self):
+        """A short list of the games in the workspace, for the first message."""
+        games = []
+        try:
+            for name in sorted(os.listdir(self.workspace)):
+                folder = os.path.join(self.workspace, name)
+                if name.startswith(".") or not os.path.isdir(folder):
+                    continue
+                for f in sorted(os.listdir(folder)):
+                    if f.endswith(".pygame"):
+                        try:
+                            with open(os.path.join(folder, f), "rb") as fh:
+                                n = fh.read().count(b"\n")
+                        except OSError:
+                            n = 0
+                        games.append(f"{name}/{f} ({n} lines)")
+        except OSError:
+            pass
+        return games
+
+    def add_user_text(self, text):
+        """Add the user's words; an unanswered user turn is extended, not doubled."""
+        block = {"type": "text", "text": text}
+        if not self.messages:
+            games = self.inventory()
+            context = ("Games in the workspace: " + ", ".join(games)) if games else \
+                "The workspace has no games yet."
+            self.messages.append({"role": "user", "content": [
+                {"type": "text", "text": f"<context>{context}</context>"}, block]})
+        elif self.messages[-1]["role"] == "user":
+            content = self.messages[-1]["content"]
+            if isinstance(content, str):
+                content = [{"type": "text", "text": content}]
+            self.messages[-1]["content"] = content + [block]
+        else:
+            self.messages.append({"role": "user", "content": [block]})
+
+    # ---------------------------------------------------------- control
+    def submit(self, text):
+        if self.running or not text.strip():
+            return False
+        text = text.strip()
+        self.add_user_text(text)
+        self.transcript.add("user", text)
+        self.cancel.clear()
+        self.running = True
+        self.status = "Thinking"
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+        return True
+
+    def interrupt(self):
+        if not self.running:
+            return
+        self.cancel.set()
+        self.status = "Stopping"
+        req = self.pending
+        if req:
+            req["answer"] = "no"
+            req["event"].set()
+        self.api.cancel()
+
+    def ask(self, kind, title, lines):
+        if self.cancel.is_set():
+            raise Cancelled()
+        if (kind == "edit" and self.auto_edits) or (kind == "command" and self.auto_commands):
+            return "yes"
+        req = {"kind": kind, "title": title, "lines": list(lines), "answer": None,
+               "event": threading.Event()}
+        self.status = "Waiting for you"
+        self.pending = req
+        req["event"].wait()
+        self.pending = None
+        self.status = "Working"
+        if self.cancel.is_set():
+            raise Cancelled()
+        if req["answer"] == "always":
+            if kind == "edit":
+                self.auto_edits = True
+            else:
+                self.auto_commands = True
+            return "yes"
+        return req["answer"] or "no"
+
+    def answer(self, value):
+        req = self.pending
+        if req and not req["event"].is_set():
+            req["answer"] = value
+            req["event"].set()
+
+    # ---------------------------------------------------------- loop
+    def body(self):
+        body = {
+            "model": MODEL,
+            "max_tokens": MAX_TOKENS,
+            "stream": True,
+            "system": self.system,
+            "tools": TOOLS,
+            "messages": self.messages,
+            "thinking": {"type": "adaptive"},
+            "output_config": {"effort": self.effort},
+        }
+        if self.optional["display"]:
+            body["thinking"]["display"] = "summarized"
+        if self.optional["cache_control"]:
+            body["cache_control"] = {"type": "ephemeral"}
+        if self.optional["fallbacks"]:
+            body["fallbacks"] = "default"
+        return body
+
+    def _request(self):
+        """One model call; streamed text and thinking go to the transcript."""
+        shown = {}
+
+        def on_block(index, block):
+            kind = block.get("type")
+            if kind == "text":
+                shown[index] = self.transcript.add("assistant", block.get("text", ""))
+                self.status = "Writing"
+            elif kind == "thinking":
+                shown[index] = self.transcript.add("think", block.get("thinking", ""),
+                                                   done=False)
+                self.status = "Thinking"
+            elif kind == "redacted_thinking":
+                self.status = "Thinking"
+            elif kind == "tool_use":
+                self.status = "Preparing " + {"bash": "a command"}.get(
+                    block.get("name"), "an edit")
+            elif kind == "fallback":
+                to = (block.get("to") or {}).get("model", "another model")
+                self.transcript.add("info", f"Continuing on {to}.")
+
+        def on_delta(index, block, kind, text):
+            item = shown.get(index)
+            if item is None:
+                return
+            if kind in ("text", "thinking"):
+                self.transcript.update(item, append=text)
+            elif kind == "stop" and item.get("kind") == "think":
+                self.transcript.update(item, done=True)
+
+        attempt = 0
+        while True:
+            builder = MessageBuilder(on_block, on_delta)
+            try:
+                return self.api.stream(self.body(), builder), shown
+            except Cancelled:
+                for item in shown.values():
+                    self.transcript.update(item, cut=True)
+                raise
+            except ApiError as e:
+                for item in shown.values():
+                    self.transcript.update(item, cut=True)
+                if e.field and self.optional.get(e.field):
+                    self.optional[e.field] = False      # retry without that extra
+                    shown = {}
+                    continue
+                attempt += 1
+                if not e.retry or attempt > 3 or self.cancel.is_set():
+                    raise
+                self.status = str(e)
+                wait = (e.wait or 2.0 * attempt) * self.retry_scale
+                if self.cancel.wait(min(wait, 30)):
+                    raise Cancelled() from None
+                shown = {}
+
+    def _run(self):
+        try:
+            for _ in range(MAX_STEPS):
+                if self.cancel.is_set():
+                    raise Cancelled()
+                self.status = "Thinking"
+                msg, shown = self._request()
+                usage = msg.get("usage") or {}
+                self.cost += message_cost(usage)
+                self.last_input = sum(usage.get(k) or 0 for k in (
+                    "input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
+                stop = msg.get("stop_reason")
+                content = history_content(msg.get("content") or [])
+                if stop == "refusal":
+                    for item in shown.values():
+                        self.transcript.update(item, cut=True)
+                    self.transcript.add("error", "Claude declined to continue with this "
+                                        "request. Try asking in a different way.")
+                    self.drop_unanswered()
+                    break
+                if not content:
+                    break
+                self.messages.append({"role": "assistant", "content": content})
+                uses = [b for b in content if b.get("type") == "tool_use"]
+                if stop == "pause_turn":
+                    continue
+                if not uses:
+                    if stop == "max_tokens":
+                        self.transcript.add("info", "The answer hit the length limit.")
+                    break
+                if stop == "max_tokens":
+                    results = [self.result(b, "Your output was cut off by max_tokens "
+                                              "before this call was complete. Retry with a "
+                                              "smaller edit.", True) for b in uses]
+                    self.messages.append({"role": "user", "content": results})
+                    continue
+                results, stopped = [], False
+                for b in uses:
+                    if stopped or self.cancel.is_set():
+                        results.append(self.result(b, "Not run: the user stopped this turn.",
+                                                   True))
+                        continue
+                    self.status = "Working"
+                    text, is_error, denied = self.tools.run(b)
+                    results.append(self.result(b, text, is_error))
+                    stopped = denied
+                self.messages.append({"role": "user", "content": results})
+                if self.cancel.is_set():
+                    raise Cancelled()
+                if stopped:
+                    self.transcript.add("info", "Stopped. Tell Claude what to do instead.")
+                    break
+            else:
+                self.transcript.add("info", f"Paused after {MAX_STEPS} steps. Send "
+                                    "\"continue\" to keep going.")
+        except Cancelled:
+            self.transcript.add("info", "Stopped.")
+        except ApiError as e:
+            self.transcript.add("error", str(e))
+            if e.status == 400 and not e.billing:
+                self.transcript.add("info", "If this keeps happening, start a new chat "
+                                    "from the menu.")
+        except Exception as e:                       # never leave the UI stuck
+            self.transcript.add("error", f"Something went wrong ({type(e).__name__}: {e}).")
+            log(self.config_dir, traceback.format_exc())
+        finally:
+            self.pending = None
+            self.running = False
+            self.status = ""
+            self.save()
+
+    @staticmethod
+    def result(block, text, is_error):
+        r = {"type": "tool_result", "tool_use_id": block.get("id"), "content": text}
+        if is_error:
+            r["is_error"] = True
+        return r
+
+    def drop_unanswered(self):
+        """After a refusal, forget the text the user just sent (it was never answered)."""
+        if not self.messages or self.messages[-1]["role"] != "user":
+            return
+        content = self.messages[-1]["content"]
+        if isinstance(content, list) and any(b.get("type") == "tool_result" for b in content):
+            kept = [b for b in content if b.get("type") == "tool_result"]
+            self.messages[-1]["content"] = kept
+        else:
+            self.messages.pop()
+
+
+def log(config_dir, text):
+    try:
+        os.makedirs(config_dir, exist_ok=True)
+        with open(os.path.join(config_dir, "pocketcoder.log"), "a", encoding="utf-8") as f:
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + text + "\n")
+    except OSError:
+        pass
+
+
+def read_key(config_dir):
+    key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
+    if key:
+        return key
+    for name in ("api_key", "api_key.txt"):
+        try:
+            with open(os.path.join(config_dir, name), encoding="utf-8") as f:
+                key = f.read().strip()
+        except OSError:
+            continue
+        if key:
+            return key
+    return ""
+
+
+# ---------------------------------------------------------------- input ------
+JOY_BUTTONS = {3: "a", 4: "b", 5: "y", 6: "x", 7: "l1", 8: "r1",
+               9: "select", 10: "start", 11: "menu", 13: "l2", 14: "r2"}
+KEYS = {
+    pygame.K_LEFT: "left", pygame.K_RIGHT: "right", pygame.K_UP: "up", pygame.K_DOWN: "down",
+    pygame.K_SPACE: "a", pygame.K_z: "a", pygame.K_x: "b", pygame.K_c: "x", pygame.K_v: "y",
+    pygame.K_RETURN: "start", pygame.K_ESCAPE: "select", pygame.K_BACKSPACE: "select",
+    pygame.K_q: "l1", pygame.K_e: "r1",
+}
+TEXT_KEYS = {          # while typing on a desktop keyboard
+    pygame.K_LEFT: "left", pygame.K_RIGHT: "right", pygame.K_UP: "up", pygame.K_DOWN: "down",
+    pygame.K_RETURN: "start", pygame.K_ESCAPE: "select", pygame.K_BACKSPACE: "b",
+    pygame.K_PAGEUP: "l1", pygame.K_PAGEDOWN: "r1",
+}
+REPEAT_DELAY, REPEAT_RATE = 0.32, 0.07
+
+
+class Input:
+    REPEATS = ("up", "down", "left", "right", "b", "l1", "r1")
+
+    def __init__(self):
+        self.held = set()
+        self.pressed = set()
+        self.typed = ""
+        self.quit = False
+        self.joys = {}
+        self.repeat_at = {}
+        self.text_mode = False
+        pygame.joystick.init()
+        for i in range(pygame.joystick.get_count()):
+            self._open(i)
+
+    def _open(self, index):
+        try:
+            j = pygame.joystick.Joystick(index)
+            self.joys[j.get_instance_id()] = j
+        except pygame.error:
+            pass
+
+    def _set(self, name, on):
+        if on:
+            if name not in self.held:
+                self.pressed.add(name)
+                self.repeat_at[name] = time.time() + REPEAT_DELAY
+            self.held.add(name)
+        else:
+            self.held.discard(name)
+            self.repeat_at.pop(name, None)
+
+    def poll(self):
+        self.pressed.clear()
+        self.typed = ""
+        for e in pygame.event.get():
+            t = e.type
+            if t == pygame.QUIT:
+                self.quit = True
+            elif t in (pygame.KEYDOWN, pygame.KEYUP):
+                if t == pygame.KEYDOWN and e.key == pygame.K_F4 and e.mod & pygame.KMOD_ALT:
+                    self.quit = True
+                if self.joys:          # Knulli mirrors the pad as keys; read the pad
+                    continue
+                table = TEXT_KEYS if self.text_mode else KEYS
+                name = table.get(e.key)
+                if name:
+                    self._set(name, t == pygame.KEYDOWN)
+                elif self.text_mode and t == pygame.KEYDOWN:
+                    ch = getattr(e, "unicode", "")
+                    if ch and ch.isprintable():
+                        self.typed += ch
+            elif t in (pygame.JOYBUTTONDOWN, pygame.JOYBUTTONUP):
+                name = JOY_BUTTONS.get(e.button)
+                if name:
+                    self._set(name, t == pygame.JOYBUTTONDOWN)
+            elif t == pygame.JOYHATMOTION:
+                x, y = e.value
+                self._set("left", x < 0)
+                self._set("right", x > 0)
+                self._set("up", y > 0)
+                self._set("down", y < 0)
+            elif t == pygame.JOYAXISMOTION:
+                if e.axis == 1:
+                    self._set("up", e.value < -0.6)
+                    self._set("down", e.value > 0.6)
+                elif e.axis == 0:
+                    self._set("left", e.value < -0.6)
+                    self._set("right", e.value > 0.6)
+            elif t == pygame.JOYDEVICEADDED:
+                self._open(e.device_index)
+            elif t == pygame.JOYDEVICEREMOVED:
+                self.joys.pop(e.instance_id, None)
+        now = time.time()
+        for name in self.REPEATS:
+            at = self.repeat_at.get(name)
+            if name in self.held and at is not None and now >= at:
+                self.pressed.add(name)
+                self.repeat_at[name] = now + REPEAT_RATE
+
+    def hit(self, *names):
+        return any(n in self.pressed for n in names)
+
+    def down(self, *names):
+        return any(n in self.held for n in names)
+
+    def quit_combo(self):
+        return ((self.down("select", "menu") and self.hit("start"))
+                or (self.down("start") and self.hit("select", "menu")))
+
+
+# ---------------------------------------------------------------- keyboard ---
+LETTERS = [
+    [(c, 1) for c in "1234567890"],
+    [(c, 1) for c in "qwertyuiop"],
+    [(c, 1) for c in "asdfghjkl'"],
+    [(c, 1) for c in "zxcvbnm,.?"],
+    [("SHIFT", 1.5), ("#+=", 1.5), ("SPACE", 4), ("DEL", 1.5), ("SEND", 1.5)],
+]
+SYMBOLS = [
+    [(c, 1) for c in "!@#$%^&*()"],
+    [(c, 1) for c in "-_=+[]{}<>"],
+    [(c, 1) for c in "/\\|:;\"`~'"] + [("...", 1)],
+    [(c, 1) for c in ",.?"] + [("py", 1.4), ("()", 1.4), ("_", 1.2), ("->", 1.4),
+                               ("==", 1.6)],
+    [("SHIFT", 1.5), ("abc", 1.5), ("SPACE", 4), ("DEL", 1.5), ("SEND", 1.5)],
+]
+KB_X, KB_Y, KB_W, KB_KH, KB_GAP = 16, 196, 608, 42, 5
+
+
+class Keyboard:
+    """An on-screen keyboard; up/down moves to the nearest key in the next row."""
+
+    def __init__(self):
+        self.symbols = False
+        self.shift = False
+        self.row = 1
+        self.col = 0
+
+    @property
+    def layout(self):
+        return SYMBOLS if self.symbols else LETTERS
+
+    def rects(self):
+        out = []
+        for r, row in enumerate(self.layout):
+            units = sum(u for _, u in row)
+            unit = (KB_W - KB_GAP * (len(row) - 1)) / units
+            x = KB_X
+            line = []
+            for label, u in row:
+                w = unit * u
+                line.append(pygame.Rect(round(x), KB_Y + r * (KB_KH + KB_GAP),
+                                        round(w), KB_KH))
+                x += w + KB_GAP
+            out.append(line)
+        return out
+
+    def key(self):
+        row = self.layout[self.row]
+        return row[min(self.col, len(row) - 1)][0]
+
+    def label(self, key):
+        if len(key) == 1 and key.isalpha() and self.shift:
+            return key.upper()
+        return key
+
+    def move(self, dx, dy):
+        rects = self.rects()
+        if dx:
+            self.col = clamp(self.col + dx, 0, len(rects[self.row]) - 1)
+        if dy:
+            new = clamp(self.row + dy, 0, len(rects) - 1)
+            if new != self.row:
+                cx = rects[self.row][min(self.col, len(rects[self.row]) - 1)].centerx
+                self.col = min(range(len(rects[new])),
+                               key=lambda i: abs(rects[new][i].centerx - cx))
+                self.row = new
+
+    def press(self):
+        """What the highlighted key does: a character, or an action name."""
+        key = self.key()
+        if key == "SHIFT":
+            self.shift = not self.shift
+            return None
+        if key in ("#+=", "abc"):
+            self.symbols = not self.symbols
+            self.col = min(self.col, len(self.layout[self.row]) - 1)
+            return None
+        if key == "SPACE":
+            return " "
+        if key in ("DEL", "SEND"):
+            return key
+        ch = self.label(key)
+        if self.shift and len(key) == 1 and key.isalpha():
+            self.shift = False
+        return ch
+
+
+# ---------------------------------------------------------------- sounds -----
+class Sounds:
+    def __init__(self, enabled=True):
+        self.enabled = enabled
+        self.sounds = {}
+        if not enabled:
+            return
+        try:
+            if not pygame.mixer.get_init():
+                pygame.mixer.init(22050, -16, 1, 512)
+            rate, size, channels = pygame.mixer.get_init()
+            if size != -16:
+                self.enabled = False
+                return
+        except pygame.error:
+            self.enabled = False
+            return
+        self._add("move", [(660, 660, 0.02)], 0.05, rate, channels)
+        self._add("ok", [(660, 660, 0.04), (990, 990, 0.06)], 0.09, rate, channels)
+        self._add("back", [(420, 300, 0.05)], 0.09, rate, channels)
+        self._add("ask", [(523, 523, 0.06), (784, 784, 0.10)], 0.12, rate, channels)
+        self._add("done", [(659, 659, 0.06), (880, 880, 0.12)], 0.10, rate, channels)
+        self._add("error", [(220, 160, 0.2)], 0.14, rate, channels)
+
+    def _add(self, name, parts, vol, rate, channels):
+        import array
+        buf = array.array("h")
+        for f0, f1, dur in parts:
+            n = max(1, int(rate * dur))
+            phase = 0.0
+            for i in range(n):
+                t = i / n
+                phase += (f0 + (f1 - f0) * t) / rate
+                v = 4.0 * abs(phase % 1.0 - 0.5) - 1.0
+                env = min(1.0, i / (rate * 0.004)) * (1.0 - t) ** 1.6
+                buf.extend([int(v * env * vol * 32767)] * channels)
+        try:
+            self.sounds[name] = pygame.mixer.Sound(buffer=buf.tobytes())
+        except pygame.error:
+            self.enabled = False
+
+    def play(self, name):
+        if self.enabled and name in self.sounds:
+            self.sounds[name].play()
+
+
+# ---------------------------------------------------------------- app --------
+TOP_H = 36
+FOOT_H = 30
+STATUS_H = 24
+ROW = 19
+CHAT_TOP = TOP_H + 6
+CHAT_BOTTOM = H - FOOT_H - STATUS_H - 2
+CHAT_X = 14
+CHAT_W = W - 2 * CHAT_X - 8
+MAX_DRAFT = 1500
+
+QUICK = [
+    "What can you do here?",
+    "Which games are installed, and what does each do?",
+    "Read the newest log and explain the last crash.",
+    "Find and fix bugs in {game}.",
+    "Make {game} a little harder.",
+    "Add a high score table to {game}.",
+    "Make a new small game for this handheld.",
+    "Continue.",
+    "Yes, go ahead.",
+    "Undo your last change.",
+]
+
+DEMO_ITEMS = [
+    ("user", "Make Neon Bricks a little harder", {}),
+    ("think", "The user wants more challenge. I'll look at how ball speed and level "
+              "layout are set up first.", {"done": True}),
+    ("tool", "$ grep -n \"SPEED\" neonbricks/neonbricks.pygame",
+     {"status": "ok", "detail": ["41:BALL_SPEED = 5.2", "42:SPEED_UP = 0.04"]}),
+    ("tool", "read neonbricks/neonbricks.pygame", {"status": "ok", "note": "lines 30-80"}),
+    ("assistant", "The ball starts at **5.2** px per frame and speeds up 4% per paddle "
+                  "hit. I'll raise the start speed a little and make bricks in later "
+                  "levels take one extra hit:\n- `BALL_SPEED` 5.2 -> 5.8\n- multi-hit "
+                  "bricks from level 3 instead of 5", {}),
+    ("tool", "edited neonbricks/neonbricks.pygame", {"status": "ok",
+                                                     "note": "line 41: -1 +1"}),
+    ("tool", "$ python3 -m py_compile neonbricks/neonbricks.pygame",
+     {"status": "ok", "detail": []}),
+    ("assistant", "Done. The ball is about 10% faster and tough bricks show up from "
+                  "level 3. Want me to tune the power-ups too?", {}),
+]
+
+
+class App:
+    def __init__(self, screen, headless=False, workspace=DEFAULT_WORKSPACE,
+                 read_root=DEFAULT_READ_ROOT, config_dir=DEFAULT_CONFIG, api_url=API_URL):
+        self.screen = screen
+        self.headless = headless
+        self.workspace = os.path.abspath(workspace)
+        self.read_root = os.path.abspath(read_root)
+        self.config_dir = os.path.abspath(config_dir)
+        self.api_url = api_url
+        self.input = Input()
+        self.snd = Sounds(not headless)
+        self.kb = Keyboard()
+        self.fonts = {}
+        self.texts = {}
+        self.rows_cache = {}
+        self.bg = None
+        self.running = True
+        self.transcript = Transcript()
+        self.key = read_key(self.config_dir)
+        self.agent = None
+        self.state = "setup"
+        self.draft = ""
+        self.quick = 0
+        self.scroll = 0                    # rows up from the newest line
+        self.menu_sel = 0
+        self.toast = None
+        self.was_running = False
+        self.was_pending = False
+        self.games = []
+        self.start_agent()
+
+    def start_agent(self):
+        self.key = read_key(self.config_dir)
+        if not self.key:
+            self.state = "setup"
+            return False
+        self.agent = Agent(Api(self.key, self.api_url), self.transcript, self.workspace,
+                           self.read_root, self.config_dir)
+        self.agent.load()
+        self.games = [g.split("/")[0] for g in self.agent.inventory()]
+        self.state = "chat"
+        return True
+
+    # ---------------------------------------------------------- drawing basics
+    def font(self, size, bold=False, mono=False):
+        key = (size, bold, mono)
+        if key not in self.fonts:
+            name = ("DejaVuSansMono.ttf" if mono else
+                    "DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf")
+            dirs = [os.environ.get("POCKETCODER_FONT_DIR", ""), "/usr/share/fonts/dejavu",
+                    "/usr/share/fonts/truetype/dejavu"]
+            path = next((os.path.join(d, name) for d in dirs
+                         if d and os.path.exists(os.path.join(d, name))), None)
+            try:
+                f = (pygame.font.Font(path, size) if path
+                     else pygame.font.Font(None, int(size * 1.3)))
+            except (OSError, pygame.error):
+                f = pygame.font.Font(None, int(size * 1.3))
+            if not path and bold:
+                f.set_bold(True)
+            self.fonts[key] = f
+        return self.fonts[key]
+
+    def text(self, s, size, color, pos, anchor="topleft", bold=False, mono=False):
+        key = (s, size, color, bold, mono)
+        surf = self.texts.get(key)
+        if surf is None:
+            if len(self.texts) > 1500:
+                self.texts.clear()
+            surf = self.font(size, bold, mono).render(str(s), True, color)
+            self.texts[key] = surf
+        rect = surf.get_rect(**{anchor: pos})
+        self.screen.blit(surf, rect)
+        return rect
+
+    def make_background(self):
+        bg = pygame.Surface((W, H))
+        for y in range(H):
+            t = y / (H - 1)
+            pygame.draw.line(bg, tuple(int(C_BG1[i] + (C_BG2[i] - C_BG1[i]) * t)
+                                       for i in range(3)), (0, y), (W, y))
+        glow = pygame.Surface((W, H), pygame.SRCALPHA)
+        for (cx, cy), radius, color, steps in (((W - 30, 0), 300, C_CLAY, 24),
+                                                ((20, H + 40), 260, C_ACCENT, 20)):
+            for n in range(steps):
+                pygame.draw.circle(glow, color + (2,), (cx, cy), int(radius * (1 - n / steps)))
+        bg.blit(glow, (0, 0))
+        return bg
+
+    def glyph_width(self, key):
+        return 18 if key in ("A", "B", "X", "Y") else self.font(10, True).size(key)[0] + 12
+
+    def glyph(self, key, x, cy):
+        w = self.glyph_width(key)
+        if key in ("A", "B", "X", "Y"):
+            pygame.draw.circle(self.screen, C_KEY, (x + 9, cy), 9)
+            self.text(key, 11, C_INK, (x + 9, cy + 1), "center", bold=True)
+        else:
+            rect = pygame.Rect(x, cy - 9, w, 18)
+            pygame.draw.rect(self.screen, C_KEY, rect, border_radius=9)
+            self.text(key, 10, C_INK, rect.center, "center", bold=True)
+        return w
+
+    def hints(self, hints, x, cy, right=W - 12):
+        for key, label in hints:
+            w = self.glyph_width(key) + 5 + self.font(12).size(label)[0]
+            if x + w > right:
+                break
+            x += self.glyph(key, x, cy) + 5
+            x = self.text(label, 12, C_DIM, (x, cy), "midleft").right + 14
+        return x
+
+    def footer(self, hints):
+        pygame.draw.rect(self.screen, C_BAR, (0, H - FOOT_H, W, FOOT_H))
+        pygame.draw.line(self.screen, C_LINE, (0, H - FOOT_H), (W, H - FOOT_H))
+        self.hints(hints, 12, H - FOOT_H // 2)
+
+    def logo(self, x, y):
+        """A speech bubble with a cursor: the app mark, 20x20."""
+        s = self.screen
+        pygame.draw.rect(s, C_CLAY, (x, y, 20, 16), border_radius=5)
+        pygame.draw.polygon(s, C_CLAY, [(x + 4, y + 14), (x + 4, y + 20), (x + 10, y + 14)])
+        pygame.draw.polygon(s, C_INK, [(x + 4, y + 4), (x + 8, y + 8), (x + 4, y + 12)])
+        pygame.draw.rect(s, C_INK, (x + 10, y + 10, 6, 2))
+
+    def chrome(self, crumb=""):
+        s = self.screen
+        if self.bg is None:
+            self.bg = self.make_background()
+        s.blit(self.bg, (0, 0))
+        pygame.draw.rect(s, C_BAR, (0, 0, W, TOP_H))
+        pygame.draw.line(s, C_LINE, (0, TOP_H), (W, TOP_H))
+        self.logo(12, 8)
+        x = self.text("POCKET CODER", 15, C_TEXT, (40, TOP_H // 2), "midleft", bold=True).right
+        edge = W - 12
+        if self.agent:
+            pill = f"{self.agent.effort}  ·  {human_cost(self.agent.cost)}"
+            w = self.font(12, True).size(pill)[0] + 22
+            rect = pygame.Rect(edge - w, TOP_H // 2 - 11, w, 22)
+            pygame.draw.rect(s, C_PANEL, rect, border_radius=11)
+            pygame.draw.rect(s, C_LINE, rect, 1, border_radius=11)
+            self.text(pill, 12, C_TEXT2, rect.center, "center", bold=True)
+            edge = rect.x - 10
+            flags = [f for f, on in (("edits", self.agent.auto_edits),
+                                     ("commands", self.agent.auto_commands)) if on]
+            if flags:
+                edge = self.text("auto: " + "+".join(flags), 11, C_GOLD,
+                                 (edge, TOP_H // 2), "midright").x - 10
+        if crumb:
+            x = self.text("/", 15, C_DIM2, (x + 10, TOP_H // 2), "midleft").right
+            self.text(ellipsize(self.font(14, True), crumb, max(30, edge - x - 16)), 14,
+                      C_ACCENT, (x + 10, TOP_H // 2), "midleft", bold=True)
+
+    def toast_draw(self):
+        if not self.toast:
+            return
+        msg, until = self.toast
+        if time.time() > until:
+            self.toast = None
+            return
+        f = self.font(13)
+        w = f.size(msg)[0] + 36
+        rect = pygame.Rect((W - w) // 2, H - FOOT_H - STATUS_H - 44, w, 34)
+        pygame.draw.rect(self.screen, C_PANEL2, rect, border_radius=10)
+        pygame.draw.rect(self.screen, C_ACCENT2, rect, 1, border_radius=10)
+        self.text(msg, 13, C_TEXT, rect.center, "center")
+
+    def say(self, msg, sound="error"):
+        self.toast = (msg, time.time() + 3.5)
+        self.snd.play(sound)
+
+    # ---------------------------------------------------------- transcript rows
+    def item_rows(self, item):
+        """(text, style) rows for one transcript item; cached per version."""
+        key = (item["id"], item.get("ver", 0))
+        rows = self.rows_cache.get(key)
+        if rows is not None:
+            return rows
+        kind = item["kind"]
+        text = item.get("text", "")
+        rows = []
+        body = self.font(15)
+        mono = self.font(13, mono=True)
+        if kind == "user":
+            for line in wrap(body, text, CHAT_W - 24):
+                rows.append((line, "user"))
+        elif kind == "assistant":
+            rows = self.markdown_rows(text)
+            if item.get("cut"):
+                rows.append(("(cut off)", "dim"))
+        elif kind == "think":
+            t = " ".join(text.split())
+            if not t:
+                t = "Thinking..."
+            elif not item.get("done") and not item.get("cut"):
+                t = "..." + t[-160:] if len(t) > 160 else t
+            rows.append((ellipsize(self.font(13), "* " + t, CHAT_W - 10), "think"))
+        elif kind == "tool":
+            status = item.get("status", "ok")
+            note = item.get("note", "")
+            title = item.get("text", "")
+            tag = {"ok": "", "err": "  failed", "denied": "  declined", "run": "  ..."}[
+                status if status in ("ok", "err", "denied", "run") else "ok"]
+            room = CHAT_W - 24 - (self.font(12).size(note)[0] + 12 if note else 0)
+            rows.append((ellipsize(mono, title, room) + tag,
+                         "tool_" + (status if status in ("err", "denied") else "ok"), note))
+            for line in item.get("detail") or []:
+                rows.append((ellipsize(mono, "  " + line, CHAT_W - 30), "tool_detail"))
+        elif kind == "error":
+            for line in wrap(body, text, CHAT_W - 24):
+                rows.append((line, "err"))
+        else:
+            for line in wrap(self.font(13), text, CHAT_W - 24):
+                rows.append((line, "dim"))
+        if len(self.rows_cache) > 600:
+            self.rows_cache.clear()
+        self.rows_cache[key] = rows
+        return rows
+
+    def markdown_rows(self, text):
+        body = self.font(15)
+        bold = self.font(15, True)
+        mono = self.font(13, mono=True)
+        rows = []
+        code = False
+        for raw in text.split("\n"):
+            s = raw.rstrip()
+            if s.lstrip().startswith("```"):
+                code = not code
+                continue
+            if code:
+                for line in wrap(mono, s.replace("\t", "    ") or " ", CHAT_W - 34):
+                    rows.append((line, "code"))
+                continue
+            s = s.replace("**", "").replace("`", "").replace("__", "")
+            stripped = s.lstrip()
+            if stripped.startswith("#"):
+                for line in wrap(bold, stripped.lstrip("#").strip(), CHAT_W - 10):
+                    rows.append((line, "bold"))
+                continue
+            indent = ""
+            if stripped[:2] in ("- ", "* ", "+ "):
+                s = "• " + stripped[2:]
+                indent = "   "
+            first = True
+            for line in wrap(body, s, CHAT_W - 10 - (body.size(indent)[0] if indent else 0)):
+                rows.append(((indent if not first else "") + line, "body"))
+                first = False
+        while rows and not rows[-1][0].strip():
+            rows.pop()
+        return rows
+
+    def all_rows(self):
+        items, _ = self.transcript.snapshot()
+        rows = []
+        prev = None
+        for item in items:
+            kind = item["kind"]
+            tight = kind == "tool" and prev == "tool"
+            if rows and not tight:
+                rows.append(("", "gap"))
+            rows.extend(self.item_rows(item))
+            prev = kind
+        return rows
+
+    def visible_rows(self):
+        return (CHAT_BOTTOM - CHAT_TOP) // ROW
+
+    def draw_rows(self, rows):
+        s = self.screen
+        n = self.visible_rows()
+        self.scroll = clamp(self.scroll, 0, max(0, len(rows) - n))
+        end = len(rows) - self.scroll
+        start = max(0, end - n)
+        y = CHAT_TOP
+        for row in rows[start:end]:
+            text, style = row[0], row[1]
+            x = CHAT_X
+            if style == "user":
+                pygame.draw.rect(s, C_USER, (CHAT_X, y, CHAT_W, ROW))
+                pygame.draw.rect(s, C_ACCENT, (CHAT_X, y, 3, ROW))
+                self.text(text, 15, C_TEXT, (x + 14, y + ROW // 2), "midleft")
+            elif style == "body":
+                self.text(text, 15, C_TEXT2, (x + 4, y + ROW // 2), "midleft")
+            elif style == "bold":
+                self.text(text, 15, C_TEXT, (x + 4, y + ROW // 2), "midleft", bold=True)
+            elif style == "code":
+                pygame.draw.rect(s, C_PANEL, (CHAT_X + 4, y, CHAT_W - 8, ROW))
+                self.text(text, 13, C_GOLD, (x + 14, y + ROW // 2), "midleft", mono=True)
+            elif style == "think":
+                self.text(text, 13, C_DIM2, (x + 4, y + ROW // 2), "midleft")
+            elif style.startswith("tool_") and style != "tool_detail":
+                color = {"tool_ok": C_ACCENT, "tool_err": C_ERR,
+                         "tool_denied": C_DIM}[style]
+                pygame.draw.circle(s, color, (x + 9, y + ROW // 2), 3)
+                self.text(text, 13, C_TEXT2 if style == "tool_ok" else color,
+                          (x + 18, y + ROW // 2), "midleft", mono=True)
+                if len(row) > 2 and row[2]:
+                    self.text(row[2], 12, C_DIM2, (CHAT_X + CHAT_W - 4, y + ROW // 2),
+                              "midright")
+            elif style == "tool_detail":
+                self.text(text, 13, C_DIM, (x + 18, y + ROW // 2), "midleft", mono=True)
+            elif style == "err":
+                self.text(text, 15, C_ERR, (x + 4, y + ROW // 2), "midleft")
+            elif style == "dim":
+                self.text(text, 13, C_DIM, (x + 4, y + ROW // 2), "midleft")
+            y += ROW
+        # scroll bar
+        if len(rows) > n:
+            track = pygame.Rect(W - 10, CHAT_TOP, 4, CHAT_BOTTOM - CHAT_TOP)
+            pygame.draw.rect(s, C_PANEL, track, border_radius=2)
+            h = max(16, track.h * n // len(rows))
+            top = track.y + (track.h - h) * start // max(1, len(rows) - n)
+            pygame.draw.rect(s, C_DIM2 if self.scroll else C_LINE,
+                             (track.x, top, 4, h), border_radius=2)
+
+    # ---------------------------------------------------------- loop
+    def run(self, frames=0):
+        clock = pygame.time.Clock()
+        n = 0
+        while self.running:
+            if not self.headless:
+                self.input.text_mode = self.state == "compose"
+                self.input.poll()
+                if self.input.quit or self.input.quit_combo():
+                    break
+            try:
+                self.update()
+                self.draw()
+            except Exception as e:
+                log(self.config_dir, "UI error:\n" + traceback.format_exc())
+                self.state = "chat" if self.agent else "setup"
+                self.say(f"Something went wrong ({type(e).__name__})")
+            if not self.headless:
+                pygame.display.flip()
+            n += 1
+            clock.tick(FPS)
+            if frames and n >= frames:
+                break
+        if self.agent:
+            if self.agent.running:
+                self.agent.interrupt()
+                if self.agent.thread:
+                    self.agent.thread.join(3)
+            self.agent.save()
+        return n
+
+    def update(self):
+        a = self.agent
+        if a:
+            if a.pending and not self.was_pending:
+                self.snd.play("ask")
+            if a.pending and self.state == "chat":
+                self.state = "approve"       # from the menu: once it is closed
+            if self.was_running and not a.running:
+                self.snd.play("done")
+                if self.state == "approve":
+                    self.state = "chat"
+            self.was_running = a.running
+            self.was_pending = bool(a.pending)
+            if self.state == "approve" and not a.pending:
+                self.state = "chat"
+        getattr(self, "handle_" + self.state)()
+
+    def draw(self):
+        getattr(self, "draw_" + self.state)()
+        self.toast_draw()
+
+    # ---------------------------------------------------------- chat
+    def handle_chat(self):
+        i = self.input
+        a = self.agent
+        n = self.visible_rows()
+        if i.hit("up"):
+            self.scroll += 2
+        if i.hit("down"):
+            self.scroll = max(0, self.scroll - 2)
+        if i.hit("l1"):
+            self.scroll += n - 2
+        if i.hit("r1"):
+            self.scroll = max(0, self.scroll - (n - 2))
+        if i.hit("x"):
+            self.scroll = 0
+        if i.hit("b") and a.running:
+            a.interrupt()
+            self.snd.play("back")
+        if i.hit("a", "start"):
+            if a.running:
+                self.say("Claude is still working. B stops it.")
+            else:
+                self.open_compose()
+        if i.hit("select", "menu"):
+            self.menu_sel = 0
+            self.state = "menu"
+            self.snd.play("move")
+
+    def open_compose(self):
+        self.games = [g.split("/")[0] for g in self.agent.inventory()]
+        self.state = "compose"
+        self.snd.play("ok")
+
+    def draw_chat(self):
+        self.chrome("Chat")
+        rows = self.all_rows()
+        if not rows:
+            self.draw_empty()
+        else:
+            self.draw_rows(rows)
+        self.draw_status()
+        if self.agent.running:
+            self.footer([("B", "stop"), ("L1", "page up"), ("R1", "page down"),
+                         ("X", "newest"), ("SELECT", "menu")])
+        else:
+            self.footer([("A", "write"), ("L1", "page up"), ("R1", "page down"),
+                         ("X", "newest"), ("SELECT", "menu")])
+
+    def draw_empty(self):
+        cx = W // 2
+        self.text("What should we build?", 22, C_TEXT, (cx, 120), "center", bold=True)
+        lines = ["Ask Claude to explain, fix or change the games",
+                 f"in {self.workspace}, or to make a new one.",
+                 "You approve every change before it happens."]
+        for n, line in enumerate(lines):
+            self.text(line, 14, C_DIM, (cx, 160 + n * 22), "center")
+        rect = pygame.Rect(cx - 150, 250, 300, 44)
+        pygame.draw.rect(self.screen, C_SEL, rect, border_radius=12)
+        pygame.draw.rect(self.screen, C_ACCENT, rect, 2, border_radius=12)
+        self.glyph("A", rect.x + 70, rect.centery)
+        self.text("write a message", 15, C_TEXT, (rect.x + 96, rect.centery), "midleft",
+                  bold=True)
+        if self.games:
+            shown = ", ".join(self.games[:6]) + (" ..." if len(self.games) > 6 else "")
+            self.text(ellipsize(self.font(13), "Games here: " + shown, W - 60), 13,
+                      C_DIM2, (cx, 330), "center")
+
+    def draw_status(self):
+        a = self.agent
+        y = H - FOOT_H - STATUS_H
+        if a.running:
+            cx = CHAT_X + 12
+            for n in range(6):
+                ang = time.time() * 6 + n * 1.05
+                pygame.draw.circle(self.screen, scale_col(C_CLAY, 0.25 + 0.75 * n / 6),
+                                   (cx + int(7 * math.cos(ang)),
+                                    y + STATUS_H // 2 + int(7 * math.sin(ang))), 2)
+            self.text(ellipsize(self.font(13), a.status or "Working", 380), 13, C_CLAY,
+                      (cx + 18, y + STATUS_H // 2), "midleft", bold=True)
+        elif a.last_input:
+            pct = a.last_input / 1_000_000 * 100
+            self.text(f"context {a.last_input // 1000}k tokens ({pct:.0f}%)", 12, C_DIM2,
+                      (CHAT_X + 4, y + STATUS_H // 2), "midleft")
+        if self.scroll:
+            self.text(f"{self.scroll} lines up", 12, C_DIM2, (W - 16, y + STATUS_H // 2),
+                      "midright")
+
+    # ---------------------------------------------------------- compose
+    def quick_prompts(self):
+        out = []
+        for q in QUICK:
+            if "{game}" in q:
+                out.extend(q.format(game=g) for g in self.games)
+            else:
+                out.append(q)
+        return out
+
+    def handle_compose(self):
+        i = self.input
+        kb = self.kb
+        if i.typed:
+            self.draft = (self.draft + i.typed)[:MAX_DRAFT]
+        if i.hit("left"):
+            kb.move(-1, 0)
+            self.snd.play("move")
+        if i.hit("right"):
+            kb.move(1, 0)
+            self.snd.play("move")
+        if i.hit("up"):
+            kb.move(0, -1)
+            self.snd.play("move")
+        if i.hit("down"):
+            kb.move(0, 1)
+            self.snd.play("move")
+        if i.hit("l1", "r1"):
+            prompts = self.quick_prompts()
+            if prompts:
+                self.quick = (self.quick + (1 if i.hit("r1") else -1)) % len(prompts)
+                self.draft = prompts[self.quick]
+                self.snd.play("move")
+        if i.hit("a"):
+            out = kb.press()
+            if out == "DEL":
+                self.draft = self.draft[:-1]
+                self.snd.play("back")
+            elif out == "SEND":
+                self.send()
+                return
+            elif out:
+                self.draft = (self.draft + out)[:MAX_DRAFT]
+                self.snd.play("move")
+        if i.hit("b"):
+            self.draft = self.draft[:-1]
+        if i.hit("x"):
+            self.draft = (self.draft + " ")[:MAX_DRAFT]
+        if i.hit("y"):
+            kb.shift = not kb.shift
+        if i.hit("start"):
+            self.send()
+        elif i.hit("select"):
+            self.state = "chat"
+            self.snd.play("back")
+
+    def send(self):
+        if not self.draft.strip():
+            self.say("Type something first, or pick a quick prompt with L1 / R1.")
+            return
+        if self.agent.submit(self.draft):
+            self.draft = ""
+            self.scroll = 0
+            self.state = "chat"
+            self.snd.play("ok")
+
+    def draw_compose(self):
+        self.chrome("Message")
+        s = self.screen
+        box = pygame.Rect(16, TOP_H + 10, W - 32, 98)
+        pygame.draw.rect(s, C_PANEL, box, border_radius=12)
+        pygame.draw.rect(s, C_ACCENT if self.draft else C_LINE, box, 2 if self.draft else 1,
+                         border_radius=12)
+        f = self.font(15)
+        if self.draft:
+            lines = wrap(f, self.draft, box.w - 28)
+            shown = lines[-4:]
+            for n, line in enumerate(shown):
+                self.text(line, 15, C_TEXT, (box.x + 14, box.y + 10 + n * 20))
+            if int(time.time() * 2) % 2 == 0:
+                cx = box.x + 14 + f.size(shown[-1])[0] + 1
+                pygame.draw.rect(s, C_ACCENT, (cx, box.y + 12 + (len(shown) - 1) * 20, 2, 17))
+        else:
+            self.text("Ask Claude something...", 15, C_DIM2, (box.x + 14, box.y + 10))
+            self.text("L1 / R1: pick a ready-made prompt", 13, C_DIM2,
+                      (box.x + 14, box.y + 34))
+        self.text(f"{len(self.draft)}/{MAX_DRAFT}", 11, C_DIM2, (box.right - 10, box.bottom - 6),
+                  "bottomright")
+        # quick prompt chip
+        prompts = self.quick_prompts()
+        chip = pygame.Rect(16, box.bottom + 10, W - 32, 28)
+        pygame.draw.rect(s, C_PANEL2, chip, border_radius=14)
+        self.glyph("L1", chip.x + 6, chip.centery)
+        r1w = self.glyph_width("R1")
+        self.glyph("R1", chip.right - 6 - r1w, chip.centery)
+        label = prompts[self.quick % len(prompts)] if prompts else ""
+        self.text(ellipsize(self.font(13), label, chip.w - 110), 13, C_TEXT2,
+                  chip.center, "center")
+        # keys
+        kb = self.kb
+        rects = kb.rects()
+        for r, row in enumerate(kb.layout):
+            for c, (key, _) in enumerate(row):
+                rect = rects[r][c]
+                special = key in ("SHIFT", "#+=", "abc", "SPACE", "DEL", "SEND")
+                sel = r == kb.row and c == min(kb.col, len(row) - 1)
+                if sel:
+                    pygame.draw.rect(s, C_ACCENT, rect.inflate(4, 4), border_radius=9)
+                    color = C_INK
+                else:
+                    fill = (C_SEL if key == "SEND" else
+                            scale_col(C_GOLD, 0.35) if key == "SHIFT" and kb.shift else
+                            C_PANEL2 if special else C_PANEL)
+                    pygame.draw.rect(s, fill, rect, border_radius=8)
+                    color = C_DIM if special else C_TEXT2
+                label = kb.label(key)
+                self.text(label, 11 if special else 17, color, rect.center, "center",
+                          bold=True)
+        self.footer([("A", "type"), ("B", "delete"), ("X", "space"), ("Y", "caps"),
+                     ("START", "send"), ("SELECT", "back")])
+
+    # ---------------------------------------------------------- approve
+    def handle_approve(self):
+        i = self.input
+        a = self.agent
+        if not a.pending:
+            self.state = "chat"
+            return
+        if i.hit("a"):
+            a.answer("yes")
+            self.snd.play("ok")
+            self.state = "chat"
+        elif i.hit("y"):
+            a.answer("always")
+            self.snd.play("ok")
+            self.state = "chat"
+        elif i.hit("b"):
+            a.answer("no")
+            self.snd.play("back")
+            self.state = "chat"
+        elif i.hit("select"):
+            a.interrupt()
+            self.state = "chat"
+
+    def draw_approve(self):
+        self.draw_chat()
+        req = self.agent.pending
+        if not req:
+            return
+        s = self.screen
+        shade = pygame.Surface((W, H), pygame.SRCALPHA)
+        shade.fill((3, 4, 10, 190))
+        s.blit(shade, (0, 0))
+        rect = pygame.Rect(22, 46, W - 44, H - 92)
+        pygame.draw.rect(s, C_PANEL, rect, border_radius=14)
+        pygame.draw.rect(s, C_GOLD, rect, 2, border_radius=14)
+        self.text(ellipsize(self.font(18, True), req["title"], rect.w - 36), 18, C_TEXT,
+                  (rect.x + 18, rect.y + 14), bold=True)
+        mono = self.font(13, mono=True)
+        y = rect.y + 48
+        bottom = rect.bottom - 54
+        code = pygame.Rect(rect.x + 12, y - 6, rect.w - 24, bottom - y + 12)
+        pygame.draw.rect(s, C_BG1, code, border_radius=8)
+        lines = []
+        for line in req["lines"]:
+            if req["kind"] == "command":
+                lines.extend(wrap(mono, line, code.w - 20))
+            else:
+                lines.append(ellipsize(mono, line.replace("\t", "    "), code.w - 20))
+        max_lines = (bottom - y) // 17
+        if len(lines) > max_lines:
+            lines = lines[:max_lines - 1] + [f"... {len(lines) - max_lines + 1} more lines"]
+        for line in lines:
+            color = (C_ADD if line.startswith("+ ") else C_DEL if line.startswith("- ")
+                     else C_GOLD if req["kind"] == "command" else C_DIM)
+            self.text(line, 13, color, (code.x + 10, y), mono=True)
+            y += 17
+        always = "allow all edits" if req["kind"] == "edit" else "allow all commands"
+        self.hints([("A", "allow"), ("B", "no"), ("Y", always), ("SELECT", "stop")],
+                   rect.x + 18, rect.bottom - 24, rect.right - 12)
+
+    # ---------------------------------------------------------- menu
+    def menu_items(self):
+        a = self.agent
+        return [
+            ("back", "Back to the chat", ""),
+            ("new", "New chat", "forget this conversation"),
+            ("effort", f"Effort: {a.effort}", "left / right: how hard Claude thinks"),
+            ("edits", f"Allow all edits: {'on' if a.auto_edits else 'off'}",
+             "skip the approval card for file changes"),
+            ("commands", f"Allow all commands: {'on' if a.auto_commands else 'off'}",
+             "skip the approval card for commands"),
+            ("quit", "Quit", "the chat is saved"),
+        ]
+
+    def handle_menu(self):
+        i = self.input
+        a = self.agent
+        items = self.menu_items()
+        if i.hit("up"):
+            self.menu_sel = (self.menu_sel - 1) % len(items)
+            self.snd.play("move")
+        if i.hit("down"):
+            self.menu_sel = (self.menu_sel + 1) % len(items)
+            self.snd.play("move")
+        key = items[self.menu_sel][0]
+        if key == "effort" and i.hit("left", "right"):
+            n = EFFORTS.index(a.effort) + (1 if i.hit("right") else -1)
+            a.effort = EFFORTS[clamp(n, 0, len(EFFORTS) - 1)]
+            self.snd.play("move")
+        if i.hit("b", "select", "menu"):
+            self.state = "chat"
+            self.snd.play("back")
+            return
+        if not i.hit("a"):
+            return
+        if key == "back":
+            self.state = "chat"
+        elif key == "new":
+            if a.new_chat():
+                self.scroll = 0
+                self.rows_cache.clear()
+                self.state = "chat"
+                self.say("New chat", "ok")
+            else:
+                self.say("Stop Claude first (B).")
+        elif key == "effort":
+            n = (EFFORTS.index(a.effort) + 1) % len(EFFORTS)
+            a.effort = EFFORTS[n]
+        elif key == "edits":
+            a.auto_edits = not a.auto_edits
+        elif key == "commands":
+            a.auto_commands = not a.auto_commands
+        elif key == "quit":
+            self.running = False
+        self.snd.play("ok")
+
+    def draw_menu(self):
+        self.draw_chat()
+        s = self.screen
+        shade = pygame.Surface((W, H), pygame.SRCALPHA)
+        shade.fill((3, 4, 10, 170))
+        s.blit(shade, (0, 0))
+        items = self.menu_items()
+        rect = pygame.Rect(110, 70, W - 220, 40 + len(items) * 50)
+        pygame.draw.rect(s, C_PANEL, rect, border_radius=14)
+        pygame.draw.rect(s, C_LINE, rect, 1, border_radius=14)
+        self.text("MENU", 12, C_DIM, (rect.x + 20, rect.y + 14), bold=True)
+        for n, (key, label, sub) in enumerate(items):
+            r = pygame.Rect(rect.x + 10, rect.y + 34 + n * 50, rect.w - 20, 46)
+            if n == self.menu_sel:
+                pygame.draw.rect(s, C_SEL, r, border_radius=10)
+                pygame.draw.rect(s, C_ACCENT, r, 2, border_radius=10)
+            self.text(label, 15, C_TEXT, (r.x + 14, r.y + 6), bold=True)
+            if sub:
+                self.text(sub, 12, C_DIM, (r.x + 14, r.y + 26))
+        self.footer([("A", "choose"), ("B", "back")])
+
+    # ---------------------------------------------------------- setup
+    def handle_setup(self):
+        i = self.input
+        if i.hit("a", "start"):
+            if self.start_agent():
+                self.snd.play("ok")
+            else:
+                self.say("Still no API key found.")
+        if i.hit("select", "b"):
+            self.running = False
+
+    def draw_setup(self):
+        self.chrome("Setup")
+        x = 28
+        self.text("Add your Claude API key", 22, C_TEXT, (x, 60), bold=True)
+        lines = [
+            "Pocket Coder talks to Claude over the Internet and needs",
+            "an API key from platform.claude.com. Put it on the handheld",
+            "over SSH (or copy the file in with the network share):",
+        ]
+        for n, line in enumerate(lines):
+            self.text(line, 14, C_TEXT2, (x, 100 + n * 21))
+        box = pygame.Rect(x - 6, 172, W - 2 * x + 12, 76)
+        pygame.draw.rect(self.screen, C_PANEL, box, border_radius=10)
+        cmds = [f"mkdir -p {self.config_dir}",
+                f"cat > {self.config_dir}/api_key",
+                "(paste the key, Enter, then Ctrl+D)"]
+        for n, line in enumerate(cmds):
+            self.text(ellipsize(self.font(13, mono=True), line, box.w - 24), 13,
+                      C_GOLD if n < 2 else C_DIM, (box.x + 12, box.y + 10 + n * 20), mono=True)
+        more = [
+            "Or, from your computer: ./pocketcoder/deploy.sh --install-key",
+            "with ANTHROPIC_API_KEY set. Wi-Fi must be on to chat.",
+            "",
+            "Usage is billed to that key: the top bar shows what this",
+            "chat has cost so far.",
+        ]
+        for n, line in enumerate(more):
+            self.text(line, 14, C_DIM, (x, 266 + n * 21))
+        self.footer([("A", "check again"), ("SELECT", "quit")])
+
+    # ---------------------------------------------------------- demo
+    def setup_demo(self, screen):
+        if not self.agent:
+            self.agent = Agent(Api("demo", "http://127.0.0.1:9"), self.transcript,
+                               self.workspace, self.read_root, self.config_dir)
+        self.games = ["neonbricks", "romshelf"]
+        self.agent.cost = 0.0734
+        self.agent.last_input = 41250
+        for kind, text, extra in DEMO_ITEMS:
+            self.transcript.add(kind, text, **extra)
+        self.state = screen if screen != "setup" else "setup"
+        if screen == "chat":
+            self.agent.running = True
+            self.agent.status = "Writing"
+        if screen == "compose":
+            self.draft = "Also make the paddle a bit smaller on later lev"
+            self.kb.row, self.kb.col = 2, 4
+        if screen == "approve":
+            self.agent.running = True
+            self.agent.pending = {
+                "kind": "edit", "title": "Edit neonbricks/neonbricks.pygame?",
+                "lines": ["line 41", "- BALL_SPEED = 5.2", "+ BALL_SPEED = 5.8"],
+                "answer": None, "event": threading.Event()}
+        if screen == "menu":
+            self.menu_sel = 2
+
+
+def main(argv):
+    def opt(name, default=None):
+        if name in argv:
+            i = argv.index(name)
+            if i + 1 < len(argv):
+                return argv[i + 1]
+        return default
+
+    if sys.platform.startswith("linux") and "XDG_RUNTIME_DIR" not in os.environ \
+            and os.path.exists("/var/run/pipewire-0"):
+        os.environ["XDG_RUNTIME_DIR"] = "/var/run"
+
+    shot = opt("--screenshot")
+    headless = bool(shot) or "--headless" in argv
+    if headless:                  # no display: Knulli's SDL has no headless video driver
+        pygame.font.init()
+        screen = pygame.Surface((W, H))
+    else:
+        pygame.mixer.pre_init(22050, -16, 1, 512)
+        pygame.init()
+        pygame.display.set_caption("Pocket Coder")
+        if "--windowed" in argv:
+            screen = pygame.display.set_mode((W, H))
+        else:
+            info = pygame.display.Info()
+            flags = pygame.FULLSCREEN
+            if (info.current_w, info.current_h) != (W, H):
+                flags |= pygame.SCALED
+            screen = pygame.display.set_mode((W, H), flags)
+        pygame.mouse.set_visible(False)
+
+    app = App(screen, headless=headless,
+              workspace=opt("--workspace", DEFAULT_WORKSPACE),
+              read_root=opt("--read-root", DEFAULT_READ_ROOT),
+              config_dir=opt("--config", DEFAULT_CONFIG),
+              api_url=opt("--api-url", API_URL))
+    if "--demo" in argv:
+        app.setup_demo(opt("--screen", "chat"))
+    elif shot and opt("--screen"):
+        app.state = opt("--screen")
+
+    if shot:
+        app.draw()
+        pygame.image.save(app.screen, shot)
+        print(f"saved {shot}")
+    else:
+        n = app.run(frames=int(opt("--frames", 0) or 0))
+        if headless:
+            print(f"ran {n} frames, state {app.state}")
+    pygame.quit()
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

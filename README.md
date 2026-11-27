@@ -4,6 +4,7 @@ Small games and tools for the Anbernic RG35XX-2024 running [Knulli](https://knul
 
 - **Neon Bricks** - a neon brick-breaker in pygame.
 - **ROM Shelf** - browse a ROM catalogue on the handheld and install games, box art included.
+- **Pocket Coder** - a coding agent on the handheld, powered by Claude: ask it to explain, fix or change the games here.
 
 ## Neon Bricks
 
@@ -199,6 +200,55 @@ python3 -m unittest discover -s tests -v                      # tests
 ```
 
 `--screen` accepts `home`, `keyboard`, `results`, `detail`, `consoles`, `sources`, `install`, `done` and `error`; `--source` picks `romspedia` (default), `emuland`, `romsgames` or `planetemu`; `--offline` keeps every request off the network. Set `ROMSHELF_FONT_DIR` to a folder with `DejaVuSans.ttf` and `DejaVuSans-Bold.ttf` so desktop screenshots use the device's font. The app writes its cache and log under `--roms`, so a desktop run never touches a real device.
+
+## Pocket Coder
+
+A coding agent that runs on the handheld itself. Ask Claude to explain, fix or change the games in the Pygame folder, or to make a new one. You type with the on-screen keyboard or pick a ready-made prompt ("Make neonbricks a little harder."). The answer streams onto the screen, and nothing changes on the device until you approve it with A.
+
+It's a small agent written for the device, not Claude Code. Claude Code is a terminal app made for a real keyboard, while this one is built around a gamepad and a 640×480 screen. It talks to the [Claude API](https://platform.claude.com) using only Python's standard library, so nothing has to be installed on the device. It needs Wi-Fi and an API key, and usage is billed to that key. The top bar shows what the current chat has cost so far.
+
+### Install
+
+```sh
+export ANTHROPIC_API_KEY=sk-ant-...           # your key, from platform.claude.com
+./pocketcoder/deploy.sh --install-key         # copies the app and the key
+./pocketcoder/deploy.sh                       # later updates: the key stays
+```
+
+The script checks that the device can reach `api.anthropic.com` over verified HTTPS. Without the script, put the key in `/userdata/system/.pocketcoder/api_key` (one line). The app's setup screen shows how.
+
+### Controls
+
+| | handheld | keyboard |
+|---|---|---|
+| write a message | A / Start | Enter |
+| scroll / page | D-pad, L1 / R1 | arrows, Q / E |
+| jump to the newest line | X | C |
+| stop Claude | B | X |
+| menu: new chat, effort, auto-approve | Select | Backspace |
+| quit | Select + Start | Backspace + Enter |
+
+On the keyboard screen, A types the highlighted key, B deletes, X adds a space and Y switches capitals. L1 / R1 pick a ready-made prompt, Start sends, and Select goes back with the draft kept. On the approval card, A allows, B says no (Claude stops and waits for you), and Y allows every edit, or every command, for the rest of the chat.
+
+### What Claude can and can't do
+
+- **Read** files under `/userdata`, with one exception: Pocket Coder's own folder, `/userdata/system/.pocketcoder`, which holds the key.
+- **Write** only inside `/userdata/roms/pygame`. Paths are resolved (including `..` and symlinks) before that check. Every edit asks first. The original file is copied to `/userdata/system/.pocketcoder/backups/<time>/` before the first change in a chat.
+- **Run commands** in the Pygame folder with a 60 second limit. A short list of read-only commands runs without asking: `ls`, `cat`, `grep`, `find`, `head`, `tail`, `wc` and a few more. They must be plain words, with no pipes, redirects, `$`, unquoted globs or paths into the key folder, and a recursive `grep` must stay inside the workspace. Any other command asks first. Commands get no screen (SDL's dummy video and audio drivers), so a game started from a command can't take over the display. The API key is removed from their environment.
+
+The model is Claude Opus 5.5 with adaptive thinking. The menu sets the effort (`low` to `xhigh`, default `medium`). The chat is saved after every turn in `/userdata/system/.pocketcoder/chat.json` and comes back the next time you start the app. "New chat" clears it. Errors go to `pocketcoder.log` in the same folder.
+
+### Develop
+
+```sh
+python3 pocketcoder/pocketcoder.pygame --windowed --workspace /tmp/pc/ws \
+    --read-root /tmp/pc --config /tmp/pc/cfg         # needs ANTHROPIC_API_KEY or cfg/api_key
+python3 pocketcoder/pocketcoder.pygame --demo --screen approve --screenshot approve.png \
+    --config /tmp/pc/cfg                             # render a screen
+python3 -m unittest tests.test_pocketcoder -v        # tests; uses a local fake of the API
+```
+
+`--screen` accepts `chat`, `compose`, `approve`, `menu` and `setup`. On a desktop with no controller, the keyboard types straight into the message box. Set `POCKETCODER_FONT_DIR` to a folder with the DejaVu fonts so screenshots look like they do on the device.
 
 ## Menu images for your ROMs
 

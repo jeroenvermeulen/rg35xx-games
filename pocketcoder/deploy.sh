@@ -1,0 +1,95 @@
+#!/bin/bash
+# Install Pocket Coder on a Knulli / Batocera handheld over SSH, as a game of the
+# "Pygame" system (/userdata/roms/pygame).
+#
+#   ./pocketcoder/deploy.sh                  # installs to root@knulli.local
+#   ./pocketcoder/deploy.sh --install-key    # ...and copies $ANTHROPIC_API_KEY over
+#   KNULLI_HOST=root@192.168.0.192 ./pocketcoder/deploy.sh
+#
+# Uses your SSH key if the device has it; otherwise, if sshpass is installed
+# and SSHPASS is exported, uses the password from SSHPASS; otherwise ssh asks.
+# The API key travels over the SSH connection's stdin, never on a command line.
+set -euo pipefail
+
+HOST="${KNULLI_HOST:-root@knulli.local}"
+NAME=pocketcoder
+DEST="/userdata/roms/pygame/$NAME"
+CONF=/userdata/system/.pocketcoder
+SRC="$(cd "$(dirname "$0")" && pwd)"
+INSTALL_KEY=0
+[[ "${1:-}" == "--install-key" ]] && INSTALL_KEY=1
+
+SSH=(ssh -o LogLevel=ERROR)
+SCP=(scp -q -o LogLevel=ERROR)
+if [[ -n "${SSHPASS:-}" ]] && command -v sshpass >/dev/null; then
+  SSH=(sshpass -e "${SSH[@]}" -o PubkeyAuthentication=no)
+  SCP=(sshpass -e "${SCP[@]}" -o PubkeyAuthentication=no)
+fi
+
+echo "==> Copying Pocket Coder to $HOST:$DEST"
+"${SSH[@]}" "$HOST" "mkdir -p '$DEST' '$CONF'" || { echo "ERROR connecting over SSH"; exit 1; }
+"${SCP[@]}" "$SRC/pocketcoder.pygame" "$HOST:$DEST/" || { echo "ERROR copying using SCP"; exit 1; }
+
+if [[ $INSTALL_KEY == 1 ]]; then
+  if [[ -z "${ANTHROPIC_API_KEY:-}" ]]; then
+    echo "ERROR: --install-key needs ANTHROPIC_API_KEY set in this shell"; exit 1
+  fi
+  echo "==> Installing the API key in $CONF/api_key"
+  printf '%s\n' "$ANTHROPIC_API_KEY" | "${SSH[@]}" "$HOST" \
+    "umask 077; cat > '$CONF/api_key'; chmod 600 '$CONF/api_key' 2>/dev/null || true"
+fi
+
+echo "==> Checking the device, rendering a cover image and registering the app"
+"${SSH[@]}" "$HOST" bash -s <<'REMOTE' || { echo "ERROR setting up the app over SSH"; exit 1; }
+set -e
+SYS=/userdata/roms/pygame
+cd "$SYS/pocketcoder"
+
+# Can Python reach the Claude API over verified HTTPS? (Any HTTP answer is fine.)
+python3 - <<'PY' || true
+import ssl, urllib.request, urllib.error
+try:
+    urllib.request.urlopen("https://api.anthropic.com/v1/messages", timeout=10)
+    print("   api.anthropic.com: reachable")
+except urllib.error.HTTPError:
+    print("   api.anthropic.com: reachable")
+except Exception as e:
+    print(f"   api.anthropic.com: NOT reachable ({e}); check Wi-Fi and the clock")
+PY
+if [ -s /userdata/system/.pocketcoder/api_key ]; then
+  echo "   API key: present"
+else
+  echo "   API key: missing (run deploy.sh --install-key, or see the app's setup screen)"
+fi
+
+SCRATCH=$(mktemp -d)
+python3 pocketcoder.pygame --screenshot cover.png --demo --screen chat \
+  --config "$SCRATCH" >/dev/null 2>&1 || echo "   (cover image failed, continuing)"
+rm -rf "$SCRATCH"
+
+GL="$SYS/gamelist.xml"
+[ -f "$GL" ] || printf '<?xml version="1.0"?>\n<gameList>\n</gameList>\n' > "$GL"
+if ! grep -q "pocketcoder.pygame" "$GL"; then
+  ENTRY='<game>
+  <path>./pocketcoder/pocketcoder.pygame</path>
+  <name>Pocket Coder</name>
+  <desc>A coding agent on the handheld, powered by Claude. Ask it to explain, fix or change the games in the Pygame folder, or to make a new one, with the on-screen keyboard or a ready-made prompt. You approve every file change and command with A. Needs Wi-Fi and a Claude API key in /userdata/system/.pocketcoder/api_key. A writes a message, B stops Claude, Select opens the menu.</desc>
+  <developer>Claude &amp; you</developer>
+  <genre>Utility</genre>
+  <players>1</players>
+  <image>./pocketcoder/cover.png</image>
+</game>'
+  cp "$GL" "$GL.before-pocketcoder"
+  python3 - "$GL" "$ENTRY" <<'PY'
+import sys
+path, entry = sys.argv[1], sys.argv[2]
+s = open(path).read()
+i = s.rfind("</gameList>")
+if i >= 0:
+    open(path, "w").write(s[:i] + entry + "\n" + s[i:])
+PY
+fi
+curl -s -m 5 http://localhost:1234/reloadgames >/dev/null || echo "   (could not ask EmulationStation to reload; use Main Menu > Game Settings > Update Gamelists)"
+REMOTE
+
+echo "==> Done. Find 'Pocket Coder' under Pygame."
