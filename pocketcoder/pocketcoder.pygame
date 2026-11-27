@@ -39,7 +39,12 @@ Controls                     handheld            keyboard
 
 On the keyboard screen: A types the highlighted key, B deletes, X adds a
 space, Y switches capitals, L1 / R1 pick a quick prompt, Start sends and
-Select goes back (the draft is kept).
+Select goes back (the draft is kept). The bar above the keys suggests up to
+three words, the best in the middle: ways to finish the word you're typing,
+or, after a space, a full stop or at the start, a guess at the next word.
+Y (Tab on a desktop keyboard) takes the middle one, or move up past the
+number row and pick one with A; Y switches capitals only when the bar is
+empty. Suggestions learn the words you send and the chat's words.
 
 Command line:
   --windowed            run in a window instead of fullscreen
@@ -54,10 +59,12 @@ Command line:
                         /userdata/system/.pocketcoder)
   --frames N            stop after N frames (headless smoke test)
 """
+import bisect
 import copy
 import json
 import math
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -1307,7 +1314,7 @@ TEXT_KEYS = {          # while typing on a desktop keyboard
     pygame.K_LEFT: "left", pygame.K_RIGHT: "right", pygame.K_UP: "up", pygame.K_DOWN: "down",
     pygame.K_RETURN: "start", pygame.K_ESCAPE: "select", pygame.K_BACKSPACE: "b",
     pygame.K_PAGEUP: "l1", pygame.K_PAGEDOWN: "r1",
-    pygame.K_HOME: "l2", pygame.K_END: "r2",
+    pygame.K_HOME: "l2", pygame.K_END: "r2", pygame.K_TAB: "tab",
 }
 REPEAT_DELAY, REPEAT_RATE = 0.32, 0.07
 
@@ -1419,11 +1426,16 @@ SYMBOLS = [
                                ("==", 1.6)],
     [("SHIFT", 1.5), ("abc", 1.5), ("SPACE", 4), ("DEL", 1.5), ("SEND", 1.5)],
 ]
-KB_X, KB_Y, KB_W, KB_KH, KB_GAP = 16, 196, 608, 42, 5
+KB_X, KB_Y, KB_W, KB_KH, KB_GAP = 16, 206, 608, 40, 5
+BAR_H = 30                      # the word suggestion bar, just above the keys
+BAR_SLOTS = 3
 
 
 class Keyboard:
-    """An on-screen keyboard; up/down moves to the nearest key in the next row."""
+    """An on-screen keyboard; up/down moves to the nearest key in the next row.
+
+    Above the number row is the suggestion bar (row -1): three slots that A
+    picks from, like the keys."""
 
     def __init__(self):
         self.symbols = False
@@ -1434,6 +1446,12 @@ class Keyboard:
     @property
     def layout(self):
         return SYMBOLS if self.symbols else LETTERS
+
+    @staticmethod
+    def bar_rects():
+        w = (KB_W - KB_GAP * (BAR_SLOTS - 1)) / BAR_SLOTS
+        return [pygame.Rect(round(KB_X + n * (w + KB_GAP)), KB_Y - BAR_H - 6, round(w), BAR_H)
+                for n in range(BAR_SLOTS)]
 
     def rects(self):
         out = []
@@ -1451,6 +1469,8 @@ class Keyboard:
         return out
 
     def key(self):
+        if self.row < 0:
+            return "BAR"
         row = self.layout[self.row]
         return row[min(self.col, len(row) - 1)][0]
 
@@ -1460,19 +1480,23 @@ class Keyboard:
         return key
 
     def move(self, dx, dy):
-        rects = self.rects()
+        rows = [self.bar_rects()] + self.rects()       # rows[r + 1] is row r
+        here = rows[self.row + 1]
         if dx:
-            self.col = clamp(self.col + dx, 0, len(rects[self.row]) - 1)
+            self.col = clamp(self.col + dx, 0, len(here) - 1)
         if dy:
-            new = clamp(self.row + dy, 0, len(rects) - 1)
+            new = clamp(self.row + dy, -1, len(rows) - 2)
             if new != self.row:
-                cx = rects[self.row][min(self.col, len(rects[self.row]) - 1)].centerx
-                self.col = min(range(len(rects[new])),
-                               key=lambda i: abs(rects[new][i].centerx - cx))
+                cx = here[min(self.col, len(here) - 1)].centerx
+                there = rows[new + 1]
+                self.col = min(range(len(there)), key=lambda i: abs(there[i].centerx - cx))
                 self.row = new
 
     def press(self):
-        """What the highlighted key does: a character, or an action name."""
+        """What the highlighted key does: a character, an action name, or
+        ("pick", slot) for a slot of the suggestion bar."""
+        if self.row < 0:
+            return ("pick", clamp(self.col, 0, BAR_SLOTS - 1))
         key = self.key()
         if key == "SHIFT":
             self.shift = not self.shift
@@ -1489,6 +1513,373 @@ class Keyboard:
         if self.shift and len(key) == 1 and key.isalpha():
             self.shift = False
         return ch
+
+
+# ---------------------------------------------------------------- suggestions
+# Common English, roughly most frequent first, then words this app's chats use.
+COMMON_WORDS = """
+the be to of and a in that have I it for not on with he as you do at this but his by
+from they we say her she or an will my one all would there their what so up out if
+about who get which go me when make can like time no just him know take people into
+year your good some could them see other than then now look only come its over think
+also back after use two how our work first well way even new want because any these
+give day most us is are was were been has had did does doing said made got went
+please thanks thank yes okay ok sure why where here very much more many still should
+need try tell ask show find help keep let put mean call feel seem turn start stop run
+leave move play change add remove fix check explain read write open close save load
+again same different each every both few last next long little big small great high
+low old right left wrong best better worse less least own part place case point thing
+things something nothing anything everything someone way ways while before since until
+through between under above around without within during against such only never
+always often sometimes maybe perhaps really quite almost already enough instead
+actually probably exactly simply just yet once twice far near off down away together
+I'm I'll I've I'd don't doesn't didn't can't won't isn't aren't wasn't it's that's
+there's what's let's you're they're we're
+problem question answer idea reason example result number name word line lines page
+list part side end top bottom middle start state type kind version size speed color
+colour sound music image picture screen button buttons key keys menu option options
+setting settings mode level levels score scores player players enemy enemies game games
+lives life health time timer count point points power bonus item items wall walls
+ball paddle brick bricks block blocks ship bullet bullets jump shoot hit win lose
+easy easier hard harder faster slower bigger smaller higher lower louder quieter
+brighter darker longer shorter random smooth slow fast quick simple
+code file files folder function functions variable variables class method value
+values list loop error errors bug bugs crash crashes crashed log logs test tests
+script python pygame install update delete create rename copy undo redo
+working broken works work bug fix fixed change changed changes added removed
+""".split()
+APP_WORDS = """
+pygame python gamelist joystick controller handheld knulli emulationstation rom roms
+neon bricks shelf sprite sprites surface font fonts render collision collisions
+highscore powerup powerups gameplay difficulty animation animations particles
+background foreground keyboard config settings shader framerate fullscreen
+""".split()
+WORD_EDGE = "'"                 # may be inside a word ("don't"), never starts one
+# Next-word guesses before the user has taught it any: "word: next words, best first".
+# "^" is the start of a sentence.
+NEXT_WORDS = """
+^: I Can Please Make What Why How Add Fix
+i: want think need have can
+you: can could please
+can: you I we
+could: you
+please: make add fix
+make: the it a
+add: a the more
+fix: the it this
+change: the it
+the: game same first
+a: new little bit
+it: is does was
+is: it the there
+it's: not a
+what: is does are
+what's: the wrong
+why: does is did
+how: do does can
+does: it the this
+do: you I it
+to: the make be
+in: the a this
+on: the a
+of: the a it
+for: the a me
+with: the a
+and: the then make
+but: the it I
+this: is game one
+that: is was the
+there: is are a
+not: working sure
+yes: please go
+go: ahead
+more: than
+little: bit more
+bit: more harder faster
+new: game level
+high: score
+game: is crashes
+when: I the you
+if: you I the
+so: that the I
+just: a the
+then: the try
+try: again to
+thanks: for
+thank: you
+let's: try make
+don't: change know
+too: fast slow hard
+very: good
+look: at
+read: the
+explain: the how what
+show: me the
+me: the a
+my: game
+"""
+MID_FALLBACK = ("the", "and", "to")       # after a word nothing is known about
+SENTENCE_SPLIT = re.compile(r"[.!?]+(?=\s|$)|\n")
+
+
+def is_word_char(ch):
+    return ch.isalnum() or ch == "_" or ch == WORD_EDGE
+
+
+def words_in(text):
+    """The words of `text`: letters, digits, _ and inner apostrophes."""
+    out, cur = [], []
+    for ch in text + " ":
+        if is_word_char(ch):
+            cur.append(ch)
+        elif cur:
+            out.append("".join(cur).strip(WORD_EDGE))
+            cur = []
+    return [w for w in out if w and w[0].isalpha()]
+
+
+def sentences(text):
+    """The words of each sentence; a dot inside a word (file.py) ends nothing."""
+    return [ws for ws in (words_in(part) for part in SENTENCE_SPLIT.split(text)) if ws]
+
+
+def one_edit(a, b):
+    """Are a and b one typo apart (a letter wrong, extra, missing or swapped)?"""
+    if a == b or abs(len(a) - len(b)) > 1:
+        return False
+    if len(a) == len(b):
+        diff = [i for i in range(len(a)) if a[i] != b[i]]
+        return len(diff) == 1 or (len(diff) == 2 and diff[1] == diff[0] + 1
+                                  and a[diff[0]] == b[diff[1]] and a[diff[1]] == b[diff[0]])
+    if len(a) > len(b):
+        a, b = b, a
+    i = 0
+    while i < len(a) and a[i] == b[i]:
+        i += 1
+    return a[i:] == b[i + 1:]
+
+
+def match_case(typed, word):
+    """'Ne' + 'neon' -> 'Neon', 'NE' + 'neon' -> 'NEON'; other words keep their case."""
+    if not word.islower() or not typed[:1].isupper():
+        return word
+    if len(typed) > 1 and typed.isupper():
+        return word.upper()
+    return word[0].upper() + word[1:]
+
+
+class Suggester:
+    """Word completions for the on-screen keyboard, a bit like a phone's.
+
+    Words come from a built-in list, from the chat on screen (game names,
+    identifiers Claude mentioned) and from what the user sent before, which is
+    kept in `path` so it carries over to new chats. Completions of the word
+    being typed come first; for 3 letters or more, words one typo away fill
+    any slots left.
+
+    Between words it guesses the next one from word pairs: the pairs the user
+    sent (which count most), the pairs in the chat and a small built-in table.
+    The key "^" stands for the start of a sentence."""
+
+    LEARN_LIMIT = 4000
+    PAIR_LIMIT = 8000
+
+    def __init__(self, path=None):
+        self.path = path
+        self.base = {}                    # lower -> score from the built-in lists
+        n = len(COMMON_WORDS)
+        for rank, w in enumerate(COMMON_WORDS):
+            self.base.setdefault(w.lower(), 2.0 - 1.5 * rank / n)
+        for w in APP_WORDS:
+            self.base.setdefault(w, 1.4)
+        self.forms = {w.lower(): w for w in COMMON_WORDS + APP_WORDS}
+        self.learned = {}                 # word as typed -> times sent
+        self.chat = {}                    # lower -> times seen in the chat
+        self.chat_forms = {}
+        self.builtin_next = {}            # lower -> {next lower: score}
+        for line in NEXT_WORDS.strip().split("\n"):
+            prev, nexts = line.split(":")
+            for rank, w in enumerate(nexts.split()):
+                self.builtin_next.setdefault(prev.strip(), {})[w.lower()] = 1.2 - 0.1 * rank
+                self.forms.setdefault(w.lower(), w)
+        self.learned_next = {}            # lower -> {next lower: times sent}
+        self.chat_next = {}
+        self.chat_ver = None
+        self.cache = {}
+        self._index()
+        self.load()
+
+    def _index(self):
+        self.cache = {}
+        learned = {}
+        for w, n in self.learned.items():
+            learned[w.lower()] = learned.get(w.lower(), 0) + n
+        self.learned_lower = learned
+        self.keys = sorted(set(self.base) | set(learned) | set(self.chat))
+
+    def form(self, key):
+        """How to write a word: as the user, the word list or the chat wrote it."""
+        typed = [w for w in self.learned if w.lower() == key] if key in self.learned_lower \
+            else []
+        if typed:
+            return max(typed, key=lambda w: self.learned[w])
+        return self.forms.get(key) or self.chat_forms.get(key) or key
+
+    def score(self, key):
+        return (self.base.get(key, 0.0) + 1.5 * math.log2(1 + self.learned_lower.get(key, 0))
+                + 1.0 * math.log2(1 + self.chat.get(key, 0)))
+
+    def plain(self, word):
+        """A sentence's first word as it is written mid-sentence: "Make" -> "make",
+        but "I", "I'm" and names the user capitalizes keep their capital."""
+        low = word.lower()
+        if (word[:1].isupper() and word[1:].islower() and self.forms.get(low, low) == low
+                and (low in self.base or low in self.learned_lower)):
+            return low
+        return word
+
+    @staticmethod
+    def count_pairs(table, text):
+        for ws in sentences(text):
+            prev = "^"
+            for w in ws:
+                if len(w) > 40:
+                    prev = None
+                    continue
+                if prev is not None:
+                    nxt = table.setdefault(prev, {})
+                    nxt[w.lower()] = nxt.get(w.lower(), 0) + 1
+                prev = w.lower()
+
+    # ---------------------------------------------------------- sources
+    def set_chat(self, texts, ver=None, prose=()):
+        """Count the words of the chat, and the word pairs of `prose` (what the
+        user and Claude wrote); `ver` skips the work when nothing changed."""
+        if ver is not None and ver == self.chat_ver:
+            return
+        self.chat_ver = ver
+        pairs = {}
+        for text in prose:
+            self.count_pairs(pairs, text)
+        self.chat_next = pairs
+        counts, forms = {}, {}
+        for text in texts:
+            for w in words_in(text):
+                key = w.lower()
+                if not 3 <= len(w) <= 40:
+                    continue
+                counts[key] = counts.get(key, 0) + 1
+                if key not in forms or w.islower():
+                    forms[key] = w
+        self.chat, self.chat_forms = counts, forms
+        self._index()
+
+    def learn(self, text):
+        for ws in sentences(text):
+            for n, w in enumerate(ws):
+                if n == 0:
+                    w = self.plain(w)
+                if 2 <= len(w) <= 40 or w == "I":
+                    self.learned[w] = self.learned.get(w, 0) + 1
+        self.count_pairs(self.learned_next, text)
+        if len(self.learned) > self.LEARN_LIMIT:
+            keep = sorted(self.learned, key=self.learned.get, reverse=True)
+            self.learned = {w: self.learned[w] for w in keep[:self.LEARN_LIMIT * 3 // 4]}
+        pairs = [(n, a, b) for a, nxt in self.learned_next.items() for b, n in nxt.items()]
+        if len(pairs) > self.PAIR_LIMIT:
+            pairs.sort(reverse=True)
+            self.learned_next = {}
+            for n, a, b in pairs[:self.PAIR_LIMIT * 3 // 4]:
+                self.learned_next.setdefault(a, {})[b] = n
+        self._index()
+        self.save()
+
+    def load(self):
+        if not self.path:
+            return
+        try:
+            with open(self.path, encoding="utf-8") as f:
+                data = json.load(f)
+            words = data.get("words") or {}
+            self.learned = {str(w): int(n) for w, n in words.items() if int(n) > 0}
+            self.learned_next = {str(a): {str(b): int(n) for b, n in nxt.items() if int(n) > 0}
+                                 for a, nxt in (data.get("next") or {}).items()}
+        except (OSError, ValueError, TypeError, AttributeError):
+            self.learned, self.learned_next = {}, {}
+        self._index()
+
+    def save(self):
+        if not self.path:
+            return
+        try:
+            os.makedirs(os.path.dirname(self.path), exist_ok=True)
+            tmp = self.path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"version": 1, "words": self.learned,
+                           "next": self.learned_next}, f)
+            os.replace(tmp, self.path)
+        except OSError:
+            pass
+
+    # ---------------------------------------------------------- lookup
+    def predict(self, prev, n=BAR_SLOTS):
+        """Up to n guesses for the word after `prev` ("^": a new sentence)."""
+        prev = "^" if prev == "^" else (prev or "").lower()
+        hit = self.cache.get(("next", prev, n))
+        if hit is not None:
+            return hit
+        scores = {}
+        for table, weight in ((self.learned_next, 1.5), (self.chat_next, 1.0)):
+            for w, count in (table.get(prev) or {}).items():
+                scores[w] = scores.get(w, 0.0) + weight * math.log2(1 + count)
+        for w, sc in (self.builtin_next.get(prev) or {}).items():
+            scores[w] = scores.get(w, 0.0) + sc
+        scores.pop(prev, None)
+        best = sorted(scores, key=lambda k: (-scores[k], -self.score(k), k))[:n]
+        fallback = list(self.builtin_next["^"]) if prev == "^" else MID_FALLBACK
+        best += [w for w in fallback if w not in best and w != prev][:n - len(best)]
+        words = []
+        for key in best:
+            w = self.form(key)
+            if prev == "^" and w.islower():
+                w = w[0].upper() + w[1:]
+            if w not in words:
+                words.append(w)
+        self.cache[("next", prev, n)] = words
+        return words
+
+    def suggest(self, typed, n=BAR_SLOTS):
+        """Up to n words for the start of a word `typed`, best first."""
+        typed = typed.lstrip(WORD_EDGE)
+        if not typed or not typed[0].isalpha():
+            return []
+        hit = self.cache.get((typed, n))
+        if hit is not None:
+            return hit
+        p = typed.lower()
+        start = bisect.bisect_left(self.keys, p)
+        found = []
+        for key in self.keys[start:]:
+            if not key.startswith(p):
+                break
+            if key != p:
+                found.append(key)
+        found.sort(key=lambda k: (-self.score(k), len(k), k))
+        out = found[:n]
+        if len(out) < n and len(p) >= 3:
+            near = [k for k in self.keys if k not in out and k != p
+                    and (one_edit(p, k) or (len(k) > len(p) and one_edit(p, k[:len(p)])))]
+            near.sort(key=lambda k: (-self.score(k), len(k), k))
+            out += near[:n - len(out)]
+        words = []
+        for key in out:
+            w = match_case(typed, self.form(key))
+            if w not in words:
+                words.append(w)
+        if len(self.cache) > 200:
+            self.cache.clear()
+        self.cache[(typed, n)] = words
+        return words
 
 
 # ---------------------------------------------------------------- sounds -----
@@ -1605,6 +1996,7 @@ class App:
         self.draft = ""
         self.cursor = 0                    # where the next character goes in the draft
         self.draft_top = 0                 # first draft line shown in the message box
+        self.auto_space = None             # cursor right after a space a suggestion added
         self.blink_at = 0.0
         self.quick = 0
         self.scroll = 0                   # rows up from the newest line
@@ -1613,6 +2005,7 @@ class App:
         self.was_running = False
         self.was_pending = False
         self.games = []
+        self.words = Suggester(os.path.join(self.config_dir, "words.json"))
         self.start_agent()
 
     def start_agent(self):
@@ -1982,8 +2375,17 @@ class App:
 
     def open_compose(self):
         self.games = [g.split("/")[0] for g in self.agent.inventory()]
+        self.refresh_words()
         self.state = "compose"
         self.snd.play("ok")
+
+    def refresh_words(self):
+        """Let the suggestions know the words of the chat and the game names."""
+        items, ver = self.transcript.snapshot()
+        texts = [i.get("text", "") for i in items] + \
+            [" ".join(i.get("detail") or []) for i in items] + self.games
+        prose = [i.get("text", "") for i in items if i["kind"] in ("user", "assistant")]
+        self.words.set_chat(texts, (ver, tuple(self.games)), prose)
 
     def draw_chat(self):
         self.chrome("Chat")
@@ -2052,11 +2454,20 @@ class App:
     def set_draft(self, text):
         self.draft = text[:MAX_DRAFT]
         self.cursor = len(self.draft)
+        self.auto_space = None
         self.blink_at = time.time()
 
     def type_text(self, text):
-        """Insert at the cursor; what doesn't fit in MAX_DRAFT is dropped."""
+        """Insert at the cursor; what doesn't fit in MAX_DRAFT is dropped.
+
+        Punctuation typed right after the space a suggestion added takes that
+        space's place, as on a phone: "level" + "," gives "level,", not "level ,"."""
         self.cursor = clamp(self.cursor, 0, len(self.draft))
+        if (text[:1] in ".,?!:;)" and text and self.auto_space == self.cursor
+                and self.draft[self.cursor - 1:self.cursor] == " "):
+            self.draft = self.draft[:self.cursor - 1] + self.draft[self.cursor:]
+            self.cursor -= 1
+        self.auto_space = None
         text = text[:MAX_DRAFT - len(self.draft)]
         self.draft = self.draft[:self.cursor] + text + self.draft[self.cursor:]
         self.cursor += len(text)
@@ -2064,6 +2475,7 @@ class App:
 
     def delete_back(self):
         self.cursor = clamp(self.cursor, 0, len(self.draft))
+        self.auto_space = None
         if self.cursor:
             self.draft = self.draft[:self.cursor - 1] + self.draft[self.cursor:]
             self.cursor -= 1
@@ -2071,7 +2483,87 @@ class App:
 
     def move_cursor(self, d):
         self.cursor = clamp(self.cursor + d, 0, len(self.draft))
+        self.auto_space = None
         self.blink_at = time.time()
+
+    def word_start(self):
+        """Where the word ending at the cursor starts, or None if the cursor isn't
+        at the end of a word (suggestions are for the word being typed)."""
+        c = clamp(self.cursor, 0, len(self.draft))
+        if c < len(self.draft) and is_word_char(self.draft[c]):
+            return None
+        a = c
+        while a > 0 and is_word_char(self.draft[a - 1]):
+            a -= 1
+        while a < c and self.draft[a] == WORD_EDGE:
+            a += 1
+        return a if a < c else None
+
+    def next_word(self):
+        """Between words: (previous word, or "^" at a sentence start; the space to
+        put before a guess). None where no word can go, such as just before a
+        word or after a bracket."""
+        c = clamp(self.cursor, 0, len(self.draft))
+        if self.word_start() is not None or (c < len(self.draft)
+                                              and is_word_char(self.draft[c])):
+            return None
+        before = self.draft[:c]
+        text = before.rstrip(" ")
+        spaced = len(text) < len(before)
+        lead = "" if spaced or not text or text.endswith("\n") else " "
+        if not text or text.endswith("\n") or text[-1] in ".!?":
+            return "^", lead
+        if text[-1] in ",;:" or (is_word_char(text[-1]) and spaced):
+            words = words_in(text.split("\n")[-1])
+            return (words[-1] if words else None), lead
+        return None
+
+    def suggestions(self):
+        """Words for the bar, best first: ways to finish the word at the cursor,
+        or guesses for the next word. A capital from SHIFT carries over."""
+        a = self.word_start()
+        if a is not None:
+            return self.words.suggest(self.draft[a:self.cursor])
+        nxt = self.next_word()
+        if nxt is None:
+            return []
+        words = self.words.predict(nxt[0])
+        if self.kb.shift:
+            words = [w[0].upper() + w[1:] for w in words]
+        return words
+
+    @staticmethod
+    def bar_order(words):
+        """The bar's slots, best in the middle as on a phone: [2nd, 1st, 3rd]."""
+        words = list(words[:BAR_SLOTS]) + [None] * (BAR_SLOTS - len(words))
+        return [words[1], words[0], words[2]]
+
+    def accept(self, word):
+        """Put `word` in place of the word being typed (or, between words, at the
+        cursor), then a space."""
+        if not word:
+            return False
+        a = self.word_start()
+        if a is None:
+            nxt = self.next_word()
+            if nxt is None:
+                return False
+            a = self.cursor
+            word = nxt[1] + word
+            self.kb.shift = False              # the capital went to this word
+        if len(self.draft) - (self.cursor - a) + len(word) > MAX_DRAFT:
+            return False
+        self.draft = self.draft[:a] + word + self.draft[self.cursor:]
+        self.cursor = a + len(word)
+        after = self.draft[self.cursor:self.cursor + 1]
+        if after == " ":
+            self.cursor += 1
+        elif after in ("", "\n"):
+            self.type_text(" ")
+        self.auto_space = self.cursor if self.draft[self.cursor - 1:self.cursor] == " " \
+            else None
+        self.blink_at = time.time()
+        return True
 
     def handle_compose(self):
         i = self.input
@@ -2104,7 +2596,11 @@ class App:
                 self.snd.play("move")
         if i.hit("a"):
             out = kb.press()
-            if out == "DEL":
+            if isinstance(out, tuple):                     # a slot of the bar
+                word = self.bar_order(self.suggestions())[out[1]]
+                if word and self.accept(word):
+                    self.snd.play("ok")
+            elif out == "DEL":
                 self.delete_back()
                 self.snd.play("back")
             elif out == "SEND":
@@ -2117,8 +2613,13 @@ class App:
             self.delete_back()
         if i.hit("x"):
             self.type_text(" ")
-        if i.hit("y"):
-            kb.shift = not kb.shift
+        if i.hit("y", "tab"):
+            best = self.suggestions()
+            if best:
+                self.accept(best[0])
+                self.snd.play("ok")
+            elif i.hit("y"):
+                kb.shift = not kb.shift
         if i.hit("start"):
             self.send()
         elif i.hit("select"):
@@ -2129,7 +2630,9 @@ class App:
         if not self.draft.strip():
             self.say("Type something first, or pick a quick prompt with L1 / R1.")
             return
-        if self.agent.submit(self.draft):
+        text = self.draft
+        if self.agent.submit(text):
+            self.words.learn(text)
             self.set_draft("")
             self.scroll = 0
             self.state = "chat"
@@ -2138,7 +2641,7 @@ class App:
     def draw_compose(self):
         self.chrome("Message")
         s = self.screen
-        box = pygame.Rect(16, TOP_H + 10, W - 32, 98)
+        box = pygame.Rect(16, TOP_H + 8, W - 32, 90)
         pygame.draw.rect(s, C_PANEL, box, border_radius=12)
         pygame.draw.rect(s, C_ACCENT if self.draft else C_LINE, box, 2 if self.draft else 1,
                          border_radius=12)
@@ -2151,11 +2654,11 @@ class App:
             top = clamp(self.draft_top, at - 3, at)
             self.draft_top = top = clamp(top, 0, max(0, len(spans) - 4))
             for n, (a, b) in enumerate(spans[top:top + 4]):
-                self.text(self.draft[a:b], 15, C_TEXT, (box.x + 14, box.y + 10 + n * 20))
+                self.text(self.draft[a:b], 15, C_TEXT, (box.x + 14, box.y + 8 + n * 20))
             if int((time.time() - self.blink_at) * 2) % 2 == 0:
                 a = spans[at][0]
                 cx = box.x + 14 + f.size(self.draft[a:self.cursor])[0] + 1
-                pygame.draw.rect(s, C_ACCENT, (cx, box.y + 12 + (at - top) * 20, 2, 17))
+                pygame.draw.rect(s, C_ACCENT, (cx, box.y + 10 + (at - top) * 20, 2, 17))
         else:
             self.text("Ask Claude something...", 15, C_DIM2, (box.x + 14, box.y + 10))
             self.text("L1 / R1: pick a ready-made prompt", 13, C_DIM2,
@@ -2164,16 +2667,37 @@ class App:
                   "bottomright")
         # quick prompt chip
         prompts = self.quick_prompts()
-        chip = pygame.Rect(16, box.bottom + 10, W - 32, 28)
-        pygame.draw.rect(s, C_PANEL2, chip, border_radius=14)
+        chip = pygame.Rect(16, box.bottom + 6, W - 32, 26)
+        pygame.draw.rect(s, C_PANEL2, chip, border_radius=13)
         self.glyph("L1", chip.x + 6, chip.centery)
         r1w = self.glyph_width("R1")
         self.glyph("R1", chip.right - 6 - r1w, chip.centery)
         label = prompts[self.quick % len(prompts)] if prompts else ""
         self.text(ellipsize(self.font(13), label, chip.w - 110), 13, C_TEXT2,
                   chip.center, "center")
-        # keys
+        # suggestion bar: best word in the middle; Y takes it
         kb = self.kb
+        words = self.suggestions()
+        slots = self.bar_order(words)
+        bar = kb.bar_rects()
+        for n, (rect, word) in enumerate(zip(bar, slots)):
+            best = n == 1 and word is not None
+            if kb.row < 0 and kb.col == n:
+                pygame.draw.rect(s, C_ACCENT, rect.inflate(4, 4), border_radius=9)
+                color = C_INK
+            else:
+                pygame.draw.rect(s, C_SEL if best else C_PANEL, rect, border_radius=8)
+                color = C_TEXT if best else C_TEXT2
+            if word is None:
+                continue
+            room = rect.w - 16
+            if best:
+                gx = rect.x + 8
+                self.glyph("Y", gx, rect.centery)
+                room -= 2 * (self.glyph_width("Y") + 6)
+            f = self.font(15, best)
+            self.text(ellipsize(f, word, room), 15, color, rect.center, "center", bold=best)
+        # keys
         rects = kb.rects()
         for r, row in enumerate(kb.layout):
             for c, (key, _) in enumerate(row):
@@ -2192,7 +2716,8 @@ class App:
                 label = kb.label(key)
                 self.text(label, 11 if special else 17, color, rect.center, "center",
                           bold=True)
-        self.footer([("A", "type"), ("B", "delete"), ("X", "space"), ("Y", "caps"),
+        self.footer([("A", "type"), ("B", "delete"), ("X", "space"),
+                     ("Y", "word" if words else "caps"),
                      ("L2/R2", "cursor"), ("START", "send"), ("SELECT", "back")])
 
     # ---------------------------------------------------------- approve
@@ -2383,6 +2908,7 @@ class App:
         self.agent.last_input = 41250
         for kind, text, extra in DEMO_ITEMS:
             self.transcript.add(kind, text, **extra)
+        self.refresh_words()
         self.state = screen if screen != "setup" else "setup"
         if screen == "chat":
             self.agent.running = True

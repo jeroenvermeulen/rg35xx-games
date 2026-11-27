@@ -578,6 +578,111 @@ class AppTests(unittest.TestCase):
         app.handle_compose()
         self.assertEqual(app.cursor, 2)
 
+    def test_suggestions_complete_the_word_being_typed(self):
+        w = pc.Suggester()
+        self.assertIn("level", w.suggest("lev"))
+        self.assertEqual(w.suggest("Lev")[0], "Level")         # keeps the capital
+        self.assertIn("the", w.suggest("teh"))                 # one typo away
+        self.assertEqual(w.suggest(""), [])
+        self.assertEqual(w.suggest("3d"), [])
+        w.set_chat(["Edit BALL_SPEED in neonbricks/neonbricks.pygame"])
+        self.assertEqual(w.suggest("BALL")[0], "BALL_SPEED")
+        self.assertEqual(w.suggest("neo")[0], "neonbricks")
+
+    def test_suggestions_learn_what_the_user_sends(self):
+        path = str(self.d.cfg / "words.json")
+        w = pc.Suggester(path)
+        self.assertNotIn("zorblax", w.suggest("zor"))
+        w.learn("Give zorblax more lives. zorblax!")
+        self.assertEqual(w.suggest("zo")[0], "zorblax")
+        self.assertEqual(pc.Suggester(path).suggest("zo")[0], "zorblax")   # saved
+
+    def test_y_takes_the_best_suggestion(self):
+        app = self.app()
+        app.state = "compose"
+        app.set_draft("make it harder on later lev")
+        best = app.suggestions()[0]
+        self.assertEqual(app.bar_order(app.suggestions())[1], best)
+        app.input.pressed = {"y"}
+        app.handle_compose()
+        self.assertEqual(app.draft, f"make it harder on later {best} ")
+        self.assertEqual(app.cursor, len(app.draft))
+        self.assertFalse(app.kb.shift)
+        app.type_text(",")                  # punctuation takes the added space's place
+        self.assertEqual(app.draft, f"make it harder on later {best},")
+        app.set_draft("(")                  # nothing to suggest: Y is caps again
+        app.handle_compose()
+        self.assertTrue(app.kb.shift)
+
+    def test_next_word_is_guessed_between_words(self):
+        app = self.app()
+        app.set_draft("")                   # a new sentence: capitalized starters
+        self.assertEqual(app.suggestions(), ["I", "Can", "Please"])
+        app.set_draft("make the")
+        self.assertTrue(all(w.startswith("the") for w in app.suggestions()))  # finishing
+        app.type_text(" ")
+        self.assertEqual(app.suggestions()[0], "game")
+        app.set_draft("Done.")              # after a full stop: a space, then the word
+        self.assertTrue(app.accept("Can"))
+        self.assertEqual(app.draft, "Done. Can ")
+        app.set_draft("yes,")
+        self.assertTrue(app.accept("go"))
+        self.assertEqual(app.draft, "yes, go ")
+        app.set_draft("the ball")           # right before a word: no guesses
+        app.cursor = 4
+        self.assertEqual(app.suggestions(), [])
+        app.set_draft("(")
+        self.assertEqual(app.suggestions(), [])
+
+    def test_shift_capitalizes_the_guess(self):
+        app = self.app()
+        app.set_draft("make the ")
+        app.kb.shift = True
+        self.assertEqual(app.suggestions()[0], "Game")
+        app.accept("Game")
+        self.assertFalse(app.kb.shift)
+
+    def test_next_words_learn_what_the_user_sends(self):
+        path = str(self.d.cfg / "words.json")
+        w = pc.Suggester(path)
+        w.learn("Make zorblax harder. Make zorblax faster.")
+        self.assertEqual(w.predict("make")[0], "zorblax")
+        self.assertEqual(w.predict("^")[0], "Make")
+        self.assertIn("make", w.learned)    # a sentence's first word is learned plain
+        self.assertNotIn("Make", w.learned)
+        self.assertEqual(w.suggest("ma")[0], "make")
+        w.set_chat([], 1, ["The paddle shrinks. The paddle grows."])
+        self.assertEqual(w.predict("the")[0], "paddle")
+        self.assertEqual(pc.Suggester(path).predict("make")[0], "zorblax")   # saved
+
+    def test_suggestion_replaces_only_the_word_before_the_cursor(self):
+        app = self.app()
+        app.set_draft("the lev is hard")
+        app.cursor = 7                      # right after "lev"
+        self.assertTrue(app.accept("level"))
+        self.assertEqual((app.draft, app.cursor), ("the level is hard", 10))
+        app.cursor = 6                      # inside "level": no suggestions there
+        self.assertEqual(app.suggestions(), [])
+        self.assertFalse(app.accept("x"))
+
+    def test_bar_is_a_row_above_the_keys(self):
+        app = self.app()
+        app.state = "compose"
+        app.set_draft("lev")
+        kb = app.kb
+        kb.row, kb.col = 0, 9               # "0", top right
+        kb.move(0, -1)
+        self.assertEqual((kb.row, kb.col), (-1, 2))
+        kb.move(-1, 0)                      # the middle slot: the best word
+        kb.move(0, -1)                      # nothing above the bar
+        self.assertEqual(kb.row, -1)
+        app.input.pressed = {"a"}
+        app.handle_compose()
+        self.assertEqual(app.draft, app.words.suggest("lev")[0] + " ")
+        app.draw()
+        kb.move(0, 1)
+        self.assertEqual(kb.row, 0)
+
     def test_draft_lines_cover_the_text(self):
         font = pygame.font.Font(None, 15)
         text = "word " * 60 + "\n\n" + "x" * 200 + "\nend"
