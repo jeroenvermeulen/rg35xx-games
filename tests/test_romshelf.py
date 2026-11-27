@@ -58,6 +58,66 @@ GAME_HTML = """
 </body></html>
 """
 
+PLANETEMU_LIST_HTML = """
+<ul class="screenshots">
+ <li class="" data-name="super mario world (usa)">
+  <a href="/en/rom/nintendo-super-nintendo-entertainment-system/super-mario-world-usa">
+   <span class="screenshots__name">Super Mario World (USA)</span>
+   <img src="/screenshots/Nintendo%20-%20Super%20Nintendo%20Entertainment%20System/Super%20Mario%20World%20%28USA%29.avif"
+        alt="Screenshot of Super Mario World (USA)" loading="lazy" width="299" height="224">
+  </a>
+ </li>
+ <li class="" data-name="chrono trigger (usa)">
+  <a href="/en/rom/nintendo-super-nintendo-entertainment-system/chrono-trigger-usa">
+   <span class="screenshots__name">Chrono Trigger (USA)</span>
+   <img src="/screenshots/Nintendo%20-%20Super%20Nintendo%20Entertainment%20System/Chrono%20Trigger%20%28USA%29.avif"
+        alt="Screenshot of Chrono Trigger (USA)">
+  </a>
+ </li>
+</ul>
+<nav>
+ <a href="/en/roms/nintendo-super-nintendo-entertainment-system?page=0">0-9</a>
+ <a href="/en/roms/nintendo-super-nintendo-entertainment-system?page=A">A</a>
+ <a href="/en/roms/nintendo-super-nintendo-entertainment-system?page=B">B</a>
+</nav>
+"""
+
+PLANETEMU_SEARCH_HTML = """
+<ul class="search-group__items">
+ <li class="search-result search-result--overview">
+  <span class="search-result__main">
+   <a class="search-result__title" href="/en/rom/nintendo-super-nintendo-entertainment-system/super-mario-world-usa">Super Mario World (USA)</a>
+   <span class="search-result__hint">Super NES &middot; Nintendo - Super Nintendo Entertainment System</span>
+  </span>
+  <span class="search-result__size">338 KB</span>
+ </li>
+ <li class="search-result search-result--overview">
+  <span class="search-result__main">
+   <a class="search-result__title" href="/en/utilitaires/super-nes">AddmusicK v1.0.11</a>
+   <span class="search-result__hint">Super NES &middot; Tools</span>
+  </span>
+  <span class="search-result__size">1 MB</span>
+ </li>
+</ul>
+"""
+
+PLANETEMU_GAME_HTML = """
+<article class="rom-detail">
+ <section class="rom-detail__card rom-detail__main">
+  <h1>Super Mario World (USA)</h1>
+  <div class="rom-detail__card-body">
+   <dl class="rom-detail__info">
+    <dt>Archive</dt><dd>Super Mario World (USA).zip</dd>
+    <dt>Size</dt><dd>338 KB</dd>
+   </dl>
+  </div>
+  <img class="rom-detail__screenshot-img"
+       src="/screenshots/Nintendo%20-%20Super%20Nintendo%20Entertainment%20System/Super%20Mario%20World%20%28USA%29.avif"
+       alt="Screenshot of Super Mario World (USA)" width="299" height="224">
+ </section>
+</article>
+"""
+
 
 class UrlTests(unittest.TestCase):
     def test_system_for_url(self):
@@ -391,6 +451,9 @@ class SystemFilterTests(unittest.TestCase):
                 app.switch_catalogue()
                 self.assertEqual(app.catalog.key, "romsgames")
                 self.assertEqual({c[2] for c in app.consoles}, {"snes", "nes"})
+                app.switch_catalogue()
+                self.assertEqual(app.catalog.key, "planetemu")
+                self.assertEqual({c[2] for c in app.consoles}, {"snes", "nes"})
         finally:
             rs.supported_systems = original
 
@@ -459,6 +522,100 @@ class NavigationTests(unittest.TestCase):
                 app.draw()                       # must not raise
                 app.console_sel = len(app.consoles) - 1
                 app.draw()
+
+
+class KeyboardTests(unittest.TestCase):
+    """The search keyboard is QWERTY, in Knulli's on-screen keyboard order."""
+
+    def setUp(self):
+        pygame.font.init()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.app = rs.App(pygame.Surface((rs.W, rs.H)), headless=True,
+                          roms=self.tmp.name, offline=True)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def press(self, *names):
+        self.app.input.pressed = set(names)
+        self.app.handle_input()
+        self.app.input.pressed = set()
+
+    def key(self):
+        return self.app.kb_keys()[self.app.kb_index]
+
+    def test_layout_is_qwerty_with_the_number_row_on_top(self):
+        rows = [list(row) for row in rs.App.KEYBOARD_LAYOUT]
+        self.assertEqual("".join(rows[0]), "1234567890")
+        self.assertEqual("".join(rows[1]), "QWERTYUIOP")
+        self.assertEqual("".join(rows[2][:9]), "ASDFGHJKL")
+        self.assertEqual("".join(rows[3][:7]), "ZXCVBNM")
+
+    def test_every_key_is_there_once_in_equal_rows(self):
+        self.assertTrue(all(len(row) == rs.App.KB_COLS
+                            for row in rs.App.KEYBOARD_LAYOUT))
+        keys = self.app.kb_keys()
+        for ch in "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789":
+            self.assertEqual(keys.count(ch), 1, ch)
+        for key in ("SPACE", "DEL", "CLEAR", "-"):
+            self.assertEqual(keys.count(key), 1, key)
+
+    def test_opening_the_keyboard_starts_on_q(self):
+        self.app.open_keyboard("")
+        self.assertEqual(self.app.state, "keyboard")
+        self.assertEqual(self.key(), "Q")
+
+    def test_dpad_moves_one_key_and_one_row(self):
+        self.app.open_keyboard("")
+        self.app.kb_index = self.app.kb_keys().index("J")
+        self.press("right")
+        self.assertEqual(self.key(), "K")
+        self.press("left")
+        self.assertEqual(self.key(), "J")
+        self.press("down")
+        self.assertEqual(self.key(), "M")
+        self.press("up")
+        self.assertEqual(self.key(), "J")
+        self.press("up")
+        self.assertEqual(self.key(), "U")
+        self.press("up")                    # the number row is above the letters
+        self.assertEqual(self.key(), "7")
+        self.press("up")                    # already on the top row
+        self.assertEqual(self.key(), "7")
+
+    def test_dpad_stops_at_the_edges(self):
+        self.app.open_keyboard("")
+        self.app.kb_index = 0
+        self.press("left", "up")
+        self.assertEqual(self.app.kb_index, 0)
+        self.app.kb_index = len(self.app.kb_keys()) - 1
+        self.press("right", "down")
+        self.assertEqual(self.app.kb_index, len(self.app.kb_keys()) - 1)
+
+    def test_a_types_the_highlighted_key(self):
+        self.app.open_keyboard("")
+        self.app.kb_index = self.app.kb_keys().index("M")
+        self.press("a")
+        self.assertEqual(self.app.query, "M")
+        self.app.kb_index = self.app.kb_keys().index("SPACE")
+        self.press("a")
+        self.assertEqual(self.app.query, "M ")
+
+    def test_del_and_clear_keys(self):
+        self.app.open_keyboard("mario")
+        self.app.kb_index = self.app.kb_keys().index("DEL")
+        self.press("a")
+        self.assertEqual(self.app.query, "mari")
+        self.app.kb_index = self.app.kb_keys().index("CLEAR")
+        self.press("a")
+        self.assertEqual(self.app.query, "")
+
+    def test_desktop_typing_goes_into_the_query(self):
+        self.app.open_keyboard("")
+        self.app.input.typed = "metroid"
+        self.app.handle_input()
+        self.app.input.typed = ""
+        self.assertEqual(self.app.query, "metroid")
 
 
 class TitleTests(unittest.TestCase):
@@ -834,6 +991,181 @@ class SourceTests(unittest.TestCase):
             self.assertIsNone(src.find("gb", "A-mazing Tater"))
             found = src.find("gb", "A-mazing Tater", alternates=["Puzzle Boy II"])
             self.assertEqual(found["name"], "Puzzle Boy II (Japan).zip")
+
+
+class PlanetEmuTests(unittest.TestCase):
+    """planetemu.net parsing: the set slug is the console, names are No-Intro."""
+
+    def test_system_from_url(self):
+        self.assertEqual(rs.planetemu_system(
+            "/en/rom/nintendo-super-nintendo-entertainment-system/super-mario-world-usa"),
+            "snes")
+        self.assertEqual(rs.planetemu_system("/en/rom/sega-mega-drive/sonic-the-hedgehog"),
+                         "megadrive")
+        self.assertIsNone(rs.planetemu_system("/en/rom/some-other-set/game"))
+        self.assertIsNone(rs.planetemu_system("/en/utilitaires/super-nes"))
+
+    def test_letters(self):
+        self.assertEqual(rs.planetemu_letters(PLANETEMU_LIST_HTML), ["0", "A", "B"])
+        self.assertEqual(rs.planetemu_letters("<html></html>"), [])
+
+    def test_parse_cards(self):
+        entry = rs.PLANETEMU_SLUGS["nintendo-super-nintendo-entertainment-system"]
+        cards = rs.parse_planetemu_cards(PLANETEMU_LIST_HTML, entry)
+        self.assertEqual([c["name"] for c in cards],
+                         ["Super Mario World (USA)", "Chrono Trigger (USA)"])
+        self.assertEqual(cards[0]["system"], "snes")
+        self.assertEqual(cards[0]["console"], "SNES")
+        self.assertEqual(cards[0]["url"], "/en/rom/"
+                         "nintendo-super-nintendo-entertainment-system/super-mario-world-usa")
+        self.assertTrue(cards[0]["image"].startswith(
+            "https://www.planetemu.net/screenshots/"))
+        self.assertTrue(cards[0]["image"].endswith(".avif"))
+
+    def test_parse_search_skips_non_rom_pages(self):
+        hits = rs.parse_planetemu_search(PLANETEMU_SEARCH_HTML)
+        self.assertEqual([h["name"] for h in hits], ["Super Mario World (USA)"])
+        self.assertEqual(hits[0]["system"], "snes")
+        self.assertEqual(hits[0]["console"], "SNES")
+
+    def test_parse_game_page(self):
+        info = rs.parse_planetemu_game_page(PLANETEMU_GAME_HTML, {
+            "url": "/en/rom/nintendo-super-nintendo-entertainment-system/super-mario-world-usa"})
+        self.assertEqual(info["name"], "Super Mario World (USA)")
+        self.assertEqual(info["system"], "snes")
+        self.assertEqual(info["console"], "SNES")
+        self.assertEqual(info["filename"], "Super Mario World (USA).zip")
+        self.assertEqual(info["size"], "338 KB")
+        self.assertEqual(info["region"], "USA")
+        self.assertTrue(info["image"].startswith("https://www.planetemu.net/screenshots/"))
+
+    def test_every_console_maps_to_its_set(self):
+        for slug, _label, system, _short in rs.PLANETEMU_CONSOLES:
+            self.assertEqual(rs.PLANETEMU_SLUGS[slug][1], system, slug)
+            self.assertEqual(rs.planetemu_system(f"/en/rom/{slug}/a-game"), system)
+
+
+class SourcePickerTests(unittest.TestCase):
+    """The source (catalogue) picker: a tile, a screen, and L1/R1 to switch."""
+
+    def setUp(self):
+        pygame.font.init()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.app = rs.App(pygame.Surface((rs.W, rs.H)), headless=True,
+                          roms=self.tmp.name, offline=True)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def press(self, *names):
+        self.app.input.pressed = set(names)
+        self.app.handle_input()
+        self.app.input.pressed = set()
+
+    def test_x_on_home_opens_the_picker(self):
+        self.app.state = "home"
+        self.press("x")
+        self.assertEqual(self.app.state, "sources")
+        self.assertEqual(self.app.source_from, "home")
+        self.assertEqual(self.app.source_sel,
+                         self.app.catalogue_keys().index("romspedia"))
+
+    def test_picking_a_source_applies_it_and_returns(self):
+        self.app.state = "home"
+        self.press("x")
+        self.app.source_sel = self.app.catalogue_keys().index("planetemu")
+        self.press("a")
+        self.assertEqual(self.app.catalogue, "planetemu")
+        self.assertEqual(self.app.catalog.key, "planetemu")
+        self.assertEqual(self.app.state, "home")
+
+    def test_back_leaves_the_source_alone(self):
+        self.app.state = "home"
+        self.press("x")
+        self.app.source_sel = self.app.catalogue_keys().index("planetemu")
+        self.press("b")
+        self.assertEqual(self.app.catalogue, "romspedia")
+        self.assertEqual(self.app.state, "home")
+
+    def test_picker_returns_to_the_consoles_screen(self):
+        self.app.open_consoles()
+        self.press("x")
+        self.assertEqual(self.app.source_from, "consoles")
+        self.press("b")
+        self.assertEqual(self.app.state, "consoles")
+
+    def test_l1_r1_switch_without_leaving_the_list(self):
+        self.app.state = "home"
+        self.press("r1")
+        self.assertEqual(self.app.catalogue, "emuland")
+        self.assertEqual(self.app.state, "home")
+        self.press("l1")
+        self.assertEqual(self.app.catalogue, "romspedia")
+
+    def test_switch_wraps_around(self):
+        self.app.step_source(-1)
+        self.assertEqual(self.app.catalogue, "planetemu")
+        self.app.step_source(1)
+        self.assertEqual(self.app.catalogue, "romspedia")
+
+    def test_set_catalogue_keeps_consoles_in_step(self):
+        self.app.set_catalogue("planetemu")
+        self.assertEqual({c[2] for c in self.app.consoles},
+                         {c[2] for c in self.app.available_consoles()})
+        self.assertTrue(self.app.consoles)
+
+    def test_picker_draws_for_every_source(self):
+        self.app.state = "sources"
+        for n, key in enumerate(self.app.catalogue_keys()):
+            self.app.source_sel = n
+            self.app.catalogue = key
+            self.app.catalog = self.app.catalogues[key]
+            self.app.consoles = self.app.available_consoles()
+            self.app.draw()                      # must not raise
+        self.app.source_sel = len(self.app.catalogue_keys()) - 1
+        self.app.draw()
+
+    def test_home_draws_for_every_source(self):
+        self.app.state = "home"
+        for key in self.app.catalogue_keys():
+            self.app.set_catalogue(key, announce=False)
+            self.app.draw()
+
+    def test_home_directions_move_between_every_tile(self):
+        self.app.state = "home"
+        self.app.home_sel = 0
+        for _ in range(len(rs.HOME_TILES)):
+            self.press("right")              # must not raise on any tile
+        self.assertEqual(self.app.home_sel, len(rs.HOME_TILES) - 1)
+        for _ in range(len(rs.HOME_TILES)):
+            self.press("down")
+        self.assertEqual(self.app.home_sel, len(rs.HOME_TILES) - 1)
+        for _ in range(len(rs.HOME_TILES)):
+            self.press("left")
+        self.assertEqual(self.app.home_sel, 0)
+        self.press("up")
+        self.assertEqual(self.app.home_sel, 0)
+        self.app.draw()
+
+    def test_every_button_on_every_screen(self):
+        """A stale attribute must surface as a failing test, not a toast."""
+        original = rs.schedule_menu_reload
+        rs.schedule_menu_reload = lambda log: True       # no real reload watcher
+        try:
+            for state in ("home", "consoles", "sources", "results", "detail",
+                          "keyboard"):
+                for button in ("a", "b", "x", "y", "start", "select", "l1", "r1",
+                               "up", "down", "left", "right"):
+                    self.app.state = state
+                    self.app.home_sel = 0
+                    self.app.source_sel = 0
+                    self.app.console_sel = 0
+                    self.app.input.pressed = {button}
+                    self.app.handle_input()      # must not raise
+                    self.app.input.pressed = set()
+                    self.app.draw()              # must not raise
+        finally:
+            rs.schedule_menu_reload = original
 
 
 if __name__ == "__main__":

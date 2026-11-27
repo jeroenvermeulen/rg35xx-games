@@ -51,13 +51,18 @@ When the game is started from EmulationStation, its errors go to `/userdata/syst
 
 ## ROM Shelf
 
-An on-device browser for the [romspedia.com](https://www.romspedia.com), [emu-land.net](https://www.emu-land.net) and [romsgames.net](https://www.romsgames.net) catalogues. Search by name or browse by console, look at box art, and press **A** to download a game: the ROM is unpacked into the right console folder, the cover goes into the menu, and EmulationStation is asked to reload its lists. No PC involved.
+An on-device browser for the [romspedia.com](https://www.romspedia.com), [emu-land.net](https://www.emu-land.net), [romsgames.net](https://www.romsgames.net) and [planetemu.net](https://www.planetemu.net/en/) catalogues. Search by name or browse by console, look at box art, and press **A** to download a game: the ROM is unpacked into the right console folder, the cover goes into the menu, and EmulationStation is asked to reload its lists. No PC involved.
 
-Only consoles this RG35XX has an emulator for are shown. ROM Shelf reads Knulli's own `/usr/share/emulationstation/es_systems.cfg`, which only lists a system when the image actually contains one of its emulators, and drops the systems the H700 cannot emulate (PS2, GameCube, Wii, Xbox, 3DS and friends). **X** on the home or consoles screen cycles romspedia → emu-land → romsgames.
+Only consoles this RG35XX has an emulator for are shown. ROM Shelf reads Knulli's own `/usr/share/emulationstation/es_systems.cfg`, which only lists a system when the image actually contains one of its emulators, and drops the systems the H700 cannot emulate (PS2, GameCube, Wii, Xbox, 3DS and friends).
+
+### Sources
+
+The catalogue you browse is the **source**. It is a first-class part of the app: the home screen has a **SOURCE** tile that names the active one, and **A** on it opens the **sources** screen, where every catalogue is listed with a short description and the active one is marked. From the home or consoles screen, **X** opens the same picker and **L1/R1** switches source in place. The choice applies to search, the console list and the details, and the detail screen names the source the box art and description came from.
 
 ### Which part comes from where
 
-- **Titles, covers, descriptions, regions, sizes and ratings** come from romspedia.com, emu-land.net or romsgames.net's public catalogue pages (the same ones their own search boxes read). **X** on the home or consoles screen cycles the catalogue. emu-land shows a screenshot where the others have box art, and serves its pages behind an [Anubis](https://github.com/TecharoHQ/anubis) browser check; the app's non-browser user agent is allowed through, and the app says so in its log if that ever changes. When a store renames a game, the no-intro match still works: emu-land's alternate titles are tried as well, and titles that use the same words in another order (e.g. *Adventures of Captain Comic, The* vs the no-intro *Captain Comic - The Adventure*) are accepted.
+- **Titles, covers, descriptions, regions, sizes and ratings** come from the source's public catalogue pages (the same ones their own search boxes read). emu-land and planetemu show a screenshot where the others have box art, and emu-land serves its pages behind an [Anubis](https://github.com/TecharoHQ/anubis) browser check; the app's non-browser user agent is allowed through, and the app says so in its log if that ever changes. When a store renames a game, the no-intro match still works: emu-land's alternate titles are tried as well, and titles that use the same words in another order (e.g. *Adventures of Captain Comic, The* vs the no-intro *Captain Comic - The Adventure*) are accepted.
+- **planetemu.net** lists its games under their No-Intro names (so *Super Mario World (USA)* matches the archive.org file exactly) and gives the file name and size. Its covers are AVIF screenshots, which some pygame builds cannot decode; when they cannot, the app shows no cover for that game.
 - **The ROM file** comes from the Internet Archive's no-intro sets. The stores hand out their own download links only after an invisible reCAPTCHA (or, for emu-land, a JavaScript download button), and their `robots.txt` disallows those download paths; an app on a handheld can neither solve that challenge nor should work around it. Archive.org serves the no-intro sets directly, one archive per game, so the download button does the same job without touching anyone's access control.
 
 Supported consoles (the rest are still browsable, marked **browse only**). Only systems this handheld has an emulator for are listed at all:
@@ -114,13 +119,18 @@ The script copies the app to `/userdata/roms/pygame/romshelf/romshelf.pygame`, r
 | Clear the query | Y |
 | Page up / page down | L1 / R1 |
 | Open the search keyboard | Start |
-| Switch catalogue (romspedia / emu-land / romsgames) | X (home or consoles) |
+| Open the source picker | X (home or consoles) |
+| Switch source in place | L1 / R1 (home or consoles) |
 | Refresh the menu & exit (home / done screen) | Y |
 | Quit immediately | Select + Start (or Knulli's exit hotkey) |
 
+The on-screen keyboard is QWERTY with the number row on top, the same order as Knulli's own keyboard. **A** types the highlighted key, **B** deletes, **X** types a space, **Y** clears the query, **START** searches and **SELECT** closes the keyboard.
+
+The **SOURCE** tile on the home screen (and **X** from the home or consoles screen) opens the source picker, where **A** applies a source, **B** leaves it unchanged and **L1/R1** move the highlight. On the home and consoles screens **L1/R1** switch source without opening the picker.
+
 From a search result list, **B** (or **SELECT**) returns to where you opened the search: the home screen, or the console list if you started searching from there. **START** on the results reopens the keyboard with your query so you can refine it.
 
-When you browse a console on emu-land, **L1/R1** step through its A–Z groups (plus **Top**), because that is how emu-land lists its games.
+When you browse a console on emu-land or planetemu, **L1/R1** step through its A–Z groups (plus **Top** for emu-land), because that is how those catalogues list their games.
 
 ### What an install does
 
@@ -168,7 +178,7 @@ python3 romshelf/romshelf.pygame --headless --demo --screen results \
 python3 -m unittest discover -s tests -v                      # tests
 ```
 
-`--screen` accepts `home`, `keyboard`, `results`, `detail`, `consoles`, `install`, `done` and `error`; `--source` picks `romspedia` (default), `emuland` or `romsgames`; `--offline` keeps every request off the network. The app writes its cache and log under `--roms`, so a desktop run never touches a real device.
+`--screen` accepts `home`, `keyboard`, `results`, `detail`, `consoles`, `sources`, `install`, `done` and `error`; `--source` picks `romspedia` (default), `emuland`, `romsgames` or `planetemu`; `--offline` keeps every request off the network. The app writes its cache and log under `--roms`, so a desktop run never touches a real device.
 
 ## Menu images for your ROMs
 

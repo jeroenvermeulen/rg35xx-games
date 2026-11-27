@@ -6,12 +6,14 @@ Built for the Anbernic RG35XX-2024 running Knulli, as a game of Knulli's
 "Pygame" system (/userdata/roms/pygame). Runs anywhere pygame 2 is available.
 
 Browse and search happen on https://www.romspedia.com (its public search and
-game/console pages), https://www.emu-land.net (its English catalogue) or
-https://www.romsgames.net; X on the home or consoles screen cycles between them.
-The ROM file itself comes from the Internet Archive "no-intro" sets: the stores
-only hand out their own download links after an invisible reCAPTCHA, which an
-app on a handheld can neither solve nor should work around. Box art,
-description, region, size and rating come from the store's catalogue.
+game/console pages), https://www.emu-land.net (its English catalogue),
+https://www.romsgames.net or https://www.planetemu.net. The active one is the
+"source", shown as a tile on the home screen and picked on the sources screen
+(X, or L1/R1 to switch without leaving the list). The ROM file itself comes from
+the Internet Archive "no-intro" sets: the stores only hand out their own
+download links after an invisible reCAPTCHA, which an app on a handheld can
+neither solve nor should work around. Box art, description, region, size and
+rating come from the source's catalogue.
 
 Only consoles the RG35XX build of Knulli ships an emulator for are listed. The
 set is read from the device's own /usr/share/emulationstation/es_systems.cfg,
@@ -31,22 +33,28 @@ Controls                     handheld            keyboard
   back / backspace           B                   X
   space (on-screen keyboard) X                   C
   clear the query            Y (keyboard)        V
-  switch catalogue           X (home)            C
+  pick the source            X (home / consoles) C
+  switch the source          L1 / R1             Q / E
   refresh menu & exit        Y (home / done)     V
   page up / down             L1 / R1             Q / E
   search (on-screen keyboard) Start              Enter / Esc
   quit immediately           Select + Start      Backspace + Enter
+
+The on-screen keyboard is QWERTY with the number row on top, in the same
+order as Knulli's own keyboard: D-pad left/right moves one key and up/down
+moves one row.
 
 Command line:
   --windowed            run in a window instead of fullscreen
   --headless            no video/audio output (for testing)
   --screenshot FILE     render a screen to FILE and exit
   --screen NAME         screen for --screenshot: home, keyboard, results,
-                        detail, consoles, install, done, error
+                        detail, consoles, sources, install, done, error
   --demo                fill the screens with demo data
   --wait SECONDS        keep loading (images, details) before the screenshot
   --roms DIR            ROM root (default /userdata/roms)
-  --source NAME         catalogue: romspedia (default), emuland or romsgames
+  --source NAME         source: romspedia (default), emuland, romsgames or
+                        planetemu
   --offline             never touch the network (demo/testing)
   --frames N            stop after N frames (headless smoke test)
 """
@@ -290,6 +298,63 @@ EMULAND_CONSOLES = [
 EMULAND_SLUGS = {slug: (label, system, short, section)
                  for slug, label, system, short, section in EMULAND_CONSOLES}
 for _slug, _label, _system, _short, _section in EMULAND_CONSOLES:
+    SYSTEM_LABEL.setdefault(_system, (_label, _short))
+
+# planetemu.net ROM set page (/en/roms/<slug>?page=<letter>) -> Knulli folder.
+# A machine (/en/machine/<slug>) links to one or more sets, so the set slug is
+# used directly as the console slug and its games are browsed by letter. Its
+# game names are No-Intro names, so they line up with the archive.org sets.
+# Covers are AVIF screenshots, which some pygame builds cannot decode; the app
+# then simply shows no cover for it.
+PLANETEMU = "https://www.planetemu.net"
+PLANETEMU_CONSOLES = [
+    ("nintendo-super-nintendo-entertainment-system", "Super NES", "snes", "SNES"),
+    ("nintendo-nintendo-entertainment-system", "NES", "nes", "NES"),
+    ("nintendo-family-computer-disk-system-fds", "Famicom Disk System", "fds", "FDS"),
+    ("nintendo-nintendo-64", "Nintendo 64", "n64", "N64"),
+    ("nintendo-game-boy", "Game Boy", "gb", "GB"),
+    ("nintendo-game-boy-color", "Game Boy Color", "gbc", "GBC"),
+    ("nintendo-game-boy-advance", "Game Boy Advance", "gba", "GBA"),
+    ("nintendo-nintendo-ds-decrypted", "Nintendo DS", "nds", "NDS"),
+    ("nintendo-virtual-boy", "Virtual Boy", "virtualboy", "VB"),
+    ("sega-mega-drive", "Mega Drive", "megadrive", "MD"),
+    ("sega-master-system", "Master System", "mastersystem", "SMS"),
+    ("sega-game-gear", "Game Gear", "gamegear", "GG"),
+    ("sega-mega-cd-sega-cd", "Sega CD", "segacd", "SCD"),
+    ("sega-32x", "32X", "sega32x", "32X"),
+    ("sega-sg-1000", "SG-1000", "sg1000", "SG"),
+    ("sega-saturn", "Saturn", "saturn", "SAT"),
+    ("sega-dreamcast", "Dreamcast", "dreamcast", "DC"),
+    ("sony-playstation", "PlayStation", "psx", "PS1"),
+    ("panasonic-3do", "3DO", "3do", "3DO"),
+    ("atari-2600", "Atari 2600", "atari2600", "2600"),
+    ("atari-5200", "Atari 5200", "atari5200", "5200"),
+    ("atari-7800", "Atari 7800", "atari7800", "7800"),
+    ("atari-lynx", "Atari Lynx", "lynx", "LYNX"),
+    ("atari-jaguar", "Atari Jaguar", "jaguar", "JAG"),
+    ("atari-st-games-st", "Atari ST", "atarist", "ST"),
+    ("coleco-colecovision", "ColecoVision", "colecovision", "CV"),
+    ("mattel-intellivision", "Intellivision", "intellivision", "INTV"),
+    ("magnavox-odyssey2", "Odyssey\u00b2", "o2em", "O2"),
+    ("nec-pc-engine", "PC Engine", "pcengine", "PCE"),
+    ("nec-pc-engine-cd-turbografx-cd", "PC Engine CD", "pcenginecd", "PCE-CD"),
+    ("nec-pc-fx", "PC-FX", "pcfx", "PCFX"),
+    ("bandai-wonderswan", "WonderSwan", "wswan", "WS"),
+    ("bandai-wonderswan-color", "WonderSwan Color", "wswanc", "WSC"),
+    ("snk-neo-geo-cd", "Neo-Geo CD", "neogeocd", "NEOCD"),
+    ("snk-neo-geo-pocket", "Neo Geo Pocket", "ngp", "NGP"),
+    ("snk-neo-geo-pocket-color", "Neo Geo Pocket Color", "ngpc", "NGPC"),
+    ("commodore-amiga-games-adf", "Amiga", "amiga500", "AMI"),
+    ("commodore-c64-games-arcade-d64", "Commodore 64", "c64", "C64"),
+    ("amstrad-cpc-games-dsk", "Amstrad CPC", "amstradcpc", "CPC"),
+    ("apple-ii-games", "Apple II", "apple2", "A2"),
+    ("msx-various-rom", "MSX", "msx1", "MSX"),
+    ("sinclair-zx-spectrum-games-tzx", "ZX Spectrum", "zxspectrum", "ZX"),
+    ("mame-roms-merged", "MAME", "mame", "MAME"),
+]
+PLANETEMU_SLUGS = {slug: (label, system, short)
+                   for slug, label, system, short in PLANETEMU_CONSOLES}
+for _slug, _label, _system, _short in PLANETEMU_CONSOLES:
     SYSTEM_LABEL.setdefault(_system, (_label, _short))
 
 # Knulli's generated es_systems.cfg only contains a <system> when at least one
@@ -1058,6 +1123,119 @@ def emuland_letters(section_page, section, slug):
             if letter == "top" or (len(letter) == 1 and letter.isalpha())]
 
 
+# ---------------------------------------------------------------- planetemu --
+PLANETEMU_GAME_RE = re.compile(r"^/en/rom/([^/]+)/([^/]+)$")
+
+
+def _planetemu_image(src):
+    """Absolute, percent-encoded screenshot URL (planetemu puts spaces in it).
+
+    Its "no screenshot" placeholder is dropped, so a missing cover stays empty
+    instead of being fetched (pygame cannot read the SVG or the AVIF anyway).
+    """
+    src = htmllib.unescape(src or "").strip()
+    if src.startswith("//"):
+        src = "https:" + src
+    elif src.startswith("/"):
+        src = PLANETEMU + src
+    if not src.startswith(("http://", "https://")) or "noscreenshot" in src:
+        return ""
+    return urllib.parse.quote(src, safe=":/?&=#%+~")
+
+
+def planetemu_system(url):
+    """The set slug in /en/rom/<set>/<game> decides the Knulli system."""
+    match = PLANETEMU_GAME_RE.match(urllib.parse.urlsplit(url).path)
+    entry = PLANETEMU_SLUGS.get(match.group(1)) if match else None
+    return entry[1] if entry else None
+
+
+def planetemu_letters(listing):
+    """The A-Z (and 0-9) browse pages a planetemu set offers."""
+    found = re.findall(r"\?page=([A-Za-z0-9]+)", listing)
+    return [letter.upper() for letter in dict.fromkeys(found) if len(letter) == 1]
+
+
+def parse_planetemu_cards(page, entry):
+    """Game cards from a set page (/en/roms/<set>?page=<letter>)."""
+    out, seen = [], set()
+    for block in re.split(r"<li[^>]*data-name=", page)[1:]:
+        link = re.search(r'<a href="(/en/rom/[^"]+)"[^>]*>(.*?)</a>', block, re.S)
+        if not link:
+            continue
+        url = link.group(1)
+        if url in seen:
+            continue
+        name = re.search(r'<span class="screenshots__name">(.*?)</span>', link.group(2), re.S)
+        img = re.search(r'<img[^>]*src="([^"]+)"', link.group(2))
+        text = _strip_html(name.group(1)) if name else ""
+        if not text:
+            continue
+        seen.add(url)
+        out.append({"name": text, "url": url,
+                    "image": _planetemu_image(img.group(1) if img else ""),
+                    "system": entry[1], "console": entry[2]})
+    return out
+
+
+def parse_planetemu_search(page):
+    """Cards from /en/recherche?q=... (one <li> per hit)."""
+    out, seen = [], set()
+    for block in re.split(r'<li class="search-result search-result--overview">', page)[1:]:
+        block = block.split("</li>", 1)[0]
+        link = re.search(r'<a class="search-result__title" href="([^"]+)"[^>]*>(.*?)</a>',
+                         block, re.S)
+        if not link:
+            continue
+        url = urllib.parse.urlsplit(htmllib.unescape(link.group(1))).path
+        name = _strip_html(link.group(2))
+        system = planetemu_system(url)
+        if not name or not system or url in seen:
+            continue
+        seen.add(url)
+        out.append({"name": name, "url": url, "image": "",
+                    "system": system, "console": SYSTEM_LABEL.get(system, ("", ""))[1]})
+    return out
+
+
+def _planetemu_region(name):
+    have = {GOODTOOLS.get(t, t) for t in tags(name)}
+    for region, label in (("usa", "USA"), ("europe", "Europe"),
+                          ("japan", "Japan"), ("world", "World")):
+        if region in have:
+            return label
+    return ""
+
+
+def parse_planetemu_game_page(page, card=None):
+    """Detail fields from a planetemu game page (its name is a No-Intro name)."""
+    info = dict(card or {})
+    heading = re.search(r"<h1[^>]*>(.*?)</h1>", page, re.S)
+    if heading:
+        info["name"] = _strip_html(heading.group(1))
+    if not info.get("system"):
+        info["system"] = planetemu_system(info.get("url", ""))
+    fields = {}
+    for match in re.finditer(r"<dt[^>]*>(.*?)</dt>\s*<dd[^>]*>(.*?)</dd>", page, re.S):
+        fields[_strip_html(match.group(1)).lower()] = _strip_html(match.group(2))
+    info["filename"] = fields.get("archive", info.get("filename", ""))
+    if fields.get("size"):
+        info["size"] = fields["size"]
+    info["region"] = info.get("region") or _planetemu_region(info.get("name", ""))
+    shot = re.search(r'<img[^>]*class="[^"]*rom-detail__screenshot-img[^"]*"'
+                     r'[^>]*src="([^"]+)"', page)
+    if not shot:
+        shot = re.search(r'<img[^>]*src="(/screenshots/[^"]+)"', page)
+    if shot:
+        info["image"] = _planetemu_image(shot.group(1))
+    info["desc"] = info.get("desc", "")
+    info["rating"] = info.get("rating")
+    info["votes"] = info.get("votes")
+    info["console"] = (SYSTEM_LABEL.get(info.get("system"), ("", ""))[1]
+                       or info.get("console", ""))
+    return info
+
+
 # ---------------------------------------------------------------- network ----
 class HttpError(Exception):
     pass
@@ -1177,6 +1355,8 @@ class Catalog:
 
     key = "romsgames"
     label = "romsgames.net"
+    short = "RG"                       # badge on the source picker
+    note = "Box art and quick search"
     consoles = CONSOLES
     slugs = SLUGS
 
@@ -1217,6 +1397,8 @@ class Romspedia:
 
     key = "romspedia"
     label = "romspedia.com"
+    short = "RP"
+    note = "Box art, ratings and descriptions"
     consoles = ROMSPEDIA_CONSOLES
     slugs = ROMSPEDIA_SLUGS
 
@@ -1248,6 +1430,8 @@ class EmuLand:
 
     key = "emuland"
     label = "emu-land.net"
+    short = "EL"
+    note = "Screenshots and alternate titles"
     consoles = EMULAND_CONSOLES
     slugs = EMULAND_SLUGS
 
@@ -1302,7 +1486,61 @@ class EmuLand:
         return parse_emuland_game_page(text, card)
 
 
-CATALOGUES = {"romspedia": Romspedia, "emuland": EmuLand, "romsgames": Catalog}
+class PlanetEmu:
+    """The public planetemu.net pages (its own download links are not used).
+
+    A set page lists its games by letter (0-9, A-Z), which the app shows as a
+    page. The set's own slug is the console slug, so no machine lookup is
+    needed; the game names are No-Intro names and match the archive.org sets.
+    """
+
+    key = "planetemu"
+    label = "planetemu.net"
+    short = "PE"
+    note = "No-Intro names and file sizes"
+    consoles = PLANETEMU_CONSOLES
+    slugs = PLANETEMU_SLUGS
+
+    def __init__(self, http):
+        self.http = http
+        self._letters = {}
+
+    def search(self, query):
+        q = urllib.parse.quote_plus(query.strip())
+        text = self.http.get_text(f"{PLANETEMU}/en/recherche?q={q}")
+        return parse_planetemu_search(text)[:60]
+
+    def _pages(self, slug):
+        """The browse letters a set offers, read once and cached for the session."""
+        if slug in self._letters:
+            return self._letters[slug]
+        if slug not in PLANETEMU_SLUGS:
+            self._letters[slug] = None
+            return None
+        try:
+            text = self.http.get_text(f"{PLANETEMU}/en/roms/{slug}")
+        except HttpError:                       # transient: do not cache the miss
+            return None
+        letters = planetemu_letters(text)
+        self._letters[slug] = letters or None
+        return self._letters[slug]
+
+    def console(self, slug, page=1):
+        page = max(1, int(page))
+        letters = self._pages(slug)
+        if not letters:
+            return [], 1, 1
+        page = min(page, len(letters))
+        text = self.http.get_text(f"{PLANETEMU}/en/roms/{slug}?page={letters[page - 1]}")
+        return parse_planetemu_cards(text, PLANETEMU_SLUGS[slug]), page, len(letters)
+
+    def details(self, card):
+        text = self.http.get_text(abs_url(card["url"], PLANETEMU))
+        return parse_planetemu_game_page(text, card)
+
+
+CATALOGUES = {"romspedia": Romspedia, "emuland": EmuLand, "romsgames": Catalog,
+              "planetemu": PlanetEmu}
 
 
 # ---------------------------------------------------------------- rom files --
@@ -1951,6 +2189,12 @@ class Images:
 # ---------------------------------------------------------------- app -------
 ROWS = 6              # result rows on screen
 CONSOLE_ROWS = 5      # console rows on screen
+SOURCE_ROWS = 4       # source rows on the source picker
+HOME_TILES = (        # the home screen's tiles, (label, subtitle); None = source
+    ("SEARCH", "find a game by name"),
+    ("CONSOLES", "browse every game"),
+    ("SOURCE", None),
+)
 ROW_H, ROW_GAP = 60, 3     # result row height and the gap between rows
 
 DEMO_RESULTS = [
@@ -2029,6 +2273,9 @@ class App:
         self.detail_loading = False
         self.console_sel = 0
         self.console_top = 0
+        self.source_sel = list(self.catalogues).index(self.catalogue)
+        self.source_top = 0
+        self.source_from = "home"          # screen the source picker returns to
         self.job = None
         self.reload_scheduled = False
         self.exit_at = 0.0
@@ -2042,15 +2289,41 @@ class App:
         """The active catalogue's consoles, minus systems Knulli doesn't emulate."""
         return [c for c in self.catalog.consoles if self.supports(c[2])]
 
-    def switch_catalogue(self):
-        keys = list(self.catalogues)
-        self.catalogue = keys[(keys.index(self.catalogue) + 1) % len(keys)]
-        self.catalog = self.catalogues[self.catalogue]
+    def catalogue_keys(self):
+        """The source keys, in the order the picker shows them."""
+        return list(self.catalogues)
+
+    def set_catalogue(self, key, announce=True):
+        """Make `key` the active source and reset everything that depends on it."""
+        if key not in self.catalogues:
+            key = "romspedia"
+        self.catalogue = key
+        self.catalog = self.catalogues[key]
         self.consoles = self.available_consoles()
         self.console_sel = self.console_top = 0
+        self.source_sel = self.catalogue_keys().index(key)
         self.new_gen()
-        self.snd.play("ok")
-        self.say(f"Catalogue: {self.catalog.label}", None)
+        if announce:
+            self.snd.play("ok")
+            self.say(f"Source: {self.catalog.label}", None)
+
+    def step_source(self, d):
+        """Move to the next/previous source (L1/R1 on the home and console lists)."""
+        keys = self.catalogue_keys()
+        self.set_catalogue(keys[(keys.index(self.catalogue) + d) % len(keys)])
+
+    def switch_catalogue(self):
+        """Cycle to the next source (kept for the old keyboard shortcut and tests)."""
+        self.step_source(1)
+
+    def open_sources(self, origin=None):
+        """Show the source picker, remembering the screen it was opened from."""
+        self.source_from = origin if origin in ("home", "consoles") else self.state
+        if self.source_from not in ("home", "consoles"):
+            self.source_from = "home"
+        self.source_sel = self.catalogue_keys().index(self.catalogue)
+        self.source_top = 0
+        self.state = "sources"
 
     def log(self, msg):
         line = time.strftime("%Y-%m-%d %H:%M:%S ") + str(msg)
@@ -2197,7 +2470,8 @@ class App:
     # ---------------------------------------------------------- actions
     def open_keyboard(self, query=None):
         self.query = "" if query is None else query
-        self.kb_index = 0
+        keys = self.kb_keys()
+        self.kb_index = keys.index(self.KB_START) if self.KB_START in keys else 0
         if self.state in ("home", "consoles"):
             self.search_from = self.state
         elif self.state == "results" and self.results_source[0] == "console":
@@ -2380,11 +2654,16 @@ class App:
                     pass
 
     # ---------------------------------------------------------- input
+    # QWERTY, in the same order as Knulli's own on-screen keyboard: the number
+    # row on top, then the three letter rows. Every row has the same width, so
+    # D-pad up/down moves exactly one row and left/right one key.
+    KB_COLS = 10
+    KB_START = "Q"                    # the highlight starts on the first letter
     KEYBOARD_LAYOUT = [
-        list("ABCDEFGHIJ"),
-        list("KLMNOPQRST"),
-        list("UVWXYZ0123"),
-        list("456789") + ["SPACE", "-", "DEL", "CLEAR"],
+        list("1234567890"),
+        list("QWERTYUIOP"),
+        list("ASDFGHJKL-"),
+        list("ZXCVBNM") + ["SPACE", "DEL", "CLEAR"],
     ]
 
     def kb_keys(self):
@@ -2397,24 +2676,54 @@ class App:
 
     def handle_home(self):
         i = self.input
-        if (i.menu_left() or i.menu_up()) and self.home_sel != 0:
-            self.home_sel = 0
+        if (i.menu_left() or i.menu_up()) and self.home_sel > 0:
+            self.home_sel -= 1
             self.snd.play("move")
-        if (i.menu_right() or i.menu_down()) and self.home_sel != 1:
-            self.home_sel = 1
+        if (i.menu_right() or i.menu_down()) and self.home_sel < len(HOME_TILES) - 1:
+            self.home_sel += 1
             self.snd.play("move")
         if i.hit("a"):
             self.snd.play("ok")
             if self.home_sel == 0:
                 self.open_keyboard("")
-            else:
+            elif self.home_sel == 1:
                 self.open_consoles()
+            else:
+                self.open_sources("home")
         elif i.hit("start"):
             self.open_keyboard("")
         elif i.hit("x"):
-            self.switch_catalogue()
+            self.open_sources("home")
+        elif i.hit("l1"):
+            self.step_source(-1)
+        elif i.hit("r1"):
+            self.step_source(1)
         elif i.hit("y"):
             self.refresh_and_quit()
+
+    def handle_sources(self):
+        i = self.input
+        keys = self.catalogue_keys()
+        if i.menu_up() and self.source_sel > 0:
+            self.source_sel -= 1
+            self.snd.play("move")
+        if i.menu_down() and self.source_sel < len(keys) - 1:
+            self.source_sel += 1
+            self.snd.play("move")
+        if i.hit("l1"):
+            self.source_sel = (self.source_sel - 1) % len(keys)
+            self.snd.play("move")
+        if i.hit("r1"):
+            self.source_sel = (self.source_sel + 1) % len(keys)
+            self.snd.play("move")
+        self.source_top = clamp(self.source_top, self.source_sel - SOURCE_ROWS + 1, self.source_sel)
+        self.source_top = clamp(self.source_top, 0, max(0, len(keys) - SOURCE_ROWS))
+        if i.hit("a"):
+            self.set_catalogue(keys[self.source_sel])
+            self.state = self.source_from
+        elif i.hit("b") or i.hit("select"):
+            self.snd.play("back")
+            self.state = self.source_from
 
     def handle_keyboard(self):
         i = self.input
@@ -2429,11 +2738,11 @@ class App:
         if i.menu_right() and self.kb_index < len(keys) - 1:
             self.kb_index += 1
             self.snd.play("move")
-        if i.menu_up() and self.kb_index >= 10:
-            self.kb_index -= 10
+        if i.menu_up() and self.kb_index >= self.KB_COLS:
+            self.kb_index -= self.KB_COLS
             self.snd.play("move")
-        if i.menu_down() and self.kb_index < len(keys) - 10:
-            self.kb_index += 10
+        if i.menu_down() and self.kb_index < len(keys) - self.KB_COLS:
+            self.kb_index += self.KB_COLS
             self.snd.play("move")
 
         def add(ch):
@@ -2552,7 +2861,11 @@ class App:
             self.state = "home"
             self.snd.play("back")
         elif i.hit("x"):
-            self.switch_catalogue()
+            self.open_sources("consoles")
+        elif i.hit("l1"):
+            self.step_source(-1)
+        elif i.hit("r1"):
+            self.step_source(1)
         elif i.hit("start"):
             self.open_keyboard("")
 
@@ -2681,15 +2994,13 @@ class App:
     def draw_home(self):
         self.chrome("browse & install", f"{human_size(self.free_space())} free")
         self.text("Fill your handheld from the couch.", 15, C_DIM, (26, 64))
-        tiles = [
-            (pygame.Rect(24, 92, 284, 124), "SEARCH", "find a game by name"),
-            (pygame.Rect(332, 92, 284, 124), "CONSOLES", "browse every game"),
-        ]
-        for n, (rect, label, sub) in enumerate(tiles):
+        for n, (label, sub) in enumerate(HOME_TILES):
+            rect = pygame.Rect(24 + n * 200, 92, 192, 124)
             self.button(rect, "", self.home_sel == n)
-            self.text(label, 26, C_TEXT if self.home_sel == n else C_DIM,
-                      (rect.centerx, rect.y + 46), "center", bold=True)
-            self.text(sub, 13, C_DIM2, (rect.centerx, rect.y + 80), "center")
+            self.text(label, 21, C_TEXT if self.home_sel == n else C_DIM,
+                      (rect.centerx, rect.y + 44), "center", bold=True)
+            self.text(ellipsize(self.font(12), sub or self.catalog.label, rect.w - 16), 12,
+                      C_DIM2, (rect.centerx, rect.y + 78), "center")
             if self.home_sel == n:
                 pygame.draw.polygon(self.screen, C_ACCENT, [
                     (rect.centerx - 7, rect.bottom - 17), (rect.centerx + 7, rect.bottom - 17),
@@ -2701,7 +3012,7 @@ class App:
         rows = [
             ("ROM folder", self.roms),
             ("Free space", human_size(self.free_space())),
-            ("Catalogue", f"{self.catalog.label}  (X to switch)"),
+            ("Source", self.catalog.label),
             ("ROM files", "archive.org no-intro sets"),
         ]
         y = 272
@@ -2710,8 +3021,9 @@ class App:
             self.text(ellipsize(self.font(14), value, 410), 14, C_TEXT, (168, y))
             y += 28
         self.text("Only download games you own.", 12, C_GOLD, (40, 396), bold=True)
-        self.footer([("A", "open"), ("START", "search"), ("X", "catalogue"),
-                     ("Y", "refresh & exit"), ("SELECT+START", "quit")])
+        self.footer([("A", "open"), ("START", "search"), ("X", "source"),
+                     ("L1/R1", "switch"), ("Y", "refresh & exit"),
+                     ("SELECT+START", "quit")])
 
     def draw_keyboard(self):
         self.chrome("search", f"{len(self.query)}/40")
@@ -2726,11 +3038,12 @@ class App:
             caret_x = 40 + min(self.font(24, True).size(self.query)[0], 540) + 2
             pygame.draw.rect(self.screen, C_ACCENT, (caret_x, box.y + 11, 2, 24))
         keys = self.kb_keys()
-        kw, kh, gap = 56, 40, 4
+        kh, gap = 40, 4
+        kw = (W - 48 - gap * (self.KB_COLS - 1)) // self.KB_COLS
         for n, key in enumerate(keys):
             if key is None:
                 continue
-            row, col = divmod(n, 10)
+            row, col = divmod(n, self.KB_COLS)
             rect = pygame.Rect(24 + col * (kw + gap), 120 + row * (kh + gap), kw, kh)
             selected = n == self.kb_index
             pygame.draw.rect(self.screen, C_PANEL2 if selected else C_PANEL, rect, border_radius=6)
@@ -2851,8 +3164,9 @@ class App:
             self.footer([("B", "back")])
 
     def draw_consoles(self):
-        self.chrome("consoles", f"{len(self.consoles)} listed")
-        self.text("Pick a console, then browse its games.", 14, C_DIM, (24, 58))
+        self.chrome("consoles", self.catalog.label)
+        self.text(f"Pick a console, then browse its games. Source: {self.catalog.label}.",
+                  14, C_DIM, (24, 58))
         for n in range(self.console_top, min(len(self.consoles),
                                              self.console_top + CONSOLE_ROWS)):
             slug, label, system, short = self.consoles[n][:4]
@@ -2876,8 +3190,42 @@ class App:
             frac = self.console_sel / max(1, len(self.consoles) - 1)
             top = 84 + int(frac * (CONSOLE_ROWS * 70 - 40))
             pygame.draw.rect(self.screen, C_LINE, (W - 4, top, 3, 40), border_radius=1)
-        self.footer([("A", "browse"), ("B", "back"), ("START", "search"),
-                     ("X", "catalogue")])
+        self.footer([("A", "browse"), ("B", "back"), ("X", "source"),
+                     ("L1/R1", "switch"), ("START", "search")])
+
+    def draw_sources(self):
+        keys = self.catalogue_keys()
+        self.chrome("sources", f"{self.source_sel + 1}/{len(keys)}")
+        self.text("Where ROM Shelf looks for games. A picks, B goes back.", 13, C_DIM,
+                  (24, 58))
+        for n in range(self.source_top, min(len(keys), self.source_top + SOURCE_ROWS)):
+            key = keys[n]
+            catalog = self.catalogues[key]
+            y = 84 + (n - self.source_top) * 74
+            rect = pygame.Rect(12, y, 616, 70)
+            selected = n == self.source_sel
+            active = key == self.catalogue
+            pygame.draw.rect(self.screen, C_PANEL2 if selected else C_PANEL, rect,
+                             border_radius=8)
+            pygame.draw.rect(self.screen, C_ACCENT if selected else C_LINE, rect,
+                             2 if selected else 1, border_radius=8)
+            badge = pygame.Rect(rect.x + 12, rect.y + 11, 54, 48)
+            pygame.draw.rect(self.screen, scale_col(C_ACCENT, 0.18), badge, border_radius=6)
+            pygame.draw.rect(self.screen, C_ACCENT if selected else C_LINE, badge, 1,
+                             border_radius=6)
+            self.text(getattr(catalog, "short", "??"), 16, C_ACCENT, badge.center,
+                      "center", bold=True)
+            self.text(getattr(catalog, "label", key), 19, C_TEXT, (rect.x + 78, rect.y + 8),
+                      bold=True)
+            self.text(ellipsize(self.font(13), getattr(catalog, "note", ""), 380), 13,
+                      C_DIM, (rect.x + 78, rect.y + 36))
+            if active:
+                self.chip(rect.right - 98, rect.y + 24, "ACTIVE", C_OK)
+        if len(keys) > SOURCE_ROWS:
+            frac = self.source_sel / max(1, len(keys) - 1)
+            top = 84 + int(frac * (SOURCE_ROWS * 74 - 44))
+            pygame.draw.rect(self.screen, C_LINE, (W - 4, top, 3, 44), border_radius=1)
+        self.footer([("A", "use this source"), ("B", "back"), ("L1/R1", "move")])
 
     def draw_install(self):
         job = self.job or {}
@@ -2955,7 +3303,7 @@ class App:
         self.results = [{"name": n, "system": s, "url": u, "image": img,
                          "console": SYSTEM_LABEL[s][1]} for n, s, u, img in DEMO_RESULTS]
         self.query = "mario"
-        self.kb_index = 21
+        self.kb_index = self.kb_keys().index("M")
         self.detail = dict(DEMO_INFO)
         self.detail_loading = False
         self.results_loading = False
@@ -2966,6 +3314,8 @@ class App:
         self.home_sel = 0
         self.console_sel = 0
         self.console_top = 0
+        self.source_sel = list(self.catalogues).index("planetemu")
+        self.source_top = 0
         if screen in ("install", "done", "error"):
             self.state = "install"
             self.job = {
@@ -2984,7 +3334,7 @@ class App:
                                      "so there is nothing to download")
         else:
             self.state = screen if screen in ("home", "keyboard", "results", "detail",
-                                              "consoles") else "results"
+                                              "consoles", "sources") else "results"
 
 
 def main(argv):

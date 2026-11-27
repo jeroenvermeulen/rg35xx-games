@@ -22,11 +22,11 @@ if [[ -n "${SSHPASS:-}" ]] && command -v sshpass >/dev/null; then
 fi
 
 echo "==> Copying ROM Shelf to $HOST:$DEST"
-"${SSH[@]}" "$HOST" "mkdir -p '$DEST'"
-"${SCP[@]}" "$SRC/romshelf.pygame" "$HOST:$DEST/"
+"${SSH[@]}" "$HOST" "mkdir -p '$DEST'" || { echo "ERROR connecting over SSH"; exit 1; }
+"${SCP[@]}" "$SRC/romshelf.pygame" "$HOST:$DEST/" || { echo "ERROR copying using SCP"; exit 1; }
 
 echo "==> Rendering a cover image and registering the app"
-"${SSH[@]}" "$HOST" bash -s <<'REMOTE'
+"${SSH[@]}" "$HOST" bash -s <<'REMOTE' || { echo "ERROR creating file using SSH"; exit 1; }
 set -e
 SYS=/userdata/roms/pygame
 cd "$SYS/romshelf"
