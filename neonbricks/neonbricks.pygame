@@ -655,6 +655,11 @@ class Game:
                 if rnd.random() < 0.75:
                     r = pygame.Rect(BRICK_X0 + col * CELL_W, 300 + row * CELL_H, BRICK_W, BRICK_H)
                     self.draw_neon_rect(layer, r, HP_COLORS[3 - row])
+        # dark backing panel so the menu text stays readable over the bricks
+        panel = pygame.Surface((300, 132), pygame.SRCALPHA)
+        pygame.draw.rect(panel, (6, 4, 20, 215), panel.get_rect(), border_radius=10)
+        pygame.draw.rect(panel, (*C_FRAME, 160), panel.get_rect(), 2, border_radius=10)
+        layer.blit(panel, panel.get_rect(center=(W // 2, 380)))
         return layer
 
     def draw_neon_rect(self, surf, rect, col, radius=3):
@@ -1221,7 +1226,7 @@ class Game:
     def draw_menu(self, f, items, y0):
         for i, item in enumerate(items):
             sel = i == self.menu_idx
-            col = C_TEXT if sel else C_DIM
+            col = C_TEXT if sel else (185, 175, 225)
             r = self.draw_text(f, item, 24, col, (W // 2, y0 + i * 40), glow=sel)
             if sel:
                 pulse = 4 + int(2 * math.sin(self.t * 8))
