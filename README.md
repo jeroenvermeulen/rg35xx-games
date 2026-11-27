@@ -5,6 +5,7 @@ Small games and tools for the Anbernic RG35XX-2024 running [Knulli](https://knul
 - **Neon Bricks** - a neon brick-breaker in pygame.
 - **ROM Shelf** - browse a ROM catalogue on the handheld and install games, box art included.
 - **Pocket Coder** - a coding agent on the handheld, powered by Claude: ask it to explain, fix or change the games here.
+- **Retrotrivia** - a retrogaming quiz by lbrpdx that comes with Batocera / Knulli, copied from the device.
 
 ## Setting up a computer
 
@@ -260,6 +261,12 @@ python3 -m unittest tests.test_pocketcoder -v        # tests; uses a local fake 
 ```
 
 `--screen` accepts `chat`, `compose`, `approve`, `menu` and `setup`. On a desktop with no controller, the keyboard types straight into the message box. Set `POCKETCODER_FONT_DIR` to a folder with the DejaVu fonts so screenshots look like they do on the device.
+
+## Retrotrivia
+
+A trivia game about retro games, by [lbrpdx](https://github.com/lbrpdx/retrotrivia). It comes preinstalled with Batocera / Knulli. This copy was taken from the handheld's `/userdata/roms/pygame/retrotrivia`. It's LGPL v3, and [retrotrivia/README.md](retrotrivia/README.md) is the author's own and must stay unchanged.
+
+`retrotrivia/media/` holds the menu image and manual, which live outside the game folder on the device: `/userdata/roms/pygame/images/retrotrivia.png` and `/userdata/roms/pygame/manuals/retrotrivia-manual.pdf`. The game's `gamelist.xml` entry points at them.
 
 ## Menu images for your ROMs
 
