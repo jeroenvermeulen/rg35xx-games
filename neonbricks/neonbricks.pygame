@@ -438,7 +438,7 @@ class Sounds:
         # rising pentatonic notes for brick combos
         for i, f in enumerate((523, 587, 659, 784, 880, 1047, 1175, 1319)):
             self._add(f"brick{i}", [(f, f * 0.98, 0.08, sq)], 0.18)
-        # background music: stream a Knulli track (CC-BY 4.0, knulli.org) if present
+        # background music: stream midnight_drive.ogg (see MUSIC_FILE) if present
         self.stream = False
         try:
             pygame.mixer.music.load(MUSIC_FILE)
