@@ -3,3 +3,4 @@ __pycache__/
 save.json
 log.txt
 cover.png
+.venv/

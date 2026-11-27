@@ -6,6 +6,17 @@ Small games and tools for the Anbernic RG35XX-2024 running [Knulli](https://knul
 - **ROM Shelf** - browse a ROM catalogue on the handheld and install games, box art included.
 - **Pocket Coder** - a coding agent on the handheld, powered by Claude: ask it to explain, fix or change the games here.
 
+## Setting up a computer
+
+The games, their `--windowed` and `--screenshot` modes, and the tests need pygame. Make a virtualenv in `.venv` with the same Python and pygame as the handheld (Python 3.12, pygame 2.5.2):
+
+```sh
+brew install python@3.12        # once; pygame 2.5.2 has no wheels for newer Pythons
+./tools/setup_venv.sh           # creates .venv from requirements.txt (--fresh starts over)
+source .venv/bin/activate       # then the python3 commands below use it
+python3 -m unittest discover -s tests -v
+```
+
 ## Neon Bricks
 
 A neon brick-breaker written in Python with pygame. It installs as a game of Knulli's **Pygame** system, which already includes pygame, so there's nothing to compile.

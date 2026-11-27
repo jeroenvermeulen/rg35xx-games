@@ -45,7 +45,9 @@ device copy. Deploying without checking first throws away the on-device edits.
    with the folders here. A new game the user wants to keep belongs in the repo
    as its own folder.
 
-4. Then make your edits, run the tests in `tests/`, and deploy.
+4. Then make your edits, run the tests in `tests/`, and deploy. The system
+   `python3` has no pygame: use `.venv/bin/python -m unittest discover -s tests`
+   (create the venv with `./tools/setup_venv.sh` if it's missing).
 
 If the device can't be reached (it's often not on Wi-Fi, and may not be plugged
 in), say so before editing, and don't deploy over the device copy without
