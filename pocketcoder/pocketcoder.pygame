@@ -977,7 +977,8 @@ class Agent:
     def save(self):
         items, _ = self.transcript.snapshot()
         data = {"version": 1, "model": MODEL, "messages": self.messages, "items": items,
-                "cost": self.cost, "effort": self.effort, "last_input": self.last_input}
+                "cost": self.cost, "effort": self.effort, "last_input": self.last_input,
+                "auto_edits": self.auto_edits, "auto_commands": self.auto_commands}
         try:
             os.makedirs(self.config_dir, exist_ok=True)
             tmp = self.chat_path + ".tmp"
@@ -1000,6 +1001,8 @@ class Agent:
         self.last_input = int(data.get("last_input") or 0)
         if data.get("effort") in EFFORTS:
             self.effort = data["effort"]
+        self.auto_edits = data.get("auto_edits") is True
+        self.auto_commands = data.get("auto_commands") is True
         items = [i for i in data.get("items") or [] if isinstance(i, dict)]
         for i in items:
             if i.get("status") == "run":
@@ -2897,8 +2900,10 @@ class App:
             a.effort = EFFORTS[n]
         elif key == "edits":
             a.auto_edits = not a.auto_edits
+            a.save()
         elif key == "commands":
             a.auto_commands = not a.auto_commands
+            a.save()
         elif key == "quit":
             self.running = False
         self.snd.play("ok")

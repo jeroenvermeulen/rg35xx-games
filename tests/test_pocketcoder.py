@@ -502,8 +502,28 @@ class AgentTests(unittest.TestCase):
                          str(self.d.base), str(self.d.cfg))
         self.assertTrue(again.load())
         self.assertEqual(again.messages, agent.messages)
+        self.assertFalse(again.auto_edits)
         self.assertTrue(again.new_chat())
         self.assertFalse((self.d.cfg / "chat.json").exists())
+
+
+    def test_allow_all_switches_survive_a_restart(self):
+        agent, _ = self.agent([])
+        app = pc.App(pygame.Surface((pc.W, pc.H)), headless=True, workspace=str(self.d.ws),
+                     read_root=str(self.d.base), config_dir=str(self.d.cfg),
+                     api_url=self.fake.url)
+        app.state = "menu"
+        app.menu_sel = [k for k, *_ in app.menu_items()].index("edits")
+        app.input.pressed = {"a"}
+        app.handle_menu()                   # saved straight away, no message needed
+        self.assertTrue(app.agent.auto_edits)
+        again = pc.Agent(pc.Api("k", self.fake.url), pc.Transcript(), str(self.d.ws),
+                         str(self.d.base), str(self.d.cfg))
+        self.assertTrue(again.load())
+        self.assertTrue(again.auto_edits)
+        self.assertFalse(again.auto_commands)
+        again.new_chat()                    # a new chat asks again
+        self.assertFalse(again.auto_edits)
 
 
 class AppTests(unittest.TestCase):
