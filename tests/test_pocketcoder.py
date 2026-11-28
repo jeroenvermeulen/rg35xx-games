@@ -385,6 +385,106 @@ class EditorTests(unittest.TestCase):
         self.assertEqual(self.asked, [])
 
 
+class ToolsFolderTests(unittest.TestCase):
+    """With tools_dir, Claude may also change Knulli's Tools folder, Pocket Coder included."""
+
+    def setUp(self):
+        self.d = Dirs()
+        self.tools = self.d.base / "roms" / "tools"
+        (self.tools / "romshelf").mkdir(parents=True)
+        (self.tools / "pocketcoder").mkdir()
+        self.shelf = self.tools / "romshelf" / "romshelf.pygame"
+        self.shelf.write_text("PAGE = 20\n")
+        self.me = self.tools / "pocketcoder" / "pocketcoder.pygame"
+        self.me.write_text("FPS = 30\nprint('pocket coder')\n")
+        self.asked = []
+
+        def ask(kind, title, lines):
+            self.asked.append((kind, title, lines))
+            return "yes"
+
+        self.t = pc.Tools(str(self.d.ws), str(self.d.base), str(self.d.cfg), ask,
+                          pc.Transcript(), threading.Event(), tools_dir=str(self.tools),
+                          self_path=str(self.me))
+
+    def tearDown(self):
+        self.d.cleanup()
+
+    def edit(self, **args):
+        return self.t.run({"id": "t", "name": "str_replace_based_edit_tool", "input": args})
+
+    def test_edits_in_tools_folder_with_backup(self):
+        text, err, _ = self.edit(command="str_replace", path=str(self.shelf),
+                                 old_str="PAGE = 20", new_str="PAGE = 30")
+        self.assertFalse(err, text)
+        self.assertEqual(self.shelf.read_text(), "PAGE = 30\n")
+        (backup,) = (self.d.cfg / "backups").rglob("romshelf.pygame")
+        self.assertEqual(backup.read_text(), "PAGE = 20\n")
+        # relative to the workspace works too, and the workspace still does
+        self.assertEqual(self.t.resolve("../tools/romshelf/romshelf.pygame", write=True),
+                         str(self.shelf))
+        self.assertTrue(self.t.resolve("neonbricks/neonbricks.pygame", write=True))
+
+    def test_other_folders_still_refused(self):
+        for path in (str(self.d.base / "roms" / "snes" / "x.txt"),
+                     str(self.d.base / "system" / "x")):
+            with self.assertRaises(ValueError):
+                self.t.resolve(path, write=True)
+        os.symlink(self.d.cfg, self.tools / "sneaky")
+        with self.assertRaises(ValueError):
+            self.t.resolve(str(self.tools / "sneaky" / "api_key"))
+
+    def test_without_tools_dir_the_folder_is_read_only(self):
+        t = pc.Tools(str(self.d.ws), str(self.d.base), str(self.d.cfg), None,
+                     pc.Transcript(), threading.Event())
+        self.assertTrue(t.resolve(str(self.shelf)))
+        with self.assertRaises(ValueError):
+            t.resolve(str(self.shelf), write=True)
+
+    def test_own_code_must_still_compile(self):
+        before = self.me.read_text()
+        for args in ({"command": "str_replace", "old_str": "FPS = 30", "new_str": "FPS = = 30"},
+                     {"command": "insert", "insert_line": 1, "insert_text": "def broken("},
+                     {"command": "create", "file_text": "print('x'"}):
+            text, err, _ = self.edit(path=str(self.me), **args)
+            self.assertTrue(err, args)
+            self.assertIn("would not compile", text)
+        self.assertEqual(self.me.read_text(), before)
+        self.assertEqual(self.asked, [])               # refused before asking
+        text, err, _ = self.edit(command="str_replace", path=str(self.me),
+                                 old_str="FPS = 30", new_str="FPS = 60")
+        self.assertFalse(err, text)
+        self.assertIn("FPS = 60", self.me.read_text())
+
+    def test_other_files_may_be_broken_on_the_way(self):
+        text, err, _ = self.edit(command="str_replace", path=str(self.shelf),
+                                 old_str="PAGE = 20", new_str="PAGE = = 20")
+        self.assertFalse(err, text)
+
+    def test_recursive_grep_in_tools_runs_without_asking(self):
+        ws, cfg = str(self.d.ws), str(self.d.cfg)
+        cmd = f"grep -rn PAGE {self.tools}"
+        self.assertFalse(pc.is_safe_command(cmd, ws, cfg))
+        self.assertTrue(pc.is_safe_command(cmd, ws, cfg, [str(self.tools)]))
+        self.assertFalse(pc.is_safe_command(f"grep -rn key {self.d.base}", ws, cfg,
+                                            [str(self.tools)]))
+
+    def test_agent_prompt_and_context_mention_tools(self):
+        agent = pc.Agent(pc.Api("k", "http://127.0.0.1:9"), pc.Transcript(), str(self.d.ws),
+                         str(self.d.base), str(self.d.cfg), tools_dir=str(self.tools))
+        self.assertIn(f"write only inside the workspace and {self.tools}", agent.system)
+        self.assertIn("Knulli's Tools system, and you may change it too", agent.system)
+        agent.add_user_text("hi")
+        context = agent.messages[0]["content"][0]["text"]
+        self.assertIn("neonbricks/neonbricks.pygame", context)
+        self.assertIn(f"Apps in {self.tools}: pocketcoder/pocketcoder.pygame (2 lines), "
+                      "romshelf/romshelf.pygame (1 lines)", context)
+        plain = pc.Agent(pc.Api("k", "http://127.0.0.1:9"), pc.Transcript(), str(self.d.ws),
+                         str(self.d.base), str(self.d.cfg))
+        self.assertIn("read them but not change them", plain.system)
+        self.assertNotIn("{", plain.system.split("Workspace:")[1][:400])
+
+
 class AgentTests(unittest.TestCase):
     def setUp(self):
         self.d = Dirs()
@@ -829,6 +929,26 @@ class AppTests(unittest.TestCase):
             self.assertEqual(len(fake.requests), 1)
         finally:
             fake.close()
+
+    def test_bar_holds_still_while_highlighted(self):
+        app = self.app()
+        app.state = "compose"
+        app.set_draft("make the ")
+        app.guesser = pc.Guesser("k", "http://127.0.0.1:9")
+        app.kb.row, app.kb.col = -1, 1      # on the bar's middle slot
+        shown = app.bar_words()
+        self.assertEqual(shown[0], "game")
+        app.guesser.results[("make the ", "")] = ["speed", "lives"]   # a late guess
+        self.assertEqual(app.bar_words(), shown)
+        app.input.pressed = {"a"}
+        app.handle_compose()
+        self.assertEqual(app.draft, "make the game ")   # what was on screen
+        app.bar_words()                     # the next frame shows this draft's words
+        app.set_draft("make the ")          # the draft changed: the guess shows up
+        self.assertEqual(app.bar_words()[0], "speed")
+        app.kb.row = 0                      # off the bar it follows along too
+        app.guesser.results[("make the ", "")] = ["lives"]
+        self.assertEqual(app.bar_words()[0], "lives")
 
     def test_the_guesses_switch_is_saved(self):
         app = self.app()

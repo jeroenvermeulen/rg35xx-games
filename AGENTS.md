@@ -3,8 +3,9 @@
 ## The device may have newer code than this repo
 
 Pocket Coder (`pocketcoder/`) is a coding agent that runs on the handheld. It can
-edit any file under `/userdata/roms/pygame` on the device, and create new games
-there. Those edits exist only on the device until someone copies them back.
+edit any file under `/userdata/roms/pygame` and `/userdata/roms/tools` on the
+device (so ROM Shelf and Pocket Coder itself too), and create new games and
+tools there. Those edits exist only on the device until someone copies them back.
 
 So the copy in this repo may be out of date, and every `deploy.sh` overwrites the
 device copy. Deploying without checking first throws away the on-device edits.
@@ -23,10 +24,9 @@ device copy. Deploying without checking first throws away the on-device edits.
    | `retrotrivia/*` | `/userdata/roms/pygame/retrotrivia/*` (no deploy script yet) |
    | `amber/amber.pygame` | `/userdata/roms/pygame/amber/amber.pygame` (no deploy script yet) |
 
-   ROM Shelf and Pocket Coder live under Tools, outside Pocket Coder's
-   workspace, so it can't change them. Older installs had them under Pygame:
-   if `/userdata/roms/pygame/romshelf` or `/userdata/roms/pygame/pocketcoder`
-   still exists, diff that copy too.
+   ROM Shelf and Pocket Coder live under Tools. Older installs had them under
+   Pygame: if `/userdata/roms/pygame/romshelf` or
+   `/userdata/roms/pygame/pocketcoder` still exists, diff that copy too.
 
    Over USB (adb):
 
@@ -50,9 +50,9 @@ device copy. Deploying without checking first throws away the on-device edits.
    repo also has changes the device lacks (an older deploy), merge the two
    rather than picking one side.
 
-3. Look for games Pocket Coder created: list `/userdata/roms/pygame` and compare
-   with the folders here. A new game the user wants to keep belongs in the repo
-   as its own folder.
+3. Look for games and tools Pocket Coder created: list `/userdata/roms/pygame`
+   and `/userdata/roms/tools` and compare with the folders here. A new game or
+   tool the user wants to keep belongs in the repo as its own folder.
 
 4. Then make your edits, run the tests in `tests/`, and deploy. The system
    `python3` has no pygame: use `.venv/bin/python -m unittest discover -s tests`
