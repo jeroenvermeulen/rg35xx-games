@@ -16,11 +16,17 @@ device copy. Deploying without checking first throws away the on-device edits.
    | Repo | Device |
    |---|---|
    | `neonbricks/neonbricks.pygame` | `/userdata/roms/pygame/neonbricks/neonbricks.pygame` |
-   | `romshelf/romshelf.pygame` | `/userdata/roms/pygame/romshelf/romshelf.pygame` |
-   | `pocketcoder/pocketcoder.pygame` | `/userdata/roms/pygame/pocketcoder/pocketcoder.pygame` |
-   | `pocketcoder/words.txt` | `/userdata/roms/pygame/pocketcoder/words.txt` |
+   | `romshelf/romshelf.pygame` | `/userdata/roms/tools/romshelf/romshelf.pygame` |
+   | `pocketcoder/pocketcoder.pygame` | `/userdata/roms/tools/pocketcoder/pocketcoder.pygame` |
+   | `pocketcoder/words.txt` | `/userdata/roms/tools/pocketcoder/words.txt` |
    | `pockettracker/pockettracker.pygame` | `/userdata/roms/pygame/pockettracker/pockettracker.pygame` |
    | `retrotrivia/*` | `/userdata/roms/pygame/retrotrivia/*` (no deploy script yet) |
+   | `amber/amber.pygame` | `/userdata/roms/pygame/amber/amber.pygame` (no deploy script yet) |
+
+   ROM Shelf and Pocket Coder live under Tools, outside Pocket Coder's
+   workspace, so it can't change them. Older installs had them under Pygame:
+   if `/userdata/roms/pygame/romshelf` or `/userdata/roms/pygame/pocketcoder`
+   still exists, diff that copy too.
 
    Over USB (adb):
 

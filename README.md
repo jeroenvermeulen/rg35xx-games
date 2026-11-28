@@ -7,6 +7,9 @@ Small games and tools for the Anbernic RG35XX-2024 running [Knulli](https://knul
 - **Pocket Coder** - a coding agent on the handheld, powered by Claude: ask it to explain, fix or change the games here.
 - **Pocket Tracker** - a MOD / S3M / XM / IT player with a tracker-style pattern view and scopes; plays songs from Modland.
 - **Retrotrivia** - a retrogaming quiz by lbrpdx that comes with Batocera / Knulli, copied from the device.
+- **Amber's Quest** - a platform game that Pocket Coder made on the handheld.
+
+The games install under Knulli's **Pygame** system. ROM Shelf and Pocket Coder are tools, so they go under **Tools** instead.
 
 ## Setting up a computer
 
@@ -131,7 +134,9 @@ A `chd` set holds one compressed disc image per game, which the emulators load a
 KNULLI_HOST=root@192.168.0.192 ./romshelf/deploy.sh   # or use a specific host
 ```
 
-The script copies the app to `/userdata/roms/pygame/romshelf/romshelf.pygame`, renders `cover.png`, adds it to the Pygame `gamelist.xml` (backing that up to `gamelist.xml.before-romshelf`) and asks EmulationStation to reload. Look for **ROM Shelf** under **Pygame**.
+The script copies the app to `/userdata/roms/tools/romshelf/romshelf.pygame` and renders `cover.png`. The Tools system only lists `.sh` scripts, so it also writes the launcher `/userdata/roms/tools/romshelf.sh`, adds that to the Tools `gamelist.xml` (backing it up to `gamelist.xml.before-romshelf`) and asks EmulationStation to reload. Look for **ROM Shelf** under **Tools**. `tools/install_as_tool.py` does the menu part, for Pocket Coder too.
+
+Older versions installed it under **Pygame**; deploying again moves it. The Pygame menu entry goes away and its play count and play time come along. The old folder goes too: it's deleted when it matches the new copy, and otherwise moved to `/userdata/system/backups/pygame-<name>-<time>/`, with the files that differ named.
 
 ### Controls
 
@@ -229,6 +234,8 @@ export ANTHROPIC_API_KEY=sk-ant-...           # your key, from platform.claude.c
 ./pocketcoder/deploy.sh                       # later updates: the key stays
 ```
 
+The script copies the app to `/userdata/roms/tools/pocketcoder/`, with the launcher `/userdata/roms/tools/pocketcoder.sh` and an entry in the Tools `gamelist.xml`, as for ROM Shelf. Look for **Pocket Coder** under **Tools**. Older versions installed it under **Pygame**; deploying again moves it. The Pygame menu entry goes away and its play count and play time come along. The old folder goes too: it's deleted when it matches the new copy, and otherwise moved to `/userdata/system/backups/pygame-<name>-<time>/`, with the files that differ named.
+
 The script checks that the device can reach `api.anthropic.com` over verified HTTPS. Without the script, put the key in `/userdata/system/.pocketcoder/api_key` (one line). The app's setup screen shows how.
 
 ### Controls
@@ -251,7 +258,7 @@ The big word list is `pocketcoder/words.txt` (English words, most frequent first
 ### What Claude can and can't do
 
 - **Read** files under `/userdata`, with one exception: Pocket Coder's own folder, `/userdata/system/.pocketcoder`, which holds the key.
-- **Write** only inside `/userdata/roms/pygame`. Paths are resolved (including `..` and symlinks) before that check. Every edit asks first. The original file is copied to `/userdata/system/.pocketcoder/backups/<time>/` before the first change in a chat.
+- **Write** only inside `/userdata/roms/pygame`. That leaves out Pocket Coder itself and ROM Shelf, which live under Tools: Claude can read them but not change them. Paths are resolved (including `..` and symlinks) before that check. Every edit asks first. The original file is copied to `/userdata/system/.pocketcoder/backups/<time>/` before the first change in a chat.
 - **Run commands** in the Pygame folder with a 60 second limit. A short list of read-only commands runs without asking: `ls`, `cat`, `grep`, `find`, `head`, `tail`, `wc` and a few more. They must be plain words, with no pipes, redirects, `$`, unquoted globs or paths into the key folder, and a recursive `grep` must stay inside the workspace. Any other command asks first. Commands get no screen (SDL's dummy video and audio drivers), so a game started from a command can't take over the display. The API key is removed from their environment.
 
 The model is Claude Opus 5.5 with adaptive thinking. The menu sets the effort (`low` to `xhigh`, default `medium`). The chat is saved after every turn in `/userdata/system/.pocketcoder/chat.json` and comes back the next time you start the app. "New chat" clears it. Errors go to `pocketcoder.log` in the same folder.
@@ -331,6 +338,19 @@ On the RG35XX a player frame takes about 10 ms (the budget is 16.7). Each patter
 A trivia game about retro games, by [lbrpdx](https://github.com/lbrpdx/retrotrivia). It comes preinstalled with Batocera / Knulli. This copy was taken from the handheld's `/userdata/roms/pygame/retrotrivia`. It's LGPL v3, and [retrotrivia/README.md](retrotrivia/README.md) is the author's own and must stay unchanged.
 
 `retrotrivia/media/` holds the menu image and manual, which live outside the game folder on the device: `/userdata/roms/pygame/images/retrotrivia.png` and `/userdata/roms/pygame/manuals/retrotrivia-manual.pdf`. The game's `gamelist.xml` entry points at them.
+
+## Amber's Quest
+
+A platform game that Pocket Coder wrote on the handheld. Amber runs and jumps through eight worlds, finds colored keys for the doors of the same color, collects coins (100 = extra life) and shoots magic sparks at slimes, bats and spiky hedgehogs. Slimes and bats can be stomped; hedgehogs can't. D-pad runs, A or B jumps (hold for higher), Y, X or R1 shoots, Start pauses, Select+Start quits.
+
+The sound effects are synthesized at startup. The music is rendered once into `music.wav` next to the game, and the high score and music setting go to `save.json`; neither is in the repo.
+
+There's no deploy script yet. On the device it lives in `/userdata/roms/pygame/amber/`, with an entry in the Pygame `gamelist.xml`. To try it on a computer:
+
+```sh
+.venv/bin/python amber/amber.pygame --windowed
+.venv/bin/python amber/amber.pygame --screenshot cover.png --title   # the menu image
+```
 
 ## Menu images for your ROMs
 

@@ -2,8 +2,9 @@
 """
 Pocket Coder - a coding agent that lives on the handheld, powered by Claude.
 
-Built for the Anbernic RG35XX-2024 running Knulli, as a game of Knulli's
-"Pygame" system (/userdata/roms/pygame). Runs anywhere pygame 2 is available.
+Built for the Anbernic RG35XX-2024 running Knulli, where it is an entry of the
+"Tools" system (/userdata/roms/tools) and works on the games of the "Pygame"
+system (/userdata/roms/pygame). Runs anywhere pygame 2 is available.
 
 You ask for something ("make Neon Bricks harder", "why did ROM Shelf crash?")
 with the on-screen keyboard or a quick prompt. Claude reads the games in the
@@ -119,7 +120,9 @@ their messages are short and typing is slow, and they read your replies on the s
 
 Workspace: {workspace} is Knulli's Pygame system. Each game is a folder holding one \
 <name>.pygame file, a Python 3 script using pygame 2, which EmulationStation launches. \
-gamelist.xml in the workspace holds the menu entries. System logs are in /userdata/system/logs.
+gamelist.xml in the workspace holds the menu entries. System logs are in /userdata/system/logs. \
+ROM Shelf and Pocket Coder itself are in /userdata/roms/tools, outside the workspace: you can \
+read them but not change them.
 
 Tools: str_replace_based_edit_tool can read files under {read_root} and write only inside \
 the workspace. bash runs each command in a fresh /bin/sh started in the workspace, with a \
