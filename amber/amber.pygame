@@ -2,7 +2,7 @@
 """
 Amber's Quest - a platform game for 640x480 Linux handhelds (Knulli Pygame system).
 
-Amber, a girl with blonde hair and blue eyes, runs and jumps through four
+Amber, a girl with blonde hair and blue eyes, runs and jumps through eight
 worlds. Colored keys open the doors of the same color, golden coins give
 points (100 coins = extra life) and she shoots magic sparks at the enemies.
 Slimes and bats can also be stomped; spiky hedgehogs only by shooting them.
@@ -80,57 +80,6 @@ LEVELS = [
         "######################...###################...#################",
         "######################...###################...#################",
     ]),
-    ("Crystal Caves", "cave", [
-        "################################################################################",
-        "################################################################################",
-        "....................................#.........................#.................",
-        ".............................r......#.........................#.................",
-        "...........................====.....#.........................#.................",
-        "....................................#.........................#.................",
-        ".......................oo...........#.........................#.................",
-        "......................====..........#.........................#.......v.........",
-        "..........v.........................#........b................#.................",
-        "..................oo................#......====...............#.................",
-        ".................====...............R.............ooo.........B.................",
-        "....................................R..#......................B.................",
-        "..P.oooo.............^^^^^^.........R..#....s............p....B...oooo......X...",
-        "##################################################...###########################",
-        "##################################################...###########################",
-    ]),
-    ("Sunset Fortress", "sunset", [
-        "....................#...............#.............................#.............................",
-        "....................#...............#.............................#.............................",
-        "....................#...............#.............................#.............................",
-        "........r.oooo......#...............#.............................#.............................",
-        ".......========.....#...............#.............................#.............................",
-        "....................#...............#.............................#.............................",
-        "............v.......#...............#........................g....#.............................",
-        "..====..............#...............#..................v.....===..#.............................",
-        "....................#...............#........v....................#.............................",
-        "....................#...............#.....ooo.....oo..............#....oohoo....................",
-        ".......====.........R...............B.....===.............===.....G....====.....................",
-        "....................R...............B...........===..===..........G.............................",
-        ".P..oo......s.......R.^^^.p..b......B...................o.........G...s....s.......p..^^....X...",
-        "########################################................########################################",
-        "########################################................########################################",
-    ]),
-    ("Starlight Peak", "night", [
-        "............................#..................#..................#.................#...........",
-        "............................#..................#..................#.................#...........",
-        "............................#..................#..................#.................#...........",
-        "............................#..................#..................#...........y.....#...........",
-        "....................v.......#..................#..................#..........===....#...........",
-        "............................#...............v..#..................#.................#...........",
-        "..................oooo..g...#..................#..................#...v.............#...........",
-        "..............============..#..................#..................#......===........#...........",
-        "............................#.............r....#..................#.................#...........",
-        "............................#............====..#..................#.................#...........",
-        "...........===..............G..................R............b.....B..===............Y...........",
-        "............................G.........#........R............#.....B.................Y...........",
-        ".P....oooo.s.......^^^...p..G.......s.#........R.........p..#.....B.....^^^^^.......Y...s..oooX.",
-        "###################################################...##########################################",
-        "###################################################...##########################################",
-    ]),
 ]
 
 KEY_COLORS = {"r": (235, 64, 64), "b": (64, 140, 255), "g": (70, 205, 90), "y": (255, 214, 40)}
@@ -141,6 +90,162 @@ ENEMY_SIZE = {"s": (24, 16), "v": (28, 16), "p": (26, 18)}
 ENEMY_HP = {"s": 1, "v": 1, "p": 2}
 ENEMY_SPEED = {"s": 55.0, "v": 0.0, "p": 42.0}
 ENEMY_POINTS = {"s": 100, "v": 150, "p": 250}
+
+# Levels after the first are generated from a fixed seed (same map every time).
+# Each one is wider and taller, needs more keys per door and has bigger enemies.
+GEN_LEVELS = [
+    ("Crystal Caves", "cave"), ("Sunset Fortress", "sunset"), ("Starlight Peak", "night"),
+    ("Mossy Ruins", "meadow"), ("Deep Hollow", "cave"), ("Ember Ridge", "sunset"),
+    ("Moonlit Spire", "night"),
+]
+NUM_LEVELS = len(LEVELS) + len(GEN_LEVELS)
+
+
+def level_spec(n):
+    """Returns (name, theme, rows, locks per door, enemy scale) for level n (1-based)."""
+    if n <= len(LEVELS):
+        name, theme, rows = LEVELS[n - 1]
+        return name, theme, rows, 1, 1.0
+    name, theme = GEN_LEVELS[n - len(LEVELS) - 1]
+    locks = 2 + (n - 2) // 2
+    return name, theme, generate_level(n, locks), locks, 1.0 + 0.15 * (n - 1)
+
+
+def generate_level(n, locks):
+    rnd = random.Random(7000 + n)
+    cols, rows = 64 + 22 * (n - 1), 15 + 3 * (n - 1)
+    g = [["."] * cols for _ in range(rows)]
+    gy = rows - 2                                   # top row of the ground
+    for r in (gy, gy + 1):
+        g[r] = ["#"] * cols
+    n_doors = 2 + (n - 2) // 2
+    bounds = [round(i * cols / (n_doors + 1)) for i in range(n_doors + 2)]
+    bounds[-1] = cols
+    for i in range(1, n_doors + 1):                 # full-height wall with a 3-tile door
+        x = bounds[i]
+        for r in range(gy - 3):
+            g[r][x] = "#"
+        for r in range(gy - 3, gy):
+            g[r][x] = DOORS[(i - 1) % 4]
+
+    for si in range(n_doors + 1):
+        x0 = bounds[si] + 1 if si else 0
+        x1 = bounds[si + 1] - 1 if si < n_doors else cols - 1   # last usable column
+        safe_l = x0 + (10 if si == 0 else 3)
+        safe_r = x1 - (6 if si == n_doors else 3)
+        # ground hazards: pits and spikes
+        used = set()
+        for kind in ["pit"] * rnd.randint(1, 2) + ["spike"] * rnd.randint(1, 2):
+            w = rnd.randint(2, 3) if kind == "pit" else rnd.randint(2, 4)
+            for _ in range(20):
+                a = rnd.randint(safe_l, safe_r - w)
+                if not any(c in used for c in range(a - 3, a + w + 3)):
+                    break
+            else:
+                continue
+            for c in range(a, a + w):
+                used.add(c)
+                if kind == "pit":
+                    g[gy][c] = g[gy + 1][c] = "."
+                else:
+                    g[gy - 1][c] = "^"
+        # one-way platforms in layers going up
+        plats = []                                  # [row, a, b]
+        r = gy - 3
+        while r >= 3:
+            c = x0 + 2 + rnd.randint(0, 3)
+            while c + 3 <= x1 - 1:
+                w = rnd.randint(3, 6)
+                b = min(c + w - 1, x1 - 2)
+                if b - c >= 2:
+                    plats.append([r, c, b])
+                c = b + 1 + rnd.randint(3, 8)
+            r -= rnd.choice((2, 3, 3))
+        # keep only platforms Amber can reach (from below or from a neighbour)
+        ground = [c for c in range(x0, x1 + 1) if g[gy][c] == "#" and g[gy - 1][c] != "^"]
+        reach = []
+        changed = True
+        while changed:
+            changed = False
+            for p in plats:
+                if p in reach:
+                    continue
+                pr, a, b = p
+                ok = gy - pr <= 3 and any(a - 2 <= c <= b + 2 for c in ground)
+                for q in reach:
+                    if 0 < q[0] - pr <= 3 and q[1] - 2 <= b and a <= q[2] + 2:
+                        ok = True
+                    elif q[0] == pr and (q[1] - b - 1 <= 4 and a - q[2] - 1 <= 4):
+                        ok = True
+                    if ok:
+                        break
+                if ok:
+                    reach.append(p)
+                    changed = True
+        plats = reach
+        for pr, a, b in plats:
+            for c in range(a, b + 1):
+                g[pr][c] = "="
+        free = list(plats)
+        rnd.shuffle(free)
+        free.sort(key=lambda p: p[0])               # highest platforms first
+
+        def take(pred):
+            for p in free:
+                if pred(p):
+                    free.remove(p)
+                    return p
+            return None
+
+        def put(ch, c, r):
+            if 0 <= r < rows and g[r][c] == ".":
+                g[r][c] = ch
+                return True
+            return False
+
+        # keys for this section's door, spread over the higher platforms
+        if si < n_doors:
+            col = "rbgy"[si % 4]
+            for k in range(locks):
+                half = [p for p in free if p[0] <= gy - 6] or free
+                p = rnd.choice(half[:max(2, len(half) // 2)]) if half else None
+                if p:
+                    free.remove(p)
+                    put(col, rnd.randint(p[1], p[2]), p[0] - 1)
+                else:
+                    put(col, rnd.randint(safe_l, safe_r), gy - 1)
+        if rnd.random() < 0.6:
+            p = take(lambda p: True)
+            if p:
+                put("h", (p[1] + p[2]) // 2, p[0] - 1)
+        # enemies get more numerous with the level
+        hog = min(0.6, 0.15 + 0.06 * n)
+        for _ in range(1 + n // 3):
+            p = take(lambda p: p[2] - p[1] >= 3 and p[2] >= safe_l)
+            if p:
+                put("p" if rnd.random() < hog else "s", (p[1] + p[2]) // 2, p[0] - 1)
+        for _ in range(rnd.randint(1, 2)):
+            for _ in range(10):
+                c = rnd.randint(safe_l, safe_r)
+                if g[gy][c] == "#" and g[gy - 1][c] == "." and put("p" if rnd.random() < hog else "s", c, gy - 1):
+                    break
+        for _ in range(1 + n // 3):
+            for _ in range(10):
+                c, r = rnd.randint(x0 + 4, x1 - 4), rnd.randint(4, gy - 3)
+                if c >= safe_l and all(g[rr][c] == "." for rr in range(r - 1, r + 2)) and put("v", c, r):
+                    break
+        # coins on the remaining platforms and over the pits
+        for p in free:
+            if rnd.random() < 0.45:
+                for c in range(p[1] + 1, p[2]):
+                    put("o", c, p[0] - 1)
+        for c in range(x0, x1 + 1):
+            if g[gy][c] == "." and g[gy - 1][c] == ".":
+                put("o", c, gy - 3)
+    g[gy - 1][2] = "P"
+    g[gy - 1][cols - 4] = "X"
+    return ["".join(row) for row in g]
+
 
 THEMES = {
     "meadow": dict(sky=((96, 180, 255), (205, 238, 255)), far=(150, 185, 230), near=(104, 186, 96),
@@ -535,7 +640,7 @@ class Sounds:
 class Level:
     def __init__(self, index):
         self.index = index
-        self.name, self.theme, rows = LEVELS[index - 1]
+        self.name, self.theme, rows, self.locks, self.enemy_scale = level_spec(index)
         self.rows = len(rows)
         self.cols = max(len(r) for r in rows)
         self.width = self.cols * TILE
@@ -560,7 +665,8 @@ class Level:
                     self.total_coins += 1
                 elif ch in KEY_COLORS:
                     self.pickups.append([ch, cx, cy])
-                    self.key_colors.append(ch)
+                    if ch not in self.key_colors:
+                        self.key_colors.append(ch)
                 elif ch == "h":
                     self.pickups.append(["heart", cx, cy])
                 elif ch == "X":
@@ -678,15 +784,17 @@ class Player:
 
 
 class Enemy:
-    def __init__(self, kind, c, r):
+    def __init__(self, kind, c, r, size=1.0):
         self.kind = kind
-        self.w, self.h = ENEMY_SIZE[kind]
+        w, h = ENEMY_SIZE[kind]
+        self.w, self.h = round(w * size), round(h * size)
         self.x = c * TILE + (TILE - self.w) / 2
         self.y = (r + 1) * TILE - self.h if kind != "v" else r * TILE + (TILE - self.h) / 2
         self.hx, self.hy = self.x, self.y
         self.vx = -ENEMY_SPEED[kind]
         self.vy = 0.0
-        self.hp = ENEMY_HP[kind]
+        self.hp = max(1, round(ENEMY_HP[kind] * size))   # bigger enemies take more hits
+        self.points = int(ENEMY_POINTS[kind] * size) // 10 * 10
         self.t = random.uniform(0, 6)
         self.flash = 0.0
         self.facing = -1
@@ -822,6 +930,7 @@ class Game:
         self.enemy_art_flip = {k: [pygame.transform.flip(i, True, False) for i in v]
                                for k, v in self.enemy_art.items()}
         self.enemy_white = {k: [whiten(i) for i in v] for k, v in self.enemy_art.items()}
+        self.scale_enemy_art(1.0)
         self.key_img = {c: pixel_art(KEY_ART, {"C": col}) for c, col in KEY_COLORS.items()}
         self.key_dim = {}
         for c, img in self.key_img.items():
@@ -857,6 +966,16 @@ class Game:
             pygame.draw.rect(s, (20, 14, 24), (TILE // 2 - 2, 14, 5, 9))
             pygame.draw.circle(s, col, (TILE // 2, 13), 6, 1)
             self.door_img[d] = s.convert() if has_display() else s
+
+    def scale_enemy_art(self, size):
+        """Enemy sprites for the current level, scaled to the enemy size."""
+        def sc(img):
+            if size == 1.0:
+                return img
+            return pygame.transform.scale(img, (round(img.get_width() * size), round(img.get_height() * size)))
+        self.e_art = {k: [sc(i) for i in v] for k, v in self.enemy_art.items()}
+        self.e_flip = {k: [sc(i) for i in v] for k, v in self.enemy_art_flip.items()}
+        self.e_white = {k: [sc(i) for i in v] for k, v in self.enemy_white.items()}
 
     def backgrounds(self, theme):
         if theme in self.bg_cache:
@@ -991,8 +1110,9 @@ class Game:
         self.layer = self.render_tiles(self.lvl)
         self.player = Player(*self.lvl.start)
         self.hp = max(self.hp, START_HP)
-        self.keys = set()
-        self.enemies = [Enemy(*s) for s in self.lvl.spawns]
+        self.keys = {}          # key color -> keys held
+        self.enemies = [Enemy(*s, self.lvl.enemy_scale) for s in self.lvl.spawns]
+        self.scale_enemy_art(self.lvl.enemy_scale)
         self.bolts = []
         self.particles = []
         self.floaters = []
@@ -1004,6 +1124,7 @@ class Game:
         self.fall_v = 0.0
         self.banner_t = 2.5
         self.cam = 0.0
+        self.cam_y = float(self.lvl.rows * TILE - H)
         self.update_camera(1.0)
 
     def restart_level(self):
@@ -1118,7 +1239,7 @@ class Game:
         if self.state_t < 1.5 and random.random() < 0.15:
             self.firework()
         if self.state_t > 4.0 or (self.state_t > 1.0 and self.input.hit("a", "b", "start")):
-            if self.level_n < len(LEVELS):
+            if self.level_n < NUM_LEVELS:
                 self.load_level(self.level_n + 1)
                 self.set_state("play")
             else:
@@ -1196,11 +1317,17 @@ class Game:
         target = p.x + PW / 2 - W / 2 + p.facing * 30
         self.cam += (target - self.cam) * min(1.0, dt * 5)
         self.cam = clamp(self.cam, 0.0, float(self.lvl.width - W))
+        target = p.y + PH / 2 - H / 2 - 20
+        self.cam_y += (target - self.cam_y) * min(1.0, dt * 6)
+        self.cam_y = clamp(self.cam_y, 0.0, float(self.lvl.rows * TILE - H))
 
     def door_cb(self, c, r):
         ch = self.lvl.tiles[r][c]
         k = ch.lower()
-        if k in self.keys:
+        need = self.lvl.locks
+        have = self.keys.get(k, 0)
+        if have >= need:
+            self.keys[k] = have - need
             for dc, dr in self.lvl.open_door(c, r):
                 self.burst(dc * TILE + 16, dr * TILE + 16, KEY_COLORS[k], 10, 140)
             self.snd.play("door")
@@ -1209,8 +1336,8 @@ class Game:
         if self.hint_t <= 0:
             self.hint_t = 1.5
             self.snd.play("locked")
-            self.float_text(f"FIND THE {KEY_NAMES[k]} KEY", self.player.x + PW / 2, self.player.y - 14,
-                            KEY_COLORS[k])
+            msg = f"FIND THE {KEY_NAMES[k]} KEY" if need == 1 else f"{KEY_NAMES[k]} KEYS {have}/{need}"
+            self.float_text(msg, self.player.x + PW / 2, self.player.y - 14, KEY_COLORS[k])
         return False
 
     def touching_spikes(self, pr):
@@ -1243,11 +1370,13 @@ class Game:
                 self.snd.play("heart")
                 self.float_text("+1 HEART", x, y - 16, (255, 110, 150))
             else:
-                self.keys.add(kind)
+                self.keys[kind] = self.keys.get(kind, 0) + 1
                 self.add_score(250)
                 self.snd.play("key")
                 self.burst(x, y, KEY_COLORS[kind], 16, 150)
-                self.float_text(f"{KEY_NAMES[kind]} KEY!", x, y - 18, KEY_COLORS[kind])
+                n = self.lvl.locks
+                msg = f"{KEY_NAMES[kind]} KEY!" if n == 1 else f"{KEY_NAMES[kind]} KEY {min(self.keys[kind], n)}/{n}"
+                self.float_text(msg, x, y - 18, KEY_COLORS[kind])
         self.lvl.pickups = keep
 
     def update_enemies(self, dt, pr, prev_bottom):
@@ -1259,8 +1388,15 @@ class Game:
             er = e.rect().inflate(-4, -4)
             if pr.colliderect(er):
                 if e.kind != "p" and p.vy > 0 and prev_bottom <= e.y + 10:
-                    self.kill(e, stomped=True)
                     p.vy = -JUMP_V * 0.8
+                    e.hp -= 1
+                    if e.hp <= 0:
+                        self.kill(e, stomped=True)
+                        continue
+                    e.flash = 0.15
+                    p.y = e.y - PH
+                    self.snd.play("hit")
+                    alive.append(e)
                     continue
                 if self.invuln <= 0:
                     self.hurt(e.x + e.w / 2)
@@ -1296,7 +1432,7 @@ class Game:
         self.bolts = keep
 
     def kill(self, e, stomped=False):
-        pts = ENEMY_POINTS[e.kind]
+        pts = e.points
         self.add_score(pts)
         cx, cy = e.x + e.w / 2, e.y + e.h / 2
         self.float_text(str(pts), cx, cy - 12, (255, 255, 255))
@@ -1350,7 +1486,7 @@ class Game:
 
     def firework(self):
         x = self.cam + random.uniform(80, W - 80)
-        y = random.uniform(60, 220)
+        y = self.cam_y + random.uniform(60, 220)
         col = random.choice(list(KEY_COLORS.values()) + [(255, 255, 255)])
         self.burst(x, y, col, 24, 200)
 
@@ -1410,88 +1546,109 @@ class Game:
                 self.draw_text(s, "NEW HIGH SCORE!", 22, (255, 214, 92), (cx, 380))
             if self.state_t > 1.5:
                 self.draw_text(s, "PRESS A", 18, (210, 200, 230), (cx, 430))
-            self.draw_particles(s, int(self.cam))
+            self.draw_particles(s, int(self.cam), int(self.cam_y))
 
-    def draw_background(self, s, theme, cam):
+    def draw_background(self, s, theme, cam, cy=None):
         sky, far, near = self.backgrounds(theme)
         s.blit(sky, (0, 0))
+        # when the camera climbs, the hills sink (parallax); at the bottom they sit as before
+        up = 0 if cy is None else self.lvl.rows * TILE - H - cy
         for layer, f in ((far, 0.2), (near, 0.45)):
             off = int(cam * f) % W
-            s.blit(layer, (-off, 0))
-            s.blit(layer, (W - off, 0))
+            dy = int(up * f * 0.6)
+            if dy < H:
+                s.blit(layer, (-off, dy))
+                s.blit(layer, (W - off, dy))
 
     def draw_world(self, s):
         lvl = self.lvl
-        cam = int(self.cam)
-        self.draw_background(s, lvl.theme, cam)
-        s.blit(self.layer, (0, 0), (cam, 0, W, H))
+        cam, cy = int(self.cam), int(self.cam_y)
+        self.draw_background(s, lvl.theme, cam, cy)
+        s.blit(self.layer, (0, 0), (cam, cy, W, H))
         c0, c1 = cam // TILE, min(lvl.cols - 1, (cam + W) // TILE)
-        for r in range(lvl.rows):
+        r0, r1 = cy // TILE, min(lvl.rows - 1, (cy + H) // TILE)
+        for r in range(r0, r1 + 1):
             row = lvl.tiles[r]
             for c in range(c0, c1 + 1):
                 ch = row[c]
                 if ch in DOORS:
-                    s.blit(self.door_img[ch], (c * TILE - cam, r * TILE))
-                    if ch.lower() in self.keys and int(self.t * 4) % 2:
-                        pygame.draw.rect(s, (255, 255, 255), (c * TILE - cam, r * TILE, TILE, TILE), 1)
+                    x, y = c * TILE - cam, r * TILE - cy
+                    s.blit(self.door_img[ch], (x, y))
+                    k = ch.lower()
+                    have = self.keys.get(k, 0)
+                    if have >= lvl.locks and int(self.t * 4) % 2:
+                        pygame.draw.rect(s, (255, 255, 255), (x, y, TILE, TILE), 1)
+                    if lvl.locks > 1 and lvl.tile(c, r - 1) != ch:
+                        self.draw_locks(s, x + TILE // 2, y - 10, k, have, lvl.locks)
 
         # exit portal
         if lvl.exit:
             c, r = lvl.exit
-            cx, cy = c * TILE + 16 - cam, r * TILE
-            if -40 < cx < W + 40:
+            cx, ey = c * TILE + 16 - cam, r * TILE - cy
+            if -40 < cx < W + 40 and -40 < ey < H + 40:
                 pulse = math.sin(self.t * 4)
-                pygame.draw.ellipse(s, (255, 190, 60), (cx - 17, cy - 30, 34, 62))
+                pygame.draw.ellipse(s, (255, 190, 60), (cx - 17, ey - 30, 34, 62))
                 pygame.draw.ellipse(s, mix((120, 60, 200), (255, 120, 220), 0.5 + 0.5 * pulse),
-                                    (cx - 13, cy - 26, 26, 54))
-                pygame.draw.ellipse(s, (255, 230, 255), (cx - 6, cy - 12, 12, 26))
+                                    (cx - 13, ey - 26, 26, 54))
+                pygame.draw.ellipse(s, (255, 230, 255), (cx - 6, ey - 12, 12, 26))
                 for i in range(5):
                     a = self.t * 3 + i * math.tau / 5
-                    s.fill((255, 255, 255), (cx + int(math.cos(a) * 11) - 1, cy + 2 + int(math.sin(a) * 22) - 1, 3, 3))
+                    s.fill((255, 255, 255), (cx + int(math.cos(a) * 11) - 1, ey + 2 + int(math.sin(a) * 22) - 1, 3, 3))
 
         # pickups
         for kind, x, y in lvl.pickups:
-            sx = x - cam
-            if sx < -20 or sx > W + 20:
+            sx, sy = x - cam, y - cy
+            if sx < -20 or sx > W + 20 or sy < -20 or sy > H + 20:
                 continue
             if kind == "coin":
                 img = self.coin_frames[int(self.t * 10 + x * 0.05) % 8]
-                s.blit(img, (sx - 9, y - 9))
+                s.blit(img, (sx - 9, sy - 9))
             elif kind == "heart":
-                s.blit(self.heart, (sx - 7, y - 6 + int(math.sin(self.t * 4) * 2)))
+                s.blit(self.heart, (sx - 7, sy - 6 + int(math.sin(self.t * 4) * 2)))
             else:
-                by = y - 5 + int(math.sin(self.t * 3 + x) * 3)
+                by = sy - 5 + int(math.sin(self.t * 3 + x) * 3)
                 s.blit(self.key_img[kind], (sx - 12, by))
                 if int(self.t * 3 + x) % 3 == 0:
                     s.fill((255, 255, 255), (sx + 6, by - 3, 2, 2))
 
         # enemies
         for e in self.enemies:
-            sx = int(e.x) - cam
-            if sx < -40 or sx > W + 40:
+            sx, sy = int(e.x) - cam, int(e.y) - cy
+            if sx < -80 or sx > W + 80 or sy < -80 or sy > H + 80:
                 continue
             frame = int(e.t * (8 if e.kind == "v" else 4)) % 2
             if e.flash > 0:
-                img = self.enemy_white[e.kind][frame]
+                img = self.e_white[e.kind][frame]
                 if e.facing < 0:
                     img = pygame.transform.flip(img, True, False)
             else:
-                img = (self.enemy_art if e.facing > 0 else self.enemy_art_flip)[e.kind][frame]
-            s.blit(img, (sx + (e.w - img.get_width()) // 2, int(e.y) + e.h - img.get_height()))
+                img = (self.e_art if e.facing > 0 else self.e_flip)[e.kind][frame]
+            s.blit(img, (sx + (e.w - img.get_width()) // 2, sy + e.h - img.get_height()))
 
         # bolts
         for x, y, d, _ in self.bolts:
-            bx, by = int(x) - cam, int(y)
+            bx, by = int(x) - cam, int(y) - cy
             pygame.draw.circle(s, (255, 200, 90), (bx, by), 5)
             pygame.draw.circle(s, (255, 255, 230), (bx, by), 3)
             s.fill((255, 170, 60), (bx - d * 12, by - 1, 8, 2))
 
-        self.draw_amber(s, cam)
-        self.draw_particles(s, cam)
+        self.draw_amber(s, cam, cy)
+        self.draw_particles(s, cam, cy)
         for txt, x, y, t, col in self.floaters:
-            self.draw_text(s, txt, 14, col, (int(x) - cam, int(y)))
+            self.draw_text(s, txt, 14, col, (int(x) - cam, int(y) - cy))
 
-    def draw_amber(self, s, cam):
+    def draw_locks(self, s, cx, y, k, have, need):
+        """A row of little padlocks over a door, lit for each key held."""
+        w = need * 10 + 4
+        x0 = cx - w // 2
+        pygame.draw.rect(s, (24, 18, 30), (x0, y - 6, w, 14), border_radius=3)
+        for i in range(need):
+            x = x0 + 4 + i * 10
+            col = KEY_COLORS[k] if i < have else (80, 76, 96)
+            pygame.draw.rect(s, col, (x, y - 1, 7, 6))
+            pygame.draw.rect(s, col, (x + 1, y - 4, 5, 4), 1)
+
+    def draw_amber(self, s, cam, cy=0):
         p = self.player
         if self.state == "play" and self.invuln > 0 and int(self.t * 16) % 2:
             return
@@ -1505,7 +1662,7 @@ class Game:
             name = "blink" if self.t % 3.3 < 0.13 else "idle"
         img = self.amber[(name, self.shoot_t > 0, p.facing)]
         x = int(p.x + PW / 2 - 14 - p.facing * 2) - cam
-        y = int(p.y + PH - 36)
+        y = int(p.y + PH - 36) - cy
         if self.state == "dying":
             img = pygame.transform.flip(img, False, True) if self.state_t > 0.4 else img
         s.blit(img, (x, y))
@@ -1513,10 +1670,10 @@ class Game:
             hx = x + (27 if p.facing > 0 else 0)
             pygame.draw.circle(s, (255, 230, 140), (hx, y + 23), 4)
 
-    def draw_particles(self, s, cam):
+    def draw_particles(self, s, cam, cy=0):
         for x, y, _, _, life, maxlife, col in self.particles:
             sz = 3 if life > maxlife * 0.5 else 2
-            s.fill(col, (int(x) - cam, int(y), sz, sz))
+            s.fill(col, (int(x) - cam, int(y) - cy, sz, sz))
 
     def draw_hud(self, s):
         s.blit(self.hud_bar, (0, 0))
@@ -1526,9 +1683,15 @@ class Game:
         s.blit(self.coin_icon, (x, 5))
         self.draw_text(s, f"{self.coins}", 16, (255, 230, 120), (x + 24, 14), anchor="midleft")
         x += 80
+        need = self.lvl.locks
         for k in self.lvl.key_colors:
-            s.blit(self.key_img[k] if k in self.keys else self.key_dim[k], (x, 9))
+            have = self.keys.get(k, 0)
+            s.blit(self.key_img[k] if have else self.key_dim[k], (x, 9))
             x += 30
+            if need > 1:
+                self.draw_text(s, f"{have}/{need}", 14, KEY_COLORS[k] if have else (150, 145, 170),
+                               (x - 2, 14), anchor="midleft")
+                x += 28
         s.blit(self.amber_head, (W - 230, 3))
         self.draw_text(s, f"x{self.lives}", 16, (255, 255, 255), (W - 198, 14), anchor="midleft")
         self.draw_text(s, f"{self.score:07d}", 18, (255, 255, 255), (W - 10, 14), anchor="midright")
