@@ -5,6 +5,7 @@ Small games and tools for the Anbernic RG35XX-2024 running [Knulli](https://knul
 - **Neon Bricks** - a neon brick-breaker in pygame.
 - **ROM Shelf** - browse a ROM catalogue on the handheld and install games, box art included.
 - **Pocket Coder** - a coding agent on the handheld, powered by Claude: ask it to explain, fix or change the games here.
+- **Pocket Tracker** - a MOD / S3M / XM / IT player with a tracker-style pattern view and scopes; plays songs from Modland.
 - **Retrotrivia** - a retrogaming quiz by lbrpdx that comes with Batocera / Knulli, copied from the device.
 
 ## Setting up a computer
@@ -266,6 +267,64 @@ python3 -m unittest tests.test_pocketcoder -v        # tests; uses a local fake 
 ```
 
 `--screen` accepts `chat`, `compose`, `approve`, `menu` and `setup`. On a desktop with no controller, the keyboard types straight into the message box. Set `POCKETCODER_FONT_DIR` to a folder with the DejaVu fonts so screenshots look like they do on the device.
+
+## Pocket Tracker
+
+A music module player that looks like the trackers the songs were written in. While a MOD, S3M, XM or IT plays, the pattern scrolls past a cursor row, every channel has an oscilloscope and a VU meter, and the instrument list lights up as instruments are played. The position, pattern, row, speed and BPM boxes follow the song. It plays modules; it doesn't edit them.
+
+- **Playback** is done by [libxmp](https://xmp.sourceforge.net), which Knulli already ships (`/usr/lib/libxmp.so.4`, the library SDL_mixer uses for modules). Pocket Tracker loads it with ctypes, renders one tick at a time and streams it to pygame's mixer. libxmp also hands over the pattern data and each channel's sample, volume and position, which is what the display is drawn from. Every tick is timestamped, so the screen shows the row you hear.
+- **Scopes** draw each channel's actual sample data at its playback rate. The **VU meters** follow the sample's level times the channel volume.
+- **Notes and effects** are written the FastTracker 2 way for every format: FT2 octaves, hex rows and instruments, and FT2 effect letters (an S3M `A06` shows as `F06`).
+- **Up to 64 channels.** With 4 channels each cell shows note, instrument, volume and effect, with the instrument list beside the pattern. More channels get narrower cells. Above 16, the view shows 12 channels at a time and follows the selected one.
+
+### Where the music comes from
+
+- **Three sample songs** come with the app, in `pockettracker/samples/`. They are original tunes made for this repo and released under CC0, so they can be shared freely. `tools/make_sample_mods.py` writes them, synthesizing every instrument (pulse and saw leads, a plucked string, a bell, a detuned pad and a drum kit), so the songs depend on nothing else:
+  - *Pocket Overture*: 4-channel MOD in A minor with arpeggio chords, 57 s.
+  - *Cartridge Funk*: 4-channel MOD that swings by setting speed 7 and 5 on alternate rows (watch the Speed box), 50 s.
+  - *Stardust Drift*: 8-channel S3M with slow pads and a bell answered by an echo channel, 77 s.
+- **[Modland](https://ftp.modland.com)**, a free public archive of over 500,000 modules. The first visit downloads its file list (`allmods.zip`, about 6 MB) and keeps the ProTracker, Scream Tracker 3, FastTracker 2 and Impulse Tracker entries, about 160,000 songs, in `cache/modland_index.txt`. Browse by format and artist, search all four formats by words in the path (title, file name or artist), or pick a random song. Songs download one at a time into `downloads/<format>/<artist>/`. Modland has no robots.txt restrictions and serves plain files. (The Mod Archive was considered, but its robots.txt disallows both search and downloads for automated clients.)
+- **Modules in `/userdata/music`** are listed too, if there are any.
+
+### Install
+
+```sh
+./pockettracker/deploy.sh          # over SSH to root@knulli.local
+./pockettracker/deploy.sh --adb    # over USB
+```
+
+The script copies the app and the sample songs to `/userdata/roms/pygame/pockettracker/`, checks that libxmp is there, renders `cover.png` and adds the app to the Pygame `gamelist.xml` (backing it up to `gamelist.xml.before-pockettracker`). Downloads, the Modland index and `settings.json` on the device are left alone. Look for **Pocket Tracker** under **Pygame**.
+
+### Controls
+
+| Action | Handheld | Keyboard |
+|---|---|---|
+| Play / pause | A | Space / Z |
+| Back to the lists (the music keeps playing) | B | X |
+| Previous / next pattern in the song | D-pad left / right | arrows |
+| Pick a channel | D-pad up / down | arrows |
+| Mute the channel | X | C |
+| Solo the channel (again: all on) | Y | V |
+| Previous / next song | L1 / R1 | Q / E |
+| Mode: play all, repeat song, shuffle | Select | Backspace / Tab |
+| Help | Start | Enter |
+| Quit | Select + Start (or Knulli's exit hotkey) | Backspace + Enter |
+
+In the lists, A plays, B goes back, L1/R1 page and Start opens the player. In the Modland lists, X downloads without playing. In the artist list, left/right jump to the next initial. In My modules, Y twice deletes a downloaded song. **Random** on the home screen (left/right picks the format) downloads a random song, then another when it ends, like a radio. A song from a list is followed by the next one in that list, or a random one from it in shuffle mode.
+
+### Develop
+
+```sh
+brew install libxmp                                   # for sound and the player tests on a Mac
+python3 pockettracker/pockettracker.pygame --windowed
+python3 pockettracker/pockettracker.pygame --screenshot shot.png \
+    --play pockettracker/samples/stardust_drift.s3m --at 20   # the player 20 s in
+python3 tools/make_sample_mods.py                     # rewrite the sample songs
+```
+
+Without libxmp the app still starts and says it can't play, and the player tests are skipped. The app looks for libxmp in the usual system places, in `.venv/lib`, and at `$POCKETTRACKER_LIBXMP`. `--data DIR` keeps downloads, the index and settings somewhere other than next to the app. Errors go to `cache/pockettracker.log`.
+
+On the RG35XX a player frame takes about 7 ms (the budget is 16.7). Each pattern is rendered once and scrolled, the panels are cached, and libxmp needs 1-2% of the CPU to mix even 24-channel IT files.
 
 ## Retrotrivia
 

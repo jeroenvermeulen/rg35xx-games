@@ -4,3 +4,6 @@ save.json
 log.txt
 cover.png
 .venv/
+pockettracker/downloads/
+pockettracker/cache/
+pockettracker/settings.json

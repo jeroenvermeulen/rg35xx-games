@@ -19,6 +19,7 @@ device copy. Deploying without checking first throws away the on-device edits.
    | `romshelf/romshelf.pygame` | `/userdata/roms/pygame/romshelf/romshelf.pygame` |
    | `pocketcoder/pocketcoder.pygame` | `/userdata/roms/pygame/pocketcoder/pocketcoder.pygame` |
    | `pocketcoder/words.txt` | `/userdata/roms/pygame/pocketcoder/words.txt` |
+   | `pockettracker/pockettracker.pygame` | `/userdata/roms/pygame/pockettracker/pockettracker.pygame` |
    | `retrotrivia/*` | `/userdata/roms/pygame/retrotrivia/*` (no deploy script yet) |
 
    Over USB (adb):

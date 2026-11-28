@@ -1,0 +1,2595 @@
+#!/usr/bin/env python3
+"""Pocket Tracker - a MOD / S3M / XM / IT player for the RG35XX, in the style of
+the old DOS trackers: scrolling pattern view, channel scopes, VU meters.
+
+Playback is done by libxmp (Knulli ships libxmp.so.4, the library SDL_mixer
+uses), loaded with ctypes. libxmp also hands over the pattern data, the row
+being played and each channel's sample, volume and position, which is what the
+display is drawn from. Audio is rendered one tick at a time and streamed to
+pygame's mixer; every tick is timestamped, so the screen shows the row you hear.
+
+Modules come from the sample songs next to this file, from downloads, and from
+/userdata/music. Modland (ftp.modland.com, a free public module archive) can
+be browsed by format and artist, searched, or sampled at random: the app
+downloads Modland's file index once and searches it on the handheld.
+
+    python3 pockettracker.pygame --windowed
+    python3 pockettracker.pygame --screenshot shot.png --play samples/pocket_overture.mod --at 20
+"""
+import bisect
+import ctypes
+import ctypes.util
+import json
+import math
+import os
+import queue
+import random
+import ssl
+import struct
+import sys
+import threading
+import time
+import traceback
+import urllib.error
+import urllib.parse
+import urllib.request
+import zipfile
+
+os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
+import pygame  # noqa: E402
+
+W, H = 640, 480
+FPS = 60
+HERE = os.path.dirname(os.path.abspath(__file__))
+SAMPLES_DIR = os.path.join(HERE, "samples")
+MUSIC_DIR = "/userdata/music"
+UA = "PocketTracker/1.0 (module player for a handheld)"
+REPEAT_DELAY = 0.35
+REPEAT_RATE = 0.06
+
+MODULE_EXTS = {"mod", "s3m", "xm", "it", "mtm", "669", "stm", "med", "okt", "far", "ult",
+               "ptm", "amf", "dbm", "mdl", "imf", "psm", "j2b", "umx", "gdm", "dsm", "stx",
+               "nst", "wow", "mptm", "dmf", "mt2", "fnk", "ims", "liq", "rtm", "emod"}
+
+MODLAND = "https://ftp.modland.com"
+MODLAND_INDEX = MODLAND + "/allmods.zip"
+# (Modland folder, short tag, name shown)
+FORMATS = [
+    ("Protracker", "MOD", "ProTracker MOD"),
+    ("Screamtracker 3", "S3M", "Scream Tracker 3 S3M"),
+    ("Fasttracker 2", "XM", "FastTracker 2 XM"),
+    ("Impulsetracker", "IT", "Impulse Tracker IT"),
+]
+MODES = ["play all", "repeat song", "shuffle"]
+
+# ------------------------------------------------------------------ colours -
+C_DESK = (22, 26, 42)
+C_FACE = (66, 76, 108)
+C_FACE2 = (52, 60, 88)
+C_HI = (132, 144, 184)
+C_LO = (26, 30, 48)
+C_TEXT = (236, 240, 250)
+C_LABEL = (172, 182, 214)
+C_DIM = (112, 120, 152)
+C_PAT_BG = (8, 10, 20)
+C_PAT_BEAT = (17, 21, 37)
+C_PAT_BAR = (25, 30, 52)
+C_CURSOR = (50, 74, 158)
+C_NOTE = (240, 242, 250)
+C_INS = (255, 204, 108)
+C_VOL = (118, 226, 150)
+C_FX = (238, 140, 210)
+C_DOTS = (50, 56, 82)
+C_SCOPE = (126, 246, 178)
+C_SCOPE_BG = (4, 8, 12)
+C_ACCENT = (255, 210, 90)
+C_MUTE = (240, 90, 90)
+C_SEL = (44, 64, 132)
+
+
+# ================================================================= libxmp ===
+c_int, c_uint, c_short, c_ubyte, c_byte, c_char = (ctypes.c_int, ctypes.c_uint, ctypes.c_short,
+                                                   ctypes.c_ubyte, ctypes.c_byte, ctypes.c_char)
+
+
+class XmpEvent(ctypes.Structure):
+    _fields_ = [(n, c_ubyte) for n in ("note", "ins", "vol", "fxt", "fxp", "f2t", "f2p", "flag")]
+
+
+class XmpChannelInfo(ctypes.Structure):
+    _fields_ = [("period", c_uint), ("position", c_uint), ("pitchbend", c_short),
+                ("note", c_ubyte), ("instrument", c_ubyte), ("sample", c_ubyte),
+                ("volume", c_ubyte), ("pan", c_ubyte), ("reserved", c_ubyte),
+                ("event", XmpEvent)]
+
+
+class XmpFrameInfo(ctypes.Structure):
+    _fields_ = ([(n, c_int) for n in ("pos", "pattern", "row", "num_rows", "frame", "speed",
+                                      "bpm", "time", "total_time", "frame_time")]
+                + [("buffer", ctypes.c_void_p)]
+                + [(n, c_int) for n in ("buffer_size", "total_size", "volume", "loop_count",
+                                        "virt_channels", "virt_used", "sequence")]
+                + [("channel_info", XmpChannelInfo * 64)])
+
+
+class XmpEnvelope(ctypes.Structure):
+    _fields_ = ([(n, c_int) for n in ("flg", "npt", "scl", "sus", "sue", "lps", "lpe")]
+                + [("data", c_short * 64)])
+
+
+class XmpKeyMap(ctypes.Structure):
+    _fields_ = [("ins", c_ubyte), ("xpo", c_byte)]
+
+
+class XmpInstrument(ctypes.Structure):
+    _fields_ = [("name", c_char * 32), ("vol", c_int), ("nsm", c_int), ("rls", c_int),
+                ("aei", XmpEnvelope), ("pei", XmpEnvelope), ("fei", XmpEnvelope),
+                ("map", XmpKeyMap * 121), ("sub", ctypes.c_void_p), ("extra", ctypes.c_void_p)]
+
+
+class XmpSample(ctypes.Structure):
+    _fields_ = [("name", c_char * 32), ("len", c_int), ("lps", c_int), ("lpe", c_int),
+                ("flg", c_int), ("data", ctypes.c_void_p)]
+
+
+class XmpChannel(ctypes.Structure):
+    _fields_ = [("pan", c_int), ("vol", c_int), ("flg", c_int)]
+
+
+class XmpModule(ctypes.Structure):
+    _fields_ = ([("name", c_char * 64), ("type", c_char * 64)]
+                + [(n, c_int) for n in ("pat", "trk", "chn", "ins", "smp", "spd", "bpm", "len",
+                                        "rst", "gvl")]
+                + [("xxp", ctypes.POINTER(ctypes.c_void_p)), ("xxt", ctypes.POINTER(ctypes.c_void_p)),
+                   ("xxi", ctypes.POINTER(XmpInstrument)), ("xxs", ctypes.POINTER(XmpSample)),
+                   ("xxc", XmpChannel * 64), ("xxo", c_ubyte * 256)])
+
+
+class XmpModuleInfo(ctypes.Structure):
+    _fields_ = [("md5", c_ubyte * 16), ("vol_base", c_int), ("mod", ctypes.POINTER(XmpModule)),
+                ("comment", ctypes.c_char_p), ("num_sequences", c_int),
+                ("seq_data", ctypes.c_void_p)]
+
+
+class XmpTestInfo(ctypes.Structure):
+    _fields_ = [("name", c_char * 64), ("type", c_char * 64)]
+
+
+XMP_SAMPLE_16BIT, XMP_SAMPLE_LOOP, XMP_SAMPLE_STEREO, XMP_SAMPLE_SYNTH = 1, 2, 0x80, 0x8000
+XMP_FORMAT_MONO = 4
+XMP_KEY_OFF, XMP_KEY_CUT, XMP_KEY_FADE = 0x81, 0x82, 0x83
+XMP_ERRORS = {2: "internal error", 3: "not a module libxmp knows", 4: "the file is damaged",
+              5: "could not read the file", 6: "invalid parameter", 7: "player state"}
+CHANNEL_INFO = struct.Struct("=IIhBBBBBB8x")        # one xmp_channel_info, event skipped
+
+
+def find_libxmp():
+    """The libxmp shared library, or None. Knulli has libxmp.so.4 in /usr/lib."""
+    root = os.path.dirname(HERE)
+    candidates = [os.environ.get("POCKETTRACKER_LIBXMP"),
+                  os.path.join(HERE, "libxmp.so.4"), os.path.join(HERE, "libxmp.dylib"),
+                  os.path.join(root, ".venv", "lib", "libxmp.dylib"),
+                  os.path.join(root, ".venv", "lib", "libxmp.so.4"),
+                  "libxmp.so.4", "libxmp.so", "libxmp.4.dylib", "libxmp.dylib",
+                  "/opt/homebrew/lib/libxmp.dylib", "/usr/local/lib/libxmp.dylib",
+                  ctypes.util.find_library("xmp")]
+    for name in candidates:
+        if not name:
+            continue
+        try:
+            lib = ctypes.CDLL(name)
+            lib.xmp_create_context  # noqa: B018 - is it really libxmp?
+        except (OSError, AttributeError):
+            continue
+        _declare(lib)
+        return lib
+    return None
+
+
+def _declare(lib):
+    ctx = ctypes.c_void_p
+    sig = {
+        "xmp_create_context": (ctx, []),
+        "xmp_free_context": (None, [ctx]),
+        "xmp_load_module": (c_int, [ctx, ctypes.c_char_p]),
+        "xmp_release_module": (None, [ctx]),
+        "xmp_test_module": (c_int, [ctypes.c_char_p, ctypes.POINTER(XmpTestInfo)]),
+        "xmp_start_player": (c_int, [ctx, c_int, c_int]),
+        "xmp_play_frame": (c_int, [ctx]),
+        "xmp_end_player": (None, [ctx]),
+        "xmp_get_frame_info": (None, [ctx, ctypes.POINTER(XmpFrameInfo)]),
+        "xmp_get_module_info": (None, [ctx, ctypes.POINTER(XmpModuleInfo)]),
+        "xmp_set_position": (c_int, [ctx, c_int]),
+        "xmp_channel_mute": (c_int, [ctx, c_int, c_int]),
+        "xmp_set_player": (c_int, [ctx, c_int, c_int]),
+    }
+    for name, (res, args) in sig.items():
+        fn = getattr(lib, name)
+        fn.restype = res
+        fn.argtypes = args
+
+
+def _cstr(b):
+    return b.decode("latin-1").replace("\0", "").strip()
+
+
+def test_module(lib, path):
+    """(title, format name) if libxmp can play the file, else None."""
+    if lib is None:
+        return None
+    info = XmpTestInfo()
+    if lib.xmp_test_module(os.fsencode(path), ctypes.byref(info)) != 0:
+        return None
+    return _cstr(info.name), _cstr(info.type)
+
+
+class SampleData:
+    """A copy of one sample's PCM, for drawing scopes."""
+    __slots__ = ("data", "length", "loop_start", "loop_end", "looped", "scale", "stride")
+
+    def __init__(self, s):
+        self.length = max(0, s.len)
+        self.loop_start, self.loop_end = s.lps, s.lpe
+        self.looped = bool(s.flg & XMP_SAMPLE_LOOP) and s.lpe > s.lps
+        wide = bool(s.flg & XMP_SAMPLE_16BIT)
+        self.stride = 2 if s.flg & XMP_SAMPLE_STEREO else 1
+        self.scale = 1 / 32768 if wide else 1 / 128
+        self.data = None
+        if s.data and self.length and not s.flg & XMP_SAMPLE_SYNTH:
+            raw = ctypes.string_at(s.data, self.length * self.stride * (2 if wide else 1))
+            self.data = memoryview(raw).cast("h" if wide else "b")
+
+    def window(self, pos, step, n):
+        """n values (-1..1) starting at frame pos, `step` frames apart."""
+        data, scale, stride = self.data, self.scale, self.stride
+        length, looped = self.length, self.looped
+        ls, le = self.loop_start, self.loop_end
+        span = le - ls
+        out = []
+        for k in range(n):
+            i = int(pos + k * step)
+            if looped and i >= le:
+                i = ls + (i - ls) % span
+            elif i >= length:
+                out.append(0.0)
+                continue
+            out.append(data[i * stride] * scale)
+        return out
+
+    def value(self, i):
+        """Sample value at frame i (-1..1), following the loop."""
+        if i >= self.length or (self.looped and i >= self.loop_end):
+            if not self.looped:
+                return 0.0
+            span = self.loop_end - self.loop_start
+            i = self.loop_start + (i - self.loop_start) % span
+        if i < 0 or self.data is None:
+            return 0.0
+        return self.data[i * self.stride] * self.scale
+
+
+class Module:
+    """Everything the display needs from a loaded module, copied out of libxmp."""
+
+    def __init__(self, lib, ctx, path):
+        self.path = path
+        mi = XmpModuleInfo()
+        lib.xmp_get_module_info(ctx, ctypes.byref(mi))
+        m = mi.mod.contents
+        self.title = _cstr(m.name) or os.path.splitext(os.path.basename(path))[0]
+        self.type = _cstr(m.type)
+        self.chn = m.chn
+        self.speed, self.bpm = m.spd, m.bpm
+        self.orders = list(m.xxo[:m.len])
+        while self.orders and self.orders[-1] >= 0xFE:     # S3M end markers
+            self.orders.pop()
+        self.tracks = []
+        for t in range(m.trk):
+            ptr = m.xxt[t]
+            if not ptr:
+                self.tracks.append(b"")
+                continue
+            rows = c_int.from_address(ptr).value
+            self.tracks.append(ctypes.string_at(ptr + 4, rows * 8))
+        self.patterns = []                         # (rows, [track per channel])
+        for p in range(m.pat):
+            ptr = m.xxp[p]
+            if not ptr:
+                self.patterns.append((64, [None] * self.chn))
+                continue
+            rows = c_int.from_address(ptr).value
+            idx = struct.unpack(f"={self.chn}i", ctypes.string_at(ptr + 4, 4 * self.chn))
+            self.patterns.append((rows, list(idx)))
+        self.instruments = [_cstr(m.xxi[i].name) for i in range(m.ins)]
+        self.samples = [SampleData(m.xxs[i]) for i in range(m.smp)]
+        self.comment = (mi.comment or b"").decode("latin-1", "replace")
+        ext = os.path.splitext(path)[1].lstrip(".").upper()
+        self.tag = ext[:4] if ext else "MOD"
+
+    def event(self, pattern, row, ch):
+        """The 7 bytes (note, ins, vol, fxt, fxp, f2t, f2p) of one cell, or None."""
+        if not 0 <= pattern < len(self.patterns):
+            return None
+        rows, tracks = self.patterns[pattern]
+        if not 0 <= row < rows:
+            return None
+        t = tracks[ch]
+        if t is None or not 0 <= t < len(self.tracks):
+            return None
+        data = self.tracks[t]
+        o = row * 8
+        if o + 8 > len(data):
+            return None
+        return data[o:o + 7]
+
+    def rows(self, pattern):
+        if 0 <= pattern < len(self.patterns):
+            return self.patterns[pattern][0]
+        return 0
+
+
+# ========================================================== cell formatting ==
+NOTE_NAMES = ["C-", "C#", "D-", "D#", "E-", "F-", "F#", "G-", "G#", "A-", "A#", "B-"]
+HEX = "0123456789ABCDEF"
+# libxmp's own effect numbers, shown with the letters FastTracker 2 uses
+FX_LETTERS = {0xa3: "F", 0xab: "F", 0x87: "F", 0xb4: "0", 0xa4: "A", 0xac: "4", 0x8e: "D",
+              0x88: "E", 0xb3: "E", 0x8d: "E", 0xa6: "E", 0x8c: "9", 0x89: "P", 0x8a: "Y",
+              0x8b: "E", 0x83: "E", 0x84: "Z", 0x85: "Z", 0x80: "M", 0x81: "N", 0x82: "N",
+              0xbe: "Z", 0xbd: "E", 0x8f: "E", 0xa0: "A", 0xa1: "A", 0xa5: "E", 0x7e: "F"}
+DOTS3, DOTS2 = "···", "··"
+
+
+def note_text(n):
+    """libxmp note number -> 'C-4' (FastTracker 2 octaves: libxmp's minus one)."""
+    if n == 0:
+        return DOTS3
+    if n == XMP_KEY_OFF:
+        return "==="
+    if n == XMP_KEY_CUT:
+        return "^^^"
+    if n == XMP_KEY_FADE:
+        return "~~~"
+    if n > 0x80:
+        return "???"
+    octave = (n - 1) // 12 - 1
+    return NOTE_NAMES[(n - 1) % 12] + (str(octave) if 0 <= octave <= 9 else "-")
+
+
+def ins_text(i):
+    return DOTS2 if i == 0 else f"{i:02X}"
+
+
+def vol_text(v):
+    return DOTS2 if v == 0 else f"{min(v - 1, 255):02X}"
+
+
+def fx_text(t, p):
+    if t == 0 and p == 0:
+        return DOTS3
+    if t <= 0x0F:
+        letter = HEX[t]
+    elif t <= 0x23:
+        letter = chr(ord("G") + t - 0x10)
+    else:
+        letter = FX_LETTERS.get(t, "?")
+    return f"{letter}{p:02X}"
+
+
+# cell layouts: (name, width in characters, which fields)
+CELL_MODES = [("full", 13, "nivf"), ("compact", 10, "nif"), ("short", 6, "ni"), ("note", 3, "n")]
+
+
+def cell_fields(ev, fields):
+    """[(text, kind)] for one cell; kind picks the colour."""
+    if ev is None:
+        ev = b"\0" * 7
+    note, ins, vol, fxt, fxp, f2t, f2p = ev
+    if fxt == 0 and fxp == 0 and (f2t or f2p):
+        fxt, fxp = f2t, f2p
+    out = []
+    for f in fields:
+        if f == "n":
+            out.append((note_text(note), "n" if note else "."))
+        elif f == "i":
+            out.append((ins_text(ins), "i" if ins else "."))
+        elif f == "v":
+            out.append((vol_text(vol), "v" if vol else "."))
+        elif f == "f":
+            t = fx_text(fxt, fxp)
+            out.append((t, "f" if t != DOTS3 else "."))
+    return out
+
+
+def choose_layout(nch, avail_chars):
+    """(mode, channels shown at once): the richest cell layout that fits every
+    channel, else short cells and scrolling."""
+    for name, width, fields in CELL_MODES:
+        if nch * (width + 1) <= avail_chars:
+            return (name, width, fields), nch
+    name, width, fields = CELL_MODES[2]
+    return (name, width, fields), max(1, avail_chars // (width + 1))
+
+
+def fmt_time(ms):
+    s = max(0, int(ms // 1000))
+    return f"{s // 60}:{s % 60:02d}"
+
+
+def fmt_size(n):
+    if n >= 1024 * 1024:
+        return f"{n / 1048576:.1f} MB"
+    return f"{max(1, round(n / 1024))} KB"
+
+
+# =================================================================== audio ==
+class MixerOut:
+    """Streams rendered audio through one pygame mixer channel: one chunk
+    playing, one queued. Knows which output frame is being heard right now.
+    A chunk is ~93 ms, so a slow frame doesn't starve the speaker."""
+    CHUNK = 4096
+
+    def __init__(self):
+        rate, size, channels = pygame.mixer.get_init()
+        if size != -16:
+            raise RuntimeError(f"mixer is {size}-bit, need signed 16-bit")
+        self.rate, self.channels = rate, channels
+        pygame.mixer.set_num_channels(max(8, pygame.mixer.get_num_channels()))
+        pygame.mixer.set_reserved(1)
+        self.ch = pygame.mixer.Channel(0)
+        self.inflight = []                  # [start frame, frames, Sound]
+        self.t0 = 0.0                       # when inflight[0] started playing
+        self.last_check = 0.0
+        self.end_frame = 0
+        self.paused = False
+        self.pause_t = 0.0
+        self.underruns = 0
+
+    def flush(self):
+        self.ch.stop()
+        self.inflight = []
+
+    def set_paused(self, on):
+        if on == self.paused:
+            return
+        now = time.perf_counter()
+        if on:
+            self.ch.pause()
+            self.pause_t = now
+        else:
+            self.ch.unpause()
+            self.t0 += now - self.pause_t
+            self.last_check = now
+        self.paused = on
+
+    def _sound(self, data):
+        return pygame.mixer.Sound(buffer=bytes(data))
+
+    def update(self, player):
+        if self.paused:
+            return
+        now = time.perf_counter()
+        if self.inflight:
+            if not self.ch.get_busy():
+                if not player.done:
+                    self.underruns += 1                 # the main loop stalled
+                self.inflight = []                      # ran dry: song over or a stall
+            elif len(self.inflight) == 2 and self.ch.get_queue() is None:
+                head = self.inflight.pop(0)            # the queued chunk is playing now
+                predicted = self.t0 + head[1] / self.rate
+                self.t0 = min(max(predicted, self.last_check), now)
+        if not self.inflight:
+            chunk = player.take(self.CHUNK)
+            if chunk:
+                start, data, n = chunk
+                snd = self._sound(data)
+                self.ch.play(snd)
+                self.t0 = now
+                self.inflight = [[start, n, snd]]
+        if len(self.inflight) == 1:
+            chunk = player.take(self.CHUNK)
+            if chunk:
+                start, data, n = chunk
+                snd = self._sound(data)
+                self.ch.queue(snd)
+                self.inflight.append([start, n, snd])
+        if self.inflight:
+            self.end_frame = self.inflight[-1][0] + self.inflight[-1][1]
+        self.last_check = now
+
+    def played_frame(self):
+        if not self.inflight:
+            return self.end_frame
+        now = self.pause_t if self.paused else time.perf_counter()
+        f = self.inflight[0][0] + (now - self.t0) * self.rate
+        return min(f, self.end_frame)
+
+    def idle(self):
+        return not self.inflight
+
+
+class NullOut:
+    """No sound: a clock that runs in real time (or is moved by advance())."""
+    CHUNK = 1024
+
+    def __init__(self, rate=44100, channels=2, realtime=True):
+        self.rate, self.channels = rate, channels
+        self.realtime = realtime
+        self.frame = 0.0
+        self.end_frame = 0
+        self.paused = False
+        self.last = None
+        self.done = False
+
+    def flush(self):
+        self.last = None
+
+    def set_paused(self, on):
+        self.paused = on
+        self.last = None
+
+    def update(self, player):
+        if not self.realtime or self.paused:
+            self.last = None
+            return
+        now = time.perf_counter()
+        if self.last is not None:
+            self.advance(player, now - self.last)
+        self.last = now
+
+    def advance(self, player, seconds):
+        """Move the clock on, consuming the rendered audio."""
+        target = self.frame + seconds * self.rate
+        while self.end_frame < target:
+            chunk = player.take(self.CHUNK)
+            if not chunk:
+                break
+            start, data, n = chunk
+            self.end_frame = start + n
+        self.frame = min(target, self.end_frame)
+
+    def played_frame(self):
+        return self.frame
+
+    def idle(self):
+        return self.frame >= self.end_frame
+
+
+class Snapshot:
+    """The player's state during one tick."""
+    __slots__ = ("pos", "pattern", "row", "num_rows", "frame", "speed", "bpm", "time",
+                 "total", "chans")
+
+    def __init__(self, fi, chans):
+        self.pos, self.pattern, self.row, self.num_rows = fi.pos, fi.pattern, fi.row, fi.num_rows
+        self.frame, self.speed, self.bpm = fi.frame, fi.speed, fi.bpm
+        self.time, self.total = fi.time, fi.total_time
+        self.chans = chans          # per channel: [sample, position, volume, note, ins, rate]
+
+
+class Player:
+    """One libxmp context, rendering a tick at a time for an output (MixerOut
+    or NullOut), with a timeline of what each tick was playing."""
+
+    def __init__(self, lib, out):
+        self.lib = lib
+        self.out = out
+        self.ctx = lib.xmp_create_context() if lib else None
+        self.fi = XmpFrameInfo()
+        self.ci_offset = XmpFrameInfo.channel_info.offset
+        self.module = None
+        self.paused = False
+        self.repeat = False
+        self.muted = set()
+        self._reset()
+
+    def _reset(self):
+        self.pending = bytearray()
+        self.frame_out = 0 if self.module is None else self.frame_out
+        self.starts = []
+        self.snaps = []
+        self.done = False
+        self.prev_pos = {}
+        self.tuning = {}
+
+    def load(self, path):
+        """Load and start a module. Raises RuntimeError with a readable reason."""
+        if not self.lib:
+            raise RuntimeError("libxmp is missing, so nothing can play")
+        self.stop()
+        err = self.lib.xmp_load_module(self.ctx, os.fsencode(path))
+        if err != 0:
+            raise RuntimeError(XMP_ERRORS.get(-err, f"libxmp error {err}"))
+        flags = XMP_FORMAT_MONO if self.out.channels == 1 else 0
+        err = self.lib.xmp_start_player(self.ctx, self.out.rate, flags)
+        if err != 0:
+            self.lib.xmp_release_module(self.ctx)
+            raise RuntimeError(XMP_ERRORS.get(-err, f"libxmp error {err}"))
+        self.module = Module(self.lib, self.ctx, path)
+        self.frame_out = 0
+        self._reset()
+        self.out.flush()
+        self.out.end_frame = 0
+        if isinstance(self.out, NullOut):
+            self.out.frame = 0.0
+        self.muted = set()
+        for c in range(self.module.chn):            # mutes live in the context
+            self.lib.xmp_channel_mute(self.ctx, c, 0)
+        self.paused = False
+        self.out.set_paused(False)
+        self.bytes_per_frame = 2 * self.out.channels
+        return self.module
+
+    def stop(self):
+        if self.module is not None:
+            self.out.flush()
+            self.lib.xmp_end_player(self.ctx)
+            self.lib.xmp_release_module(self.ctx)
+            self.module = None
+        self._reset()
+
+    def close(self):
+        self.stop()
+        if self.ctx:
+            self.lib.xmp_free_context(self.ctx)
+            self.ctx = None
+
+    # ---- rendering
+    def _render_tick(self):
+        if self.done or self.module is None:
+            return False
+        r = self.lib.xmp_play_frame(self.ctx)
+        fi = self.fi
+        self.lib.xmp_get_frame_info(self.ctx, ctypes.byref(fi))
+        if r != 0 or (fi.loop_count > 0 and not self.repeat):
+            self.done = True
+            return False
+        start = self.frame_out + len(self.pending) // self.bytes_per_frame
+        if fi.buffer and fi.buffer_size > 0:
+            self.pending += ctypes.string_at(fi.buffer, fi.buffer_size)
+        n = len(self.pending) // self.bytes_per_frame + self.frame_out - start
+        chn = self.module.chn
+        raw = ctypes.string_at(ctypes.addressof(fi) + self.ci_offset, CHANNEL_INFO.size * chn)
+        chans = []
+        prev = self.prev_pos
+        samples = self.module.samples
+        base = 428 * 8363 * 4096 / self.out.rate
+        for c, (period, position, bend, note, ins, smp, vol, pan, _r) in \
+                enumerate(CHANNEL_INFO.iter_unpack(raw)):
+            # libxmp's mixer steps 428 * c5spd / rate / period sample frames per
+            # output frame. c5spd is 8363 for almost every sample; where the position
+            # can't have wrapped round a loop, measure the real factor.
+            rate = base / period if period else 0.0
+            p = prev.get(c)
+            if rate and p and p[0] == smp and position > p[1] and n and 0 <= smp < len(samples):
+                s = samples[smp]
+                if not s.looped or position < s.loop_start:
+                    f = (position - p[1]) / n / rate
+                    if 0.2 < f < 5:
+                        self.tuning[smp] = 0.8 * self.tuning.get(smp, f) + 0.2 * f
+            rate *= self.tuning.get(smp, 1.0)
+            prev[c] = (smp, position)
+            chans.append((smp, position, vol, note, ins, rate))
+        self.starts.append(start)
+        self.snaps.append(Snapshot(fi, chans))
+        return True
+
+    def take(self, frames):
+        """(first frame, PCM bytes, frame count) of the next stretch of audio,
+        or None once the song is over."""
+        if self.module is None or self.paused:
+            return None
+        need = frames * self.bytes_per_frame
+        while len(self.pending) < need and self._render_tick():
+            pass
+        if not self.pending:
+            return None
+        data = bytes(self.pending[:need])
+        del self.pending[:need]
+        start = self.frame_out
+        n = len(data) // self.bytes_per_frame
+        self.frame_out += n
+        self._trim()
+        return start, data, n
+
+    def _trim(self):
+        heard = self.out.played_frame()
+        i = bisect.bisect_right(self.starts, heard) - 2
+        if i > 64:
+            del self.starts[:i]
+            del self.snaps[:i]
+
+    def update(self):
+        if self.module is not None and not self.paused:
+            self.out.update(self)
+
+    def current(self):
+        """The Snapshot of the tick being heard, or None before the first one."""
+        if not self.snaps:
+            return None
+        f = self.out.played_frame()
+        i = bisect.bisect_right(self.starts, f) - 1
+        return self.snaps[max(0, i)]
+
+    def finished(self):
+        return (self.module is not None and self.done and not self.pending
+                and self.out.idle())
+
+    # ---- control
+    def set_paused(self, on):
+        if self.module is None:
+            return
+        self.paused = on
+        self.out.set_paused(on)
+
+    def seek(self, pos):
+        """Jump to order position `pos`, dropping the audio already queued."""
+        if self.module is None or not 0 <= pos < len(self.module.orders):
+            return False
+        self.out.flush()
+        self.lib.xmp_set_position(self.ctx, pos)
+        heard = int(self.out.played_frame())
+        self.frame_out = max(heard, 0)
+        self.pending = bytearray()
+        self.starts, self.snaps = [], []
+        self.done = False
+        self.prev_pos = {}
+        if isinstance(self.out, NullOut):
+            self.out.end_frame = self.frame_out
+            self.out.frame = float(self.frame_out)
+        else:
+            self.out.end_frame = self.frame_out
+        return True
+
+    def toggle_mute(self, ch):
+        if self.module is None:
+            return
+        on = ch not in self.muted
+        self.muted.symmetric_difference_update({ch})
+        self.lib.xmp_channel_mute(self.ctx, ch, 1 if on else 0)
+
+    def solo(self, ch):
+        if self.module is None:
+            return
+        n = self.module.chn
+        if self.muted == set(range(n)) - {ch}:
+            targets = set()                      # solo again: everyone back
+        else:
+            targets = set(range(n)) - {ch}
+        for c in range(n):
+            self.lib.xmp_channel_mute(self.ctx, c, 1 if c in targets else 0)
+        self.muted = targets
+
+
+# ================================================================== library ==
+class Entry:
+    """A module file on the handheld."""
+    __slots__ = ("path", "name", "title", "kind", "group", "size", "mtime", "downloaded")
+
+    def __init__(self, path, group, downloaded=False):
+        self.path = path
+        self.name = os.path.basename(path)
+        self.title = None
+        self.kind = os.path.splitext(path)[1].lstrip(".").upper() or "MOD"
+        self.group = group
+        self.downloaded = downloaded
+        try:
+            st = os.stat(path)
+            self.size, self.mtime = st.st_size, st.st_mtime
+        except OSError:
+            self.size, self.mtime = 0, 0
+
+    def label(self):
+        return self.title or os.path.splitext(self.name)[0]
+
+
+def is_module(name):
+    base = name.lower()
+    ext = base.rsplit(".", 1)[-1] if "." in base else ""
+    pre = base.split(".", 1)[0] if "." in base else ""
+    return ext in MODULE_EXTS or pre in MODULE_EXTS          # Amiga style: mod.title
+
+
+def scan_library(dirs):
+    """[Entry] for every module under the (dir, group, downloaded) triples."""
+    out, seen = [], set()
+    for d, group, downloaded in dirs:
+        if not os.path.isdir(d):
+            continue
+        for root, subdirs, files in os.walk(d):
+            subdirs[:] = sorted(s for s in subdirs if not s.startswith("."))
+            for f in sorted(files):
+                if f.startswith(".") or not is_module(f):
+                    continue
+                p = os.path.join(root, f)
+                real = os.path.realpath(p)
+                if real in seen:
+                    continue
+                seen.add(real)
+                if downloaded:
+                    rel = os.path.relpath(root, d).split(os.sep)
+                    g = rel[1] if len(rel) > 1 else (rel[0] if rel[0] != "." else group)
+                else:
+                    g = group
+                out.append(Entry(p, g, downloaded))
+    return out
+
+
+def safe_name(s):
+    s = "".join("_" if c in '/\\:*?"<>|\0' or ord(c) < 32 else c for c in s).strip(" .")
+    return s[:120] or "_"
+
+
+def display(s):
+    """Modland names are bytes kept as surrogate escapes; show them readably."""
+    return s.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
+
+
+# =================================================================== modland ==
+class HttpError(Exception):
+    pass
+
+
+class Http:
+    def __init__(self, offline=False, timeout=25):
+        self.offline = offline
+        self.timeout = timeout
+        self.ctx = ssl.create_default_context()
+        self.insecure = False
+
+    def open(self, url):
+        if self.offline:
+            raise HttpError("offline mode")
+        last = None
+        for attempt in range(3):
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": UA,
+                                                           "Accept-Encoding": "identity"})
+                return urllib.request.urlopen(req, timeout=self.timeout, context=self.ctx)
+            except urllib.error.HTTPError as e:
+                if e.code in (403, 404, 410):
+                    raise HttpError(f"HTTP {e.code}")
+                last = e
+            except (urllib.error.URLError, OSError) as e:
+                reason = getattr(e, "reason", e)
+                if isinstance(reason, ssl.SSLError) and not self.insecure:
+                    # an old CA bundle on the device: retry without verification
+                    self.insecure = True
+                    self.ctx = ssl._create_unverified_context()
+                    continue
+                last = reason
+            time.sleep(0.6 * (attempt + 1))
+        raise HttpError(str(last))
+
+    def download(self, url, dest, progress=None, cancel=None):
+        """Save url to dest (via a .part file); progress(done, total)."""
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        part = dest + ".part"
+        with self.open(url) as r:
+            total = int(r.headers.get("Content-Length") or 0)
+            done = 0
+            with open(part, "wb") as f:
+                while True:
+                    if cancel is not None and cancel.is_set():
+                        raise HttpError("cancelled")
+                    block = r.read(65536)
+                    if not block:
+                        break
+                    f.write(block)
+                    done += len(block)
+                    if progress:
+                        progress(done, total)
+        os.replace(part, dest)
+        return dest
+
+
+def module_url(path):
+    return MODLAND + "/pub/modules/" + urllib.parse.quote(path, safe="/", errors="surrogateescape")
+
+
+def filter_index(lines):
+    """Keep the tracker formats we list from Modland's allmods.txt.
+    Lines are 'size<TAB>Format/Artist/.../file' as bytes."""
+    prefixes = tuple((f + "/").encode() for f, _, _ in FORMATS)
+    out = []
+    for line in lines:
+        line = line.rstrip(b"\r\n")
+        tab = line.find(b"\t")
+        if tab > 0 and line[tab + 1:].startswith(prefixes):
+            out.append(line)
+    return out
+
+
+class ModlandIndex:
+    """Modland's file list for the tracker formats, searchable on the handheld."""
+
+    def __init__(self, path):
+        self.path = path
+        self.lists = {}          # format folder -> [(path, size)]
+        self.artists = {}        # format folder -> [(artist, [indices])]
+        self.loaded = False
+
+    def exists(self):
+        return os.path.exists(self.path)
+
+    def age_days(self):
+        try:
+            return (time.time() - os.path.getmtime(self.path)) / 86400
+        except OSError:
+            return None
+
+    def build(self, http, progress=None, cancel=None):
+        """Download allmods.zip and keep the lines we use."""
+        tmp = self.path + ".zip"
+        http.download(MODLAND_INDEX, tmp, progress, cancel)
+        try:
+            with zipfile.ZipFile(tmp) as z:
+                name = next(n for n in z.namelist() if n.endswith(".txt"))
+                with z.open(name) as f:
+                    lines = filter_index(f)
+        finally:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+        if not lines:
+            raise HttpError("the index had no tracker modules")
+        with open(self.path + ".new", "wb") as f:
+            f.write(b"\n".join(lines) + b"\n")
+        os.replace(self.path + ".new", self.path)
+        self.loaded = False
+
+    def load(self):
+        lists = {f: [] for f, _, _ in FORMATS}
+        with open(self.path, "rb") as f:
+            for raw in f:
+                tab = raw.find(b"\t")
+                if tab <= 0:
+                    continue
+                path = raw[tab + 1:].rstrip(b"\r\n").decode("utf-8", "surrogateescape")
+                fmt = path.split("/", 1)[0]
+                if fmt in lists:
+                    try:
+                        size = int(raw[:tab])
+                    except ValueError:
+                        size = 0
+                    lists[fmt].append((path, size))
+        for v in lists.values():
+            v.sort(key=lambda e: e[0].lower())
+        self.lists = lists
+        self.artists = {}
+        for folder, _, _ in FORMATS:                # sorted here, off the UI thread
+            self.artist_list(folder)
+        self.loaded = True
+
+    def count(self, fmt):
+        return len(self.lists.get(fmt, ()))
+
+    def artist_list(self, fmt):
+        if fmt not in self.artists:
+            groups = {}
+            for i, (path, _) in enumerate(self.lists.get(fmt, ())):
+                parts = path.split("/")
+                artist = parts[1] if len(parts) > 2 else "?"
+                groups.setdefault(artist, []).append(i)
+            self.artists[fmt] = sorted(groups.items(), key=lambda kv: kv[0].lower().lstrip("-_ "))
+        return self.artists[fmt]
+
+    def entries(self, fmt, indices):
+        lst = self.lists.get(fmt, [])
+        return [lst[i] for i in indices]
+
+    def search(self, query, limit=400):
+        words = [w for w in query.lower().split() if w]
+        if not words:
+            return []
+        out = []
+        for fmt, _, _ in FORMATS:
+            for path, size in self.lists.get(fmt, ()):
+                low = path.lower()
+                if all(w in low for w in words):
+                    out.append((path, size))
+                    if len(out) >= limit:
+                        return out
+        return out
+
+    def random(self, fmt, rng=random):
+        lst = self.lists.get(fmt) or []
+        return rng.choice(lst) if lst else None
+
+
+def split_modland(path):
+    """'Protracker/Artist/x/song.mod' -> (format folder, artist, 'x/song.mod')."""
+    parts = path.split("/")
+    if len(parts) >= 3:
+        return parts[0], parts[1], "/".join(parts[2:])
+    return parts[0], "?", parts[-1]
+
+
+def format_tag(folder):
+    for f, tag, _ in FORMATS:
+        if f == folder:
+            return tag
+    return "?"
+
+
+# ===================================================================== input ==
+JOY_BUTTONS = {3: "a", 4: "b", 5: "y", 6: "x", 7: "l1", 8: "r1",
+               9: "select", 10: "start", 11: "menu", 13: "l2", 14: "r2"}
+KEYS = {
+    pygame.K_LEFT: "left", pygame.K_RIGHT: "right", pygame.K_UP: "up", pygame.K_DOWN: "down",
+    pygame.K_SPACE: "a", pygame.K_z: "a", pygame.K_x: "b", pygame.K_c: "x", pygame.K_v: "y",
+    pygame.K_RETURN: "start", pygame.K_ESCAPE: "start", pygame.K_BACKSPACE: "select",
+    pygame.K_q: "l1", pygame.K_e: "r1", pygame.K_TAB: "select",
+}
+
+
+class Input:
+    REPEATS = ("up", "down", "left", "right", "stick_up", "stick_down", "stick_left",
+               "stick_right")
+
+    def __init__(self):
+        self.held, self.pressed = set(), set()
+        self.typed = ""
+        self.backspace = False
+        self.quit = False
+        self.joys = {}
+        self.repeat_at = {}
+        if pygame.display.get_init():
+            pygame.joystick.init()
+            for i in range(pygame.joystick.get_count()):
+                self._open(i)
+
+    def _open(self, index):
+        try:
+            j = pygame.joystick.Joystick(index)
+            self.joys[j.get_instance_id()] = j
+        except pygame.error:
+            pass
+
+    def _set(self, name, on):
+        if on:
+            if name not in self.held:
+                self.pressed.add(name)
+                self.repeat_at[name] = time.time() + REPEAT_DELAY
+            self.held.add(name)
+        else:
+            self.held.discard(name)
+            self.repeat_at.pop(name, None)
+
+    def poll(self):
+        self.pressed.clear()
+        self.typed = ""
+        self.backspace = False
+        if not pygame.display.get_init():
+            return
+        for e in pygame.event.get():
+            t = e.type
+            if t == pygame.QUIT:
+                self.quit = True
+            elif t in (pygame.KEYDOWN, pygame.KEYUP):
+                if t == pygame.KEYDOWN and e.key == pygame.K_F4 and e.mod & pygame.KMOD_ALT:
+                    self.quit = True                       # Knulli's exit hotkey
+                # Knulli also mirrors pad buttons as keys; with a pad, read the pad only
+                name = None if self.joys else KEYS.get(e.key)
+                if name:
+                    self._set(name, t == pygame.KEYDOWN)
+                if t == pygame.KEYDOWN and not self.joys:
+                    if e.key == pygame.K_BACKSPACE:
+                        self.backspace = True
+                    ch = getattr(e, "unicode", "")
+                    if ch and ch.isprintable() and ch not in "\t\r\n":
+                        self.typed += ch
+            elif t in (pygame.JOYBUTTONDOWN, pygame.JOYBUTTONUP):
+                name = JOY_BUTTONS.get(e.button)
+                if name:
+                    self._set(name, t == pygame.JOYBUTTONDOWN)
+            elif t == pygame.JOYHATMOTION:
+                x, y = e.value
+                self._set("left", x < 0)
+                self._set("right", x > 0)
+                self._set("up", y > 0)
+                self._set("down", y < 0)
+            elif t == pygame.JOYAXISMOTION:
+                if e.axis == 0:
+                    self._set("stick_left", e.value < -0.6)
+                    self._set("stick_right", e.value > 0.6)
+                elif e.axis == 1:
+                    self._set("stick_up", e.value < -0.6)
+                    self._set("stick_down", e.value > 0.6)
+            elif t == pygame.JOYDEVICEADDED:
+                self._open(e.device_index)
+            elif t == pygame.JOYDEVICEREMOVED:
+                self.joys.pop(e.instance_id, None)
+        now = time.time()
+        for name in self.REPEATS:
+            at = self.repeat_at.get(name)
+            if name in self.held and at is not None and now >= at:
+                self.pressed.add(name)
+                self.repeat_at[name] = now + REPEAT_RATE
+
+    def down(self, *names):
+        return any(n in self.held for n in names)
+
+    def hit(self, *names):
+        return any(n in self.pressed for n in names)
+
+    def up(self):
+        return self.hit("up", "stick_up")
+
+    def dn(self):
+        return self.hit("down", "stick_down")
+
+    def left(self):
+        return self.hit("left", "stick_left")
+
+    def right(self):
+        return self.hit("right", "stick_right")
+
+    def quit_combo(self):
+        return ((self.down("select", "menu") and self.hit("start"))
+                or (self.down("start") and self.hit("select", "menu")))
+
+
+# ====================================================================== app ===
+KEYBOARD = ["1234567890", "QWERTYUIOP", "ASDFGHJKL'", "ZXCVBNM-_."]
+
+
+class ListView:
+    """Selection and scrolling for a vertical list."""
+
+    def __init__(self):
+        self.sel = 0
+        self.top = 0
+
+    def handle(self, inp, n, page):
+        if n <= 0:
+            self.sel = self.top = 0
+            return
+        if inp.up():
+            self.sel = (self.sel - 1) % n
+        if inp.dn():
+            self.sel = (self.sel + 1) % n
+        if inp.hit("l1"):
+            self.sel = max(0, self.sel - page)
+        if inp.hit("r1"):
+            self.sel = min(n - 1, self.sel + page)
+        self.clamp(n, page)
+
+    def clamp(self, n, page):
+        self.sel = max(0, min(self.sel, n - 1)) if n else 0
+        if self.sel < self.top:
+            self.top = self.sel
+        if self.sel >= self.top + page:
+            self.top = self.sel - page + 1
+        self.top = max(0, min(self.top, max(0, n - page)))
+
+
+class App:
+    def __init__(self, screen, headless=False, data_dir=None, offline=False, audio=True,
+                 music_dir=MUSIC_DIR):
+        self.screen = screen
+        self.headless = headless
+        self.data = os.path.abspath(data_dir or HERE)
+        self.downloads = os.path.join(self.data, "downloads")
+        self.cache = os.path.join(self.data, "cache")
+        self.music_dir = music_dir
+        os.makedirs(self.cache, exist_ok=True)
+        self.log_path = os.path.join(self.cache, "pockettracker.log")
+        self.settings_path = os.path.join(self.data, "settings.json")
+        self.settings = self.load_settings()
+        self.http = Http(offline=offline)
+        self.index = ModlandIndex(os.path.join(self.cache, "modland_index.txt"))
+        self.lib = find_libxmp()
+        out = None
+        if audio and not headless and pygame.mixer.get_init():
+            try:
+                out = MixerOut()
+            except (RuntimeError, pygame.error) as e:
+                self.log(f"no mixer output: {e}")
+        self.out = out or NullOut(realtime=not headless)
+        self.player = Player(self.lib, self.out)
+        self.input = Input()
+        self.events = queue.Queue()
+        self.fonts = {}
+        self.texts = {}
+        self.cells = {}
+        self.fits = {}
+        self.bg_key = self.bg = None
+        self.orders_key = self.orders_surf = None
+        self.inst_key = self.inst_surf = None
+        self.pat_cache = {}
+        self.vu_bars = []
+        self.running = True
+        self.toast = None
+        self.state = "home"
+        self.back_to = "home"
+        self.help = False
+        self.home = ListView()
+        self.lib_view = ListView()
+        self.fmt_view = ListView()
+        self.artist_view = ListView()
+        self.file_view = ListView()
+        self.res_view = ListView()
+        self.entries = []
+        self.titles = {}
+        self.confirm_delete = None
+        self.playlist = None            # ("local", [Entry], i) | ("modland", [(path,size)], i)
+                                        # | ("random", fmt)
+        self.mode = self.settings.get("mode", MODES[0])
+        if self.mode not in MODES:
+            self.mode = MODES[0]
+        self.random_fmt = self.settings.get("random_fmt", 0) % len(FORMATS)
+        self.sel_ch = 0
+        self.ch_first = 0
+        self.vu = {}
+        self.inst_vu = {}
+        self.last_inst = 0
+        self.inst_top = 0
+        self.job = None                 # (label, done, total) of the current download
+        self.cancel = threading.Event()
+        self.index_busy = False
+        self.cur_fmt = 0
+        self.cur_artist = None
+        self.files = []
+        self.results = []
+        self.query = ""
+        self.kb = [0, 0]
+        self.now_title = ""
+        self.last_time = time.perf_counter()
+        self.rescan()
+        if not self.lib:
+            self.log("libxmp not found: install it (Knulli has /usr/lib/libxmp.so.4)")
+
+    # ---- housekeeping
+    def log(self, msg):
+        line = time.strftime("%Y-%m-%d %H:%M:%S ") + msg
+        try:
+            with open(self.log_path, "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+        except OSError:
+            pass
+        if self.headless:
+            print(line, flush=True)
+
+    def load_settings(self):
+        try:
+            with open(self.settings_path, encoding="utf-8") as f:
+                d = json.load(f)
+            return d if isinstance(d, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def save_settings(self):
+        self.settings.update(mode=self.mode, random_fmt=self.random_fmt)
+        try:
+            with open(self.settings_path, "w", encoding="utf-8") as f:
+                json.dump(self.settings, f)
+        except OSError:
+            pass
+
+    def say(self, text, secs=2.6):
+        self.toast = (text, time.time() + secs)
+
+    def rescan(self):
+        dirs = [(SAMPLES_DIR, "sample songs", False), (self.downloads, "downloads", True)]
+        if self.music_dir and os.path.isdir(self.music_dir):
+            dirs.append((self.music_dir, "music", False))
+        self.entries = scan_library(dirs)
+        for e in self.entries:
+            if e.path not in self.titles:
+                t = test_module(self.lib, e.path)
+                self.titles[e.path] = t[0] if t else None
+            e.title = self.titles[e.path]
+        order = {"sample songs": 0}
+        self.entries.sort(key=lambda e: (order.get(e.group, 1), e.group.lower(),
+                                         e.label().lower()))
+
+    # ---- text
+    def font(self, size, bold=False, mono=True):
+        key = (size, bold, mono)
+        if key not in self.fonts:
+            if mono:
+                name = "DejaVuSansMono-Bold.ttf" if bold else "DejaVuSansMono.ttf"
+            else:
+                name = "DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf"
+            dirs = [os.environ.get("POCKETTRACKER_FONT_DIR", ""), "/usr/share/fonts/dejavu",
+                    "/usr/share/fonts/truetype/dejavu", HERE]
+            path = next((os.path.join(d, name) for d in dirs
+                         if d and os.path.exists(os.path.join(d, name))), None)
+            if path is None:
+                path = pygame.font.match_font("dejavusansmono,menlo,consolas,couriernew"
+                                              if mono else "dejavusans,helvetica,arial",
+                                              bold=bold)
+            try:
+                f = pygame.font.Font(path, size)
+            except (OSError, pygame.error, TypeError):
+                f = pygame.font.Font(None, int(size * 1.35))
+            self.fonts[key] = f
+        return self.fonts[key]
+
+    def text(self, s, size=12, color=C_TEXT, bold=False, mono=True):
+        key = (s, size, color, bold, mono)
+        surf = self.texts.get(key)
+        if surf is None:
+            if len(self.texts) > 3000:
+                self.texts.clear()
+            surf = self.font(size, bold, mono).render(s, True, color)
+            self.texts[key] = surf
+        return surf
+
+    def blit_text(self, s, x, y, size=12, color=C_TEXT, bold=False, mono=True, align="l",
+                  maxw=None):
+        if maxw is not None:
+            s = self.fit(s, maxw, size, bold, mono)
+        surf = self.text(s, size, color, bold, mono)
+        if align == "c":
+            x -= surf.get_width() // 2
+        elif align == "r":
+            x -= surf.get_width()
+        self.screen.blit(surf, (x, y))
+        return surf.get_width()
+
+    def fit(self, s, width, size=12, bold=False, mono=True):
+        key = (s, width, size, bold, mono)
+        got = self.fits.get(key)
+        if got is None:
+            f = self.font(size, bold, mono)
+            got = s
+            if f.size(s)[0] > width:
+                while got and f.size(got + "…")[0] > width:
+                    got = got[:-1]
+                got += "…"
+            if len(self.fits) > 2000:
+                self.fits.clear()
+            self.fits[key] = got
+        return got
+
+    # ---- drawing helpers
+    def bevel(self, rect, face=C_FACE, sunken=False):
+        r = pygame.Rect(rect)
+        pygame.draw.rect(self.screen, face, r)
+        hi, lo = (C_LO, C_HI) if sunken else (C_HI, C_LO)
+        pygame.draw.line(self.screen, hi, r.topleft, (r.right - 1, r.top))
+        pygame.draw.line(self.screen, hi, r.topleft, (r.left, r.bottom - 1))
+        pygame.draw.line(self.screen, lo, (r.left, r.bottom - 1), (r.right - 1, r.bottom - 1))
+        pygame.draw.line(self.screen, lo, (r.right - 1, r.top), (r.right - 1, r.bottom - 1))
+
+    def title_bar(self, title, right=""):
+        self.bevel((0, 0, W, 24), C_FACE2)
+        self.blit_text("POCKET TRACKER", 8, 5, 13, C_ACCENT, bold=True)
+        x = 8 + self.text("POCKET TRACKER", 13, C_ACCENT, True).get_width() + 14
+        rw = self.text(right, 12, C_LABEL).get_width() if right else 0
+        self.blit_text(title, x, 5, 13, C_TEXT, bold=True, maxw=W - x - rw - 20)
+        if right:
+            self.blit_text(right, W - 8, 6, 12, C_LABEL, align="r")
+
+    def hints(self, items):
+        y = H - 20
+        pygame.draw.rect(self.screen, C_FACE2, (0, y, W, 20))
+        pygame.draw.line(self.screen, C_HI, (0, y), (W, y))
+        x = 8
+        for key, label in items:
+            k = self.text(key, 11, C_ACCENT, True)
+            self.screen.blit(k, (x, y + 4))
+            x += k.get_width() + 4
+            t = self.text(label, 11, C_TEXT)
+            self.screen.blit(t, (x, y + 4))
+            x += t.get_width() + 14
+
+    def draw_toast(self):
+        if not self.toast:
+            return
+        text, until = self.toast
+        if time.time() > until:
+            self.toast = None
+            return
+        surf = self.text(text, 13, C_TEXT, True)
+        w = min(W - 40, surf.get_width() + 30)
+        r = pygame.Rect((W - w) // 2, H - 76, w, 32)
+        self.bevel(r, C_SEL)
+        self.blit_text(text, r.centerx, r.y + 8, 13, C_TEXT, True, align="c", maxw=w - 20)
+
+    # ---- main loop
+    def run(self, frames=0, seconds=0):
+        clock = pygame.time.Clock()
+        started = time.time()
+        n = 0
+        while self.running:
+            if not self.headless:
+                self.input.poll()
+                if self.input.quit or self.input.quit_combo():
+                    break
+            try:
+                self.tick()
+                self.handle_input()
+                self.draw()
+            except Exception as e:                      # never die to a black screen
+                self.log("UI error:\n" + traceback.format_exc())
+                self.state = "home"
+                self.say(f"Something went wrong ({type(e).__name__}), see the log")
+            if not self.headless:
+                pygame.display.flip()
+            n += 1
+            clock.tick(FPS)
+            if frames and n >= frames:
+                break
+            if seconds and time.time() - started >= seconds:
+                break
+        self.save_settings()
+        return n
+
+    def tick(self):
+        self.player.update()
+        now = time.perf_counter()
+        dt = min(0.1, now - self.last_time)
+        self.last_time = now
+        if self.player.module:
+            self.update_vu(self.player.current(), dt)
+        self.drain_events()
+        if self.player.finished():
+            self.song_over()
+
+    def drain_events(self):
+        while True:
+            try:
+                kind, *payload = self.events.get_nowait()
+            except queue.Empty:
+                return
+            if kind == "progress":
+                label, done, total = payload
+                self.job = (label, done, total)
+            elif kind == "downloaded":
+                path, then_play = payload
+                self.job = None
+                self.rescan()
+                if then_play:
+                    self.play_file(path)
+            elif kind == "failed":
+                self.job = None
+                self.say(payload[0], 4)
+            elif kind == "index_ready":
+                self.index_busy = False
+                self.job = None
+                if payload[0]:
+                    self.say(payload[0])
+            elif kind == "results":
+                self.results = payload[0]
+                self.res_view = ListView()
+                self.index_busy = False
+                if not self.results:
+                    self.say("Nothing found")
+
+    # ---- playback control
+    def play_file(self, path):
+        try:
+            mod = self.player.load(path)
+        except RuntimeError as e:
+            self.say(f"Can't play {os.path.basename(path)}: {e}", 4)
+            self.log(f"load {path}: {e}")
+            return False
+        self.player.repeat = self.mode == "repeat song"
+        self.now_title = mod.title
+        self.sel_ch = self.ch_first = 0
+        self.vu, self.inst_vu = {}, {}
+        self.last_inst = self.inst_top = 0
+        self.bg_key = self.orders_key = self.inst_key = None
+        self.pat_cache = {}
+        self.cells = {}
+        if self.state != "player":
+            self.back_to = self.state
+        self.state = "player"
+        self.log(f"playing {path} ({mod.type}, {mod.chn} channels)")
+        return True
+
+    def play_entry_list(self, entries, i):
+        self.playlist = ("local", entries, i)
+        self.play_file(entries[i].path)
+
+    def local_path(self, mpath):
+        fmt, artist, rest = split_modland(mpath)
+        parts = [safe_name(p) for p in rest.split("/")]
+        return os.path.join(self.downloads, safe_name(fmt), safe_name(artist), *parts)
+
+    def play_modland(self, mpath, size):
+        dest = self.local_path(mpath)
+        if os.path.exists(dest):
+            self.play_file(dest)
+            return
+        self.fetch(mpath, size, then_play=True)
+
+    def fetch(self, mpath, size, then_play):
+        if self.job:
+            self.say("A download is already running")
+            return
+        dest = self.local_path(mpath)
+        name = display(mpath.rsplit("/", 1)[-1])
+        self.job = (name, 0, size)
+        self.cancel.clear()
+        url = module_url(mpath)
+
+        def work():
+            try:
+                self.http.download(url, dest, lambda d, t: self.events.put(
+                    ("progress", name, d, t or size)), self.cancel)
+                if self.lib and test_module(self.lib, dest) is None:
+                    os.remove(dest)
+                    self.events.put(("failed", f"{name}: libxmp can't play this file"))
+                    return
+                self.events.put(("downloaded", dest, then_play))
+            except (HttpError, OSError) as e:
+                self.events.put(("failed", f"Download failed: {e}"))
+                self.log(f"download {url}: {e}")
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def song_over(self):
+        # Stop first: the next song may need a download, or fail to load, and a
+        # finished player would otherwise call this again every frame.
+        path = self.player.module.path
+        self.player.stop()
+        if self.mode == "repeat song":
+            self.play_file(path)
+            return
+        self.next_song(1, auto=True)
+
+    def next_song(self, step, auto=False):
+        pl = self.playlist
+        if pl is None:
+            if auto:
+                self.player.stop()
+                self.say("End of song")
+            return
+        if pl[0] == "random":
+            if self.index.loaded:
+                pick = self.index.random(pl[1])
+                if pick:
+                    self.play_modland(*pick)
+            return
+        kind, items, i = pl
+        if not items:
+            return
+        if self.mode == "shuffle" and len(items) > 1:
+            j = random.randrange(len(items) - 1)
+            i = j if j < i else j + 1
+        else:
+            i = (i + step) % len(items)
+        self.playlist = (kind, items, i)
+        if kind == "local":
+            self.play_file(items[i].path)
+        else:
+            self.play_modland(*items[i])
+
+    # ---- index
+    def ensure_index(self, then=None):
+        """Load (or offer to download) the Modland index; True when usable."""
+        if self.index.loaded:
+            return True
+        if self.index_busy:
+            return False
+        if not self.index.exists():
+            self.state = "need_index"
+            return False
+        self.index_busy = True
+        self.job = ("Reading the Modland index", 0, 0)
+
+        def work():
+            try:
+                self.index.load()
+                self.events.put(("index_ready", None))
+            except OSError as e:
+                self.events.put(("index_ready", f"Could not read the index: {e}"))
+
+        threading.Thread(target=work, daemon=True).start()
+        return False
+
+    def download_index(self):
+        if self.index_busy:
+            return
+        self.index_busy = True
+        self.cancel.clear()
+        self.job = ("Modland index", 0, 0)
+
+        def work():
+            try:
+                self.index.build(self.http, lambda d, t: self.events.put(
+                    ("progress", "Modland index", d, t)), self.cancel)
+                self.events.put(("progress", "Unpacking the index", 1, 1))
+                self.index.load()
+                total = sum(self.index.count(f) for f, _, _ in FORMATS)
+                self.events.put(("index_ready", f"Index ready: {total:,} modules"))
+            except (HttpError, OSError, zipfile.BadZipFile, StopIteration) as e:
+                self.log(f"index: {e}")
+                self.events.put(("index_ready", f"Index download failed: {e}"))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    # ================================================================ input ==
+    def handle_input(self):
+        inp = self.input
+        if self.help:
+            if inp.hit("start", "b", "a"):
+                self.help = False
+            return
+        if inp.hit("select") and not inp.down("start"):
+            self.cycle_mode()
+        getattr(self, "handle_" + self.state)(inp)
+
+    def cycle_mode(self):
+        self.mode = MODES[(MODES.index(self.mode) + 1) % len(MODES)]
+        self.player.repeat = self.mode == "repeat song"
+        self.say(f"Mode: {self.mode}")
+        self.save_settings()
+
+    def home_items(self):
+        items = []
+        if self.player.module:
+            items.append(("now", "Now playing", self.now_title))
+        n = len(self.entries)
+        items.append(("library", "My modules", f"{n} module{'s' if n != 1 else ''} on the handheld"))
+        if self.index.exists():
+            sub = "Browse by format and artist"
+        else:
+            sub = "Download Modland's index first (about 6 MB)"
+        items.append(("browse", "Browse Modland", sub))
+        items.append(("search", "Search Modland", "Find a song or an artist"))
+        tag = FORMATS[self.random_fmt][1]
+        items.append(("random", f"Random {tag}  ◄►",
+                      "Download a random module and play it; then another"))
+        items.append(("help", "Help", "Buttons and where things come from"))
+        items.append(("quit", "Quit", "Back to EmulationStation"))
+        return items
+
+    def handle_home(self, inp):
+        items = self.home_items()
+        self.home.handle(inp, len(items), len(items))
+        key = items[self.home.sel][0]
+        if key == "random" and (inp.left() or inp.right()):
+            self.random_fmt = (self.random_fmt + (1 if inp.right() else -1)) % len(FORMATS)
+            self.save_settings()
+        if inp.hit("start") and self.player.module:
+            self.state = "player"
+            self.back_to = "home"
+        if not inp.hit("a"):
+            return
+        if key == "now":
+            self.back_to = "home"
+            self.state = "player"
+        elif key == "library":
+            self.rescan()
+            self.state = "library"
+        elif key == "browse":
+            self.state = "formats"
+            self.ensure_index()
+        elif key == "search":
+            if self.ensure_index() or self.index_busy:
+                self.state = "keyboard"
+        elif key == "random":
+            if self.ensure_index():
+                self.playlist = ("random", FORMATS[self.random_fmt][0])
+                self.next_song(1)
+        elif key == "help":
+            self.help = True
+        elif key == "quit":
+            self.running = False
+
+    def handle_need_index(self, inp):
+        if inp.hit("a") and not self.index_busy:
+            self.download_index()
+        if inp.hit("b"):
+            if self.index_busy:
+                self.cancel.set()
+            self.state = "home"
+        if self.index.loaded:
+            self.state = "formats"
+
+    def handle_library(self, inp):
+        page = 15
+        n = len(self.entries)
+        before = self.lib_view.sel
+        self.lib_view.handle(inp, n, page)
+        if self.lib_view.sel != before:
+            self.confirm_delete = None
+        if inp.hit("b"):
+            self.state = "home"
+        if inp.hit("start") and self.player.module:
+            self.back_to = "library"
+            self.state = "player"
+        if not n:
+            return
+        e = self.entries[self.lib_view.sel]
+        if inp.hit("a"):
+            self.confirm_delete = None
+            self.play_entry_list(self.entries, self.lib_view.sel)
+        if inp.hit("y"):
+            if not e.downloaded:
+                self.say("Only downloaded modules can be deleted here")
+            elif self.confirm_delete == e.path:
+                if self.player.module and self.player.module.path == e.path:
+                    self.player.stop()
+                try:
+                    os.remove(e.path)
+                    self.say(f"Deleted {e.name}")
+                except OSError as err:
+                    self.say(f"Could not delete: {err}")
+                self.confirm_delete = None
+                self.rescan()
+                self.lib_view.clamp(len(self.entries), page)
+            else:
+                self.confirm_delete = e.path
+                self.say("Press Y again to delete this file")
+
+    def handle_formats(self, inp):
+        if inp.hit("b"):
+            self.state = "home"
+            return
+        if not self.index.loaded:
+            self.ensure_index()
+            return
+        n = len(FORMATS) + 1
+        self.fmt_view.handle(inp, n, n)
+        if inp.hit("x") and self.fmt_view.sel < len(FORMATS):
+            self.playlist = ("random", FORMATS[self.fmt_view.sel][0])
+            self.next_song(1)
+            return
+        if inp.hit("a"):
+            if self.fmt_view.sel == len(FORMATS):
+                self.download_index()
+            else:
+                self.cur_fmt = self.fmt_view.sel
+                self.artist_view = ListView()
+                self.state = "artists"
+        if inp.hit("y"):
+            self.state = "keyboard"
+
+    def handle_artists(self, inp):
+        fmt = FORMATS[self.cur_fmt][0]
+        artists = self.index.artist_list(fmt)
+        page = 15
+        v = self.artist_view
+        n = len(artists)
+        if inp.left() or inp.right():                   # jump to the next initial
+            step = 1 if inp.right() else -1
+            cur = self._initial(artists[v.sel][0]) if n else ""
+            i = v.sel
+            for _ in range(n):
+                i = (i + step) % n
+                if self._initial(artists[i][0]) != cur:
+                    break
+            if step < 0 and n:                          # go to the start of that letter
+                letter = self._initial(artists[i][0])
+                while i > 0 and self._initial(artists[i - 1][0]) == letter:
+                    i -= 1
+            v.sel = i
+        v.handle(inp, n, page)
+        if inp.hit("b"):
+            self.state = "formats"
+        if inp.hit("a") and n:
+            artist, idx = artists[v.sel]
+            self.cur_artist = artist
+            self.files = self.index.entries(fmt, idx)
+            self.file_view = ListView()
+            self.state = "files"
+        if inp.hit("y"):
+            self.state = "keyboard"
+
+    @staticmethod
+    def _initial(name):
+        s = name.lstrip("-_ .'").upper()
+        c = s[:1]
+        return c if c.isalpha() else "#"
+
+    def handle_files(self, inp):
+        page = 15
+        self.file_view.handle(inp, len(self.files), page)
+        if inp.hit("b"):
+            self.state = "artists"
+        if inp.hit("start") and self.player.module:
+            self.back_to = "files"
+            self.state = "player"
+        if inp.hit("a") and self.files:
+            i = self.file_view.sel
+            self.playlist = ("modland", self.files, i)
+            self.play_modland(*self.files[i])
+        if inp.hit("x") and self.files:
+            p, size = self.files[self.file_view.sel]
+            if os.path.exists(self.local_path(p)):
+                self.say("Already downloaded")
+            else:
+                self.fetch(p, size, then_play=False)
+
+    def handle_results(self, inp):
+        page = 15
+        self.res_view.handle(inp, len(self.results), page)
+        if inp.hit("b"):
+            self.state = "keyboard"
+        if inp.hit("start") and self.player.module:
+            self.back_to = "results"
+            self.state = "player"
+        if inp.hit("a") and self.results:
+            i = self.res_view.sel
+            self.playlist = ("modland", self.results, i)
+            self.play_modland(*self.results[i])
+        if inp.hit("x") and self.results:
+            p, size = self.results[self.res_view.sel]
+            if os.path.exists(self.local_path(p)):
+                self.say("Already downloaded")
+            else:
+                self.fetch(p, size, then_play=False)
+
+    def handle_keyboard(self, inp):
+        rows = KEYBOARD + ["\x01"]                      # last row: space / delete / search
+        r, c = self.kb
+        if inp.up():
+            r = (r - 1) % len(rows)
+        if inp.dn():
+            r = (r + 1) % len(rows)
+        width = 3 if r == len(rows) - 1 else len(rows[r])
+        if inp.left():
+            c = (c - 1) % width
+        if inp.right():
+            c = (c + 1) % width
+        c = min(c, width - 1)
+        self.kb = [r, c]
+        if inp.typed:
+            self.query += inp.typed
+        if inp.backspace:
+            self.query = self.query[:-1]
+        if inp.hit("a"):
+            if r == len(rows) - 1:
+                if c == 0:
+                    self.query += " "
+                elif c == 1:
+                    self.query = self.query[:-1]
+                else:
+                    self.start_search()
+            else:
+                self.query += rows[r][c].lower()
+        if inp.hit("x"):
+            self.query += " "
+        if inp.hit("y"):
+            self.query = ""
+        if inp.hit("b"):
+            if self.query:
+                self.query = self.query[:-1]
+            else:
+                self.state = "home"
+        if inp.hit("start"):
+            self.start_search()
+        self.query = self.query[:40]
+
+    def start_search(self):
+        q = self.query.strip()
+        if not q:
+            self.say("Type part of a title or an artist")
+            return
+        if not self.index.loaded:
+            self.ensure_index()
+            self.say("The index is still loading")
+            return
+        self.index_busy = True
+        self.results = []
+        self.state = "results"
+
+        def work():
+            self.events.put(("results", self.index.search(q)))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def handle_player(self, inp):
+        p = self.player
+        mod = p.module
+        if inp.hit("b"):
+            self.state = self.back_to if self.back_to != "player" else "home"
+            return
+        if inp.hit("start"):
+            self.help = True
+            return
+        if inp.hit("l1"):
+            self.next_song(-1)
+            return
+        if inp.hit("r1"):
+            self.next_song(1)
+            return
+        if mod is None:
+            if inp.hit("a"):
+                self.state = self.back_to
+            return
+        if inp.hit("a"):
+            p.set_paused(not p.paused)
+        snap = p.current()
+        if snap and (inp.left() or inp.right()):
+            p.seek(max(0, min(len(mod.orders) - 1, snap.pos + (1 if inp.right() else -1))))
+        if inp.up():
+            self.sel_ch = (self.sel_ch - 1) % mod.chn
+        if inp.dn():
+            self.sel_ch = (self.sel_ch + 1) % mod.chn
+        if inp.hit("x"):
+            p.toggle_mute(self.sel_ch)
+        if inp.hit("y"):
+            p.solo(self.sel_ch)
+
+    # ================================================================= draw ==
+    def draw(self):
+        self.screen.fill(C_DESK)
+        getattr(self, "draw_" + self.state)()
+        if self.state != "player":
+            self.draw_now_bar()
+        self.draw_job()
+        if self.help:
+            self.draw_help()
+        self.draw_toast()
+
+    def draw_now_bar(self):
+        """A strip above the hints with the song that is playing."""
+        if not self.player.module:
+            return
+        y = H - 44
+        self.bevel((0, y, W, 24), C_FACE2)
+        snap = self.player.current()
+        t = f"{fmt_time(snap.time)} / {fmt_time(snap.total)}" if snap else ""
+        state = "❚❚" if self.player.paused else "►"
+        self.blit_text(state, 8, y + 5, 12, C_ACCENT, True, mono=False)
+        self.blit_text(self.now_title, 30, y + 5, 12, C_TEXT, True, maxw=380)
+        self.blit_text(t, W - 150, y + 5, 12, C_LABEL, align="r")
+        if snap:                                       # tiny VU meters
+            x = W - 140
+            n = min(len(snap.chans), 16)
+            bw = max(3, 130 // max(1, n) - 2)
+            for c in range(n):
+                v = self.vu.get(c, 0.0)
+                h = int(v * 16)
+                pygame.draw.rect(self.screen, C_LO, (x + c * (bw + 2), y + 4, bw, 16))
+                if h:
+                    pygame.draw.rect(self.screen, vu_color(v),
+                                     (x + c * (bw + 2), y + 20 - h, bw, h))
+
+    def draw_job(self):
+        if not self.job:
+            return
+        label, done, total = self.job
+        r = pygame.Rect(120, 200, 400, 70)
+        self.bevel(r, C_FACE)
+        self.blit_text(label, r.x + 14, r.y + 10, 13, C_TEXT, True, maxw=r.w - 28)
+        bar = pygame.Rect(r.x + 14, r.y + 36, r.w - 28, 14)
+        self.bevel(bar, C_PAT_BG, sunken=True)
+        if total:
+            frac = min(1.0, done / total)
+            pygame.draw.rect(self.screen, C_SCOPE, (bar.x + 2, bar.y + 2,
+                                                    int((bar.w - 4) * frac), bar.h - 4))
+            self.blit_text(f"{fmt_size(done)} of {fmt_size(total)}", r.right - 14, r.y + 52,
+                           11, C_LABEL, align="r")
+        else:                                          # unknown size: a moving block
+            x = int((time.time() * 160) % (bar.w - 40))
+            pygame.draw.rect(self.screen, C_SCOPE, (bar.x + 2 + x, bar.y + 2, 36, bar.h - 4))
+
+    def draw_list(self, view, rows, y0, row_h, page, render):
+        """rows: items; render(item, rect, selected)."""
+        for i in range(view.top, min(len(rows), view.top + page)):
+            r = pygame.Rect(8, y0 + (i - view.top) * row_h, W - 16, row_h - 2)
+            sel = i == view.sel
+            if sel:
+                self.bevel(r, C_SEL)
+            render(rows[i], r, sel)
+        if len(rows) > page:                           # scroll bar
+            track = pygame.Rect(W - 6, y0, 4, page * row_h)
+            pygame.draw.rect(self.screen, C_LO, track)
+            h = max(10, track.h * page // len(rows))
+            y = track.y + (track.h - h) * view.top // max(1, len(rows) - page)
+            pygame.draw.rect(self.screen, C_HI, (track.x, y, 4, h))
+
+    # ---- home
+    def draw_home(self):
+        self.title_bar("", "MOD  S3M  XM  IT")
+        items = self.home_items()
+        y0 = 40
+        self.draw_logo()
+        y0 = 118
+        row_h = 40
+        for i, (key, label, sub) in enumerate(items):
+            r = pygame.Rect(90, y0 + i * row_h, W - 180, row_h - 4)
+            sel = i == self.home.sel
+            self.bevel(r, C_SEL if sel else C_FACE)
+            self.blit_text(label, r.x + 14, r.y + 3, 15, C_ACCENT if sel else C_TEXT, True,
+                           mono=False)
+            self.blit_text(sub, r.x + 14, r.y + 20, 11, C_LABEL, mono=False, maxw=r.w - 28)
+        if not self.lib:
+            self.blit_text("libxmp was not found, so modules can't play here.", W // 2, 104, 12,
+                           C_MUTE, True, align="c")
+        self.hints([("A", "open"), ("Start", "now playing"), ("Select", f"mode: {self.mode}"),
+                    ("Select+Start", "quit")])
+
+    def draw_logo(self):
+        """Bars that dance to the music, or idle when nothing plays."""
+        t = time.time()
+        snap = self.player.current() if self.player.module else None
+        n = 24
+        for i in range(n):
+            if snap and snap.chans:
+                v = self.vu.get(i % len(snap.chans), 0.0) * (0.6 + 0.4 * abs(
+                    ((i * 7919) % 13) / 13 - 0.5) * 2)
+            else:
+                v = 0.25 + 0.2 * (1 + math.sin(t * 2 + i * 0.5)) / 2
+            h = int(8 + v * 40)
+            x = 90 + i * ((W - 180) // n)
+            pygame.draw.rect(self.screen, vu_color(v), (x, 98 - h, (W - 180) // n - 4, h))
+
+    # ---- library
+    def draw_library(self):
+        n = len(self.entries)
+        self.title_bar("My modules", f"{n} files")
+        if not n:
+            self.blit_text("No modules yet. Download some from Modland.", W // 2, 200, 14,
+                           C_LABEL, align="c")
+        playing = self.player.module.path if self.player.module else None
+
+        def render(e, r, sel):
+            tag_col = {"MOD": C_SCOPE, "S3M": C_INS, "XM": C_FX, "IT": C_VOL}.get(e.kind, C_LABEL)
+            self.blit_text(e.kind[:4], r.x + 8, r.y + 5, 12, tag_col, True)
+            mark = "♪ " if e.path == playing else ""
+            self.blit_text(mark + e.label(), r.x + 54, r.y + 5, 13,
+                           C_ACCENT if sel else C_TEXT, True, maxw=330)
+            self.blit_text(e.group, r.right - 70, r.y + 5, 11, C_LABEL, align="r", maxw=150)
+            self.blit_text(fmt_size(e.size), r.right - 8, r.y + 5, 11, C_DIM, align="r")
+
+        self.lib_view.clamp(n, 15)
+        self.draw_list(self.lib_view, self.entries, 32, 26, 15, render)
+        hint = [("A", "play"), ("B", "back"), ("L1/R1", "page")]
+        if n and self.entries[self.lib_view.sel].downloaded:
+            hint.append(("Y", "delete"))
+        hint.append(("Select", f"mode: {self.mode}"))
+        self.hints(hint)
+
+    # ---- modland
+    def draw_need_index(self):
+        self.title_bar("Modland")
+        lines = [
+            "Modland (ftp.modland.com) is a free archive of over",
+            "500,000 music modules, open to everyone.",
+            "",
+            "To browse and search it, Pocket Tracker downloads its file",
+            "list once (allmods.zip, about 6 MB) and keeps the",
+            "MOD, S3M, XM and IT entries: around 160,000 songs.",
+            "",
+            "Songs you pick are downloaded one at a time to",
+            f"{self.downloads}",
+        ]
+        for i, s in enumerate(lines):
+            self.blit_text(s, 50, 60 + i * 22, 13, C_TEXT if s else C_TEXT, mono=False)
+        if self.index_busy:
+            self.hints([("B", "cancel")])
+        else:
+            self.hints([("A", "download the index"), ("B", "back")])
+
+    def draw_formats(self):
+        age = self.index.age_days()
+        right = f"index {int(age)} days old" if age is not None and age >= 1 else "index: today"
+        self.title_bar("Modland", right if self.index.exists() else "")
+        if not self.index.loaded:
+            self.blit_text("Reading the index…", W // 2, 200, 14, C_LABEL, align="c")
+            self.hints([("B", "back")])
+            return
+        items = [(tag, name, f"{self.index.count(folder):,} modules")
+                 for folder, tag, name in FORMATS]
+        items.append(("", "Update the index", "Download Modland's current file list"))
+        for i, (tag, name, sub) in enumerate(items):
+            r = pygame.Rect(90, 50 + i * 54, W - 180, 48)
+            sel = i == self.fmt_view.sel
+            self.bevel(r, C_SEL if sel else C_FACE)
+            if tag:
+                self.blit_text(tag, r.x + 14, r.y + 14, 18, C_SCOPE, True)
+            self.blit_text(name, r.x + 80, r.y + 6, 15, C_ACCENT if sel else C_TEXT, True,
+                           mono=False)
+            self.blit_text(sub, r.x + 80, r.y + 27, 12, C_LABEL, mono=False)
+        self.hints([("A", "artists"), ("X", "random song"), ("Y", "search"), ("B", "back")])
+
+    def draw_artists(self):
+        folder, tag, name = FORMATS[self.cur_fmt]
+        artists = self.index.artist_list(folder)
+        self.title_bar(name, f"{len(artists):,} artists")
+
+        def render(item, r, sel):
+            artist, idx = item
+            self.blit_text(display(artist), r.x + 10, r.y + 5, 13, C_ACCENT if sel else C_TEXT,
+                           True, maxw=470)
+            self.blit_text(f"{len(idx)}", r.right - 10, r.y + 5, 12, C_LABEL, align="r")
+
+        self.artist_view.clamp(len(artists), 15)
+        self.draw_list(self.artist_view, artists, 32, 26, 15, render)
+        self.hints([("A", "songs"), ("◄►", "letter"), ("L1/R1", "page"),
+                    ("Y", "search"), ("B", "back")])
+
+    def draw_files(self):
+        folder, tag, name = FORMATS[self.cur_fmt]
+        self.title_bar(display(self.cur_artist or ""), f"{tag}  {len(self.files)} songs")
+        self.draw_modland_list(self.file_view, self.files, show_artist=False)
+        self.hints([("A", "play"), ("X", "download"), ("B", "back"), ("Start", "now playing")])
+
+    def draw_results(self):
+        self.title_bar(f"Search: {self.query}", f"{len(self.results)} found"
+                       if not self.index_busy else "searching…")
+        self.draw_modland_list(self.res_view, self.results, show_artist=True)
+        self.hints([("A", "play"), ("X", "download"), ("B", "new search"),
+                    ("Start", "now playing")])
+
+    def draw_modland_list(self, view, items, show_artist):
+        def render(item, r, sel):
+            path, size = item
+            fmt, artist, rest = split_modland(path)
+            have = os.path.exists(self.local_path(path))
+            x = r.x + 8
+            if show_artist:
+                self.blit_text(format_tag(fmt), x, r.y + 5, 12, C_SCOPE, True)
+                x += 40
+            self.blit_text(("✓ " if have else "") + display(rest), x, r.y + 5, 13,
+                           C_ACCENT if sel else C_TEXT, True, maxw=330 if show_artist else 470)
+            if show_artist:
+                self.blit_text(display(artist), r.right - 76, r.y + 6, 11, C_LABEL, align="r",
+                               maxw=150)
+            self.blit_text(fmt_size(size), r.right - 8, r.y + 6, 11, C_DIM, align="r")
+
+        view.clamp(len(items), 15)
+        self.draw_list(view, items, 32, 26, 15, render)
+
+    def draw_keyboard(self):
+        self.title_bar("Search Modland", "title, file name or artist")
+        box = pygame.Rect(60, 50, W - 120, 40)
+        self.bevel(box, C_PAT_BG, sunken=True)
+        caret = "_" if int(time.time() * 2) % 2 else " "
+        self.blit_text(self.query + caret, box.x + 12, box.y + 10, 17, C_TEXT, True)
+        r0, c0 = self.kb
+        kw, kh = 44, 40
+        for r, row in enumerate(KEYBOARD):
+            x0 = (W - len(row) * kw) // 2
+            for c, ch in enumerate(row):
+                rect = pygame.Rect(x0 + c * kw, 110 + r * kh, kw - 4, kh - 4)
+                sel = (r, c) == (r0, c0)
+                self.bevel(rect, C_SEL if sel else C_FACE)
+                self.blit_text(ch, rect.centerx, rect.y + 9, 16, C_ACCENT if sel else C_TEXT,
+                               True, align="c")
+        labels = ["space", "delete", "search"]
+        r = len(KEYBOARD)
+        for c, label in enumerate(labels):
+            rect = pygame.Rect(W // 2 - 225 + c * 150, 110 + r * kh, 140, kh - 4)
+            sel = (r, c) == (r0, c0)
+            self.bevel(rect, C_SEL if sel else C_FACE)
+            self.blit_text(label, rect.centerx, rect.y + 9, 15, C_ACCENT if sel else C_TEXT, True,
+                           align="c", mono=False)
+        self.hints([("A", "type"), ("B", "delete"), ("X", "space"), ("Y", "clear"),
+                    ("Start", "search")])
+
+    # ---- help
+    def draw_help(self):
+        r = pygame.Rect(40, 30, W - 80, H - 60)
+        self.bevel(r, C_FACE)
+        self.blit_text("Buttons", r.x + 20, r.y + 12, 16, C_ACCENT, True, mono=False)
+        rows = [
+            ("A", "play / pause"), ("B", "back to the lists (the music keeps playing)"),
+            ("◄ ►", "previous / next pattern in the song"),
+            ("▲ ▼", "pick a channel"), ("X", "mute the channel"),
+            ("Y", "solo the channel (Y again: all on)"), ("L1 / R1", "previous / next song"),
+            ("Select", "mode: play all, repeat song, shuffle"),
+            ("Start", "this help"), ("Select+Start", "quit"),
+        ]
+        for i, (k, d) in enumerate(rows):
+            y = r.y + 44 + i * 22
+            self.blit_text(k, r.x + 30, y, 13, C_ACCENT, True)
+            self.blit_text(d, r.x + 150, y, 13, C_TEXT, mono=False)
+        y = r.y + 44 + len(rows) * 22 + 12
+        notes = [
+            "Playback by libxmp. Downloads come from Modland (ftp.modland.com);",
+            "they are saved under downloads/ next to the app. Modules in",
+            "/userdata/music are listed too. The three sample songs are CC0.",
+        ]
+        for i, s in enumerate(notes):
+            self.blit_text(s, r.x + 20, y + i * 18, 12, C_LABEL, mono=False)
+        self.blit_text("Press A, B or Start to close", r.centerx, r.bottom - 26, 12, C_DIM,
+                       align="c", mono=False)
+
+    # ---- player
+    def update_vu(self, snap, dt):
+        if not snap:
+            return
+        mod = self.player.module
+        for c, (smp, pos, vol, note, ins, rate) in enumerate(snap.chans):
+            level = 0.0
+            if vol and mod and 0 <= smp < len(mod.samples) and c not in self.player.muted:
+                s = mod.samples[smp]
+                if s.data is not None and (pos < s.length or s.looped):
+                    peak = max(map(abs, s.window(pos, max(1.0, rate * 6), 12)))
+                    level = min(1.0, peak * vol / 64 * 1.2)
+            old = self.vu.get(c, 0.0)
+            self.vu[c] = level if level > old else max(level, old - dt * 1.8)
+            if level > 0.05 and ins:
+                i = ins
+                if level > self.inst_vu.get(i, 0.0):
+                    self.inst_vu[i] = level
+                    self.last_inst = i
+        for i in list(self.inst_vu):
+            self.inst_vu[i] = max(0.0, self.inst_vu[i] - dt * 1.2)
+
+    # The player screen is drawn in layers so a frame stays cheap on the H700:
+    # a cached background (panels, labels, scope frames), each pattern rendered
+    # once into its own surface and scrolled, and only the moving parts
+    # (values, scopes, meters, cursor) drawn every frame.
+    PAT_TOP = 190
+    ROW_H = 12
+    HEAD_H = 18
+
+    def draw_player(self):
+        mod = self.player.module
+        if mod is None:
+            self.title_bar("Nothing playing")
+            self.blit_text("Pick a module from My modules or Modland.", W // 2, 220, 14,
+                           C_LABEL, align="c")
+            self.hints([("B", "back"), ("L1/R1", "song")])
+            return
+        snap = self.player.current()
+        geo = self.player_geometry(mod)
+        key = (id(mod), mod.path, geo["chans"], geo["fields"], self.sel_ch,
+               frozenset(self.player.muted), self.player.paused, self.mode)
+        if self.bg_key != key:
+            self.bg_key = key
+            self.bg = pygame.Surface((W, H))
+            real, self.screen = self.screen, self.bg
+            try:
+                self.draw_player_static(mod, geo)
+            finally:
+                self.screen = real
+        self.screen.blit(self.bg, (0, 0))
+        self.draw_info_values(mod, snap)
+        self.draw_scope_lines(mod, snap, geo)
+        self.draw_orders(mod, snap, geo["orders"])
+        self.draw_pattern_body(mod, snap, geo)
+        if geo["inst"]:
+            self.draw_instruments(mod, geo["inst"])
+
+    def visible_channels(self, mod):
+        """(cell layout, channels shown, character width): every channel when
+        they fit, else a window that follows the selected channel."""
+        cw = self.font(11, True).size("0")[0]
+        avail = (W - 4) // cw - 3
+        layout, shown = choose_layout(mod.chn, avail)
+        if shown < mod.chn:
+            if self.sel_ch < self.ch_first:
+                self.ch_first = self.sel_ch
+            if self.sel_ch >= self.ch_first + shown:
+                self.ch_first = self.sel_ch - shown + 1
+            self.ch_first = max(0, min(self.ch_first, mod.chn - shown))
+        else:
+            self.ch_first = 0
+        return layout, list(range(self.ch_first, self.ch_first + shown)), cw
+
+    def player_geometry(self, mod):
+        layout, chans, cw = self.visible_channels(mod)
+        _name, width, fields = layout
+        cell_w = (width + 1) * cw
+        rn_w = 3 * cw + 2
+        total_w = rn_w + len(chans) * cell_w
+        area = pygame.Rect(0, self.PAT_TOP, W, H - self.PAT_TOP - 20)
+        inst_w = area.w - total_w - 8
+        if inst_w >= 150:
+            x0 = area.x + 2
+            inst = pygame.Rect(x0 + total_w + 6, area.y, inst_w, area.h)
+        else:
+            x0 = area.x + max(2, (area.w - total_w) // 2)
+            inst = None
+        scope_chans = tuple(range(mod.chn)) if mod.chn <= 16 else tuple(chans[:32])
+        n = len(scope_chans)
+        cols = n if n <= 4 else (4 if n <= 8 else 8)
+        rows = (n + cols - 1) // cols
+        sa = pygame.Rect(196, 28, W - 200, 132)
+        gw, gh = (sa.w - 8) // cols, (sa.h - 8) // rows
+        scopes = [(c, pygame.Rect(sa.x + 4 + (k % cols) * gw, sa.y + 4 + (k // cols) * gh,
+                                  gw - 3, gh - 3)) for k, c in enumerate(scope_chans)]
+        body = pygame.Rect(x0, area.y + self.HEAD_H + 1, total_w, area.h - self.HEAD_H - 1)
+        return {"chans": tuple(chans), "fields": fields, "width": width, "cw": cw,
+                "cell_w": cell_w, "rn_w": rn_w, "x0": x0, "total_w": total_w, "area": area,
+                "inst": inst, "scope_area": sa, "scopes": scopes, "body": body,
+                "orders": pygame.Rect(4, 164, W - 8, 22)}
+
+    def draw_player_static(self, mod, geo):
+        self.screen.fill(C_DESK)
+        chans = geo["chans"]
+        shown = f" ({chans[0] + 1}-{chans[-1] + 1})" if len(chans) < mod.chn else ""
+        self.title_bar(mod.title, f"{mod.type[:28]}  {mod.chn} chn{shown}")
+        r = pygame.Rect(4, 28, 188, 132)
+        self.bevel(r)
+        for i, k in enumerate(("Position", "Pattern", "Row", "Speed", "BPM", "Time")):
+            y = r.y + 6 + i * 18
+            self.blit_text(k, r.x + 8, y + 1, 12, C_LABEL)
+            self.bevel((r.x + 82, y - 1, r.w - 90, 17), C_PAT_BG, sunken=True)
+        state = "PAUSED" if self.player.paused else "PLAYING"
+        if self.mode != "play all":
+            state += "  " + self.mode.upper()
+        self.blit_text(state, r.x + 8, r.bottom - 16, 11, C_ACCENT, True)
+        self.bevel(geo["scope_area"])
+        for c, sr in geo["scopes"]:
+            self.bevel(sr, C_SCOPE_BG, sunken=True)
+            muted = c in self.player.muted
+            col = C_MUTE if muted else (C_ACCENT if c == self.sel_ch else C_LABEL)
+            self.blit_text(f"{c + 1}" + (" M" if muted else ""), sr.x + 4, sr.y + 2, 10, col,
+                           True)
+            if c == self.sel_ch:
+                pygame.draw.rect(self.screen, C_ACCENT, sr, 1)
+        o = geo["orders"]
+        self.bevel(o, C_FACE2)
+        self.blit_text("Order", o.x + 6, o.y + 4, 11, C_LABEL)
+        area, x0, cell_w, rn_w = geo["area"], geo["x0"], geo["cell_w"], geo["rn_w"]
+        pygame.draw.rect(self.screen, C_PAT_BG, (x0, area.y, geo["total_w"], area.h))
+        self.vu_bars = []
+        for k, c in enumerate(geo["chans"]):
+            hx = x0 + rn_w + k * cell_w
+            hr = pygame.Rect(hx, area.y, cell_w - 2, self.HEAD_H)
+            self.bevel(hr, C_FACE2)
+            muted = c in self.player.muted
+            col = C_MUTE if muted else (C_ACCENT if c == self.sel_ch else C_LABEL)
+            label = f"{c + 1}" + (" mute" if muted and geo["width"] >= 6 else "")
+            self.blit_text(label, hx + 3, area.y + 2, 10, col, True)
+            bx = hx + 3 + (len(label) + 1) * 6
+            bw = hr.right - 4 - bx
+            if bw > 6:
+                pygame.draw.rect(self.screen, C_LO, (bx, area.y + 6, bw, 6))
+                self.vu_bars.append((c, pygame.Rect(bx, area.y + 6, bw, 6)))
+            if c == self.sel_ch:
+                pygame.draw.rect(self.screen, C_ACCENT, hr, 1)
+        if geo["inst"]:
+            self.bevel(geo["inst"])
+            self.blit_text("Instruments", geo["inst"].x + 6, geo["inst"].y + 3, 11, C_LABEL, True)
+        mode = {"play all": "all", "repeat song": "repeat", "shuffle": "shuffle"}[self.mode]
+        self.hints([("A", "play" if self.player.paused else "pause"), ("◄►", "pattern"),
+                    ("▲▼", "channel"), ("X", "mute"), ("Y", "solo"),
+                    ("L1/R1", "song"), ("Sel", mode), ("Start", "help")])
+
+    def draw_info_values(self, mod, snap):
+        if snap:
+            vals = (f"{snap.pos:02X} / {len(mod.orders):02X}", f"{snap.pattern:02X}",
+                    f"{snap.row:02X} / {max(0, snap.num_rows - 1):02X}", f"{snap.speed}",
+                    f"{snap.bpm}", f"{fmt_time(snap.time)} / {fmt_time(snap.total)}")
+        else:
+            vals = ("--", "--", "--", f"{mod.speed}", f"{mod.bpm}", "0:00")
+        for i, v in enumerate(vals):
+            self.blit_text(v, 4 + 188 - 14, 28 + 6 + i * 18, 12, C_TEXT, True, align="r")
+        for c, r in self.vu_bars:
+            v = self.vu.get(c, 0.0)
+            if v > 0:
+                pygame.draw.rect(self.screen, vu_color(v), (r.x, r.y, int(r.w * v), r.h))
+
+    def draw_scope_lines(self, mod, snap, geo):
+        out_rate = self.out.rate
+        muted = self.player.muted
+        for c, r in geo["scopes"]:
+            mid = r.centery
+            color = C_DIM if c in muted else C_SCOPE
+            pts = None
+            if snap and c not in muted and c < len(snap.chans):
+                smp, pos, vol, note, ins, rate = snap.chans[c]
+                if vol and 0 <= smp < len(mod.samples):
+                    s = mod.samples[smp]
+                    if s.data is not None:
+                        width = r.w - 4
+                        n = max(2, width // 2)                 # a point every 2 pixels
+                        # 20 ms of the channel's sound across the scope
+                        step = (rate or 0.18) * (0.02 * out_rate) / n
+                        amp = (r.h / 2 - 3) * vol / 64
+                        x0 = r.x + 2
+                        dx = width / n
+                        pts = [(x0 + k * dx, mid - v * amp)
+                               for k, v in enumerate(s.window(pos, step, n))]
+            if pts:
+                pygame.draw.lines(self.screen, color, False, pts)
+            else:
+                pygame.draw.line(self.screen, color, (r.x + 2, mid), (r.right - 3, mid))
+
+    def draw_orders(self, mod, snap, area):
+        cur = snap.pos if snap else 0
+        key = (id(mod), cur)
+        if self.orders_key != key:
+            self.orders_key = key
+            bw = 28
+            slots = (area.w - 62) // bw
+            surf = pygame.Surface((slots * bw, area.h - 4))
+            surf.fill(C_FACE2)
+            real, self.screen = self.screen, surf
+            try:
+                first = max(0, min(cur - slots // 2, len(mod.orders) - slots))
+                for k in range(slots):
+                    i = first + k
+                    if i >= len(mod.orders):
+                        break
+                    r = pygame.Rect(k * bw, 0, bw - 3, area.h - 4)
+                    if i == cur:
+                        self.bevel(r, C_CURSOR)
+                    else:
+                        pygame.draw.rect(surf, C_PAT_BG, r)
+                    o = mod.orders[i]
+                    self.blit_text(f"{o:02X}" if o < 0xFE else "++", r.centerx, r.y + 3, 11,
+                                   C_TEXT if i == cur else C_DIM, True, align="c")
+            finally:
+                self.screen = real
+            self.orders_surf = surf
+        self.screen.blit(self.orders_surf, (area.x + 56, area.y + 2))
+
+    def pattern_surface(self, mod, pat, dim, geo):
+        """One whole pattern rendered for the current channel layout (cached)."""
+        key = (id(mod), pat, dim, geo["chans"], geo["fields"])
+        surf = self.pat_cache.get(key)
+        if surf is not None:
+            return surf
+        if dim:                                         # a darkened copy, cheap
+            surf = self.pattern_surface(mod, pat, False, geo).copy()
+            surf.fill((92, 92, 104), special_flags=pygame.BLEND_RGB_MULT)
+            self._cache_pattern(key, surf)
+            return surf
+        rows = mod.rows(pat)
+        rh, cw, cell_w, rn_w = self.ROW_H, geo["cw"], geo["cell_w"], geo["rn_w"]
+        surf = pygame.Surface((geo["total_w"], max(1, rows * rh)))
+        surf.fill(C_PAT_BG)
+        rn_col = C_DIM
+        for r in range(rows):
+            y = r * rh
+            if r % 16 == 0:
+                surf.fill(C_PAT_BAR, (0, y, geo["total_w"], rh))
+            elif r % 4 == 0:
+                surf.fill(C_PAT_BEAT, (0, y, geo["total_w"], rh))
+            surf.blit(self.text(f"{r:02X}", 11, rn_col, True), (2, y))
+            for j, c in enumerate(geo["chans"]):
+                surf.blit(self.cell(mod.event(pat, r, c), geo["fields"], False, cw),
+                          (rn_w + j * cell_w, y))
+        for j in range(len(geo["chans"]) + 1):         # column separators
+            x = rn_w + j * cell_w - 2
+            pygame.draw.line(surf, C_LO, (x, 0), (x, surf.get_height()))
+        self._cache_pattern(key, surf)
+        return surf
+
+    def _cache_pattern(self, key, surf):
+        if len(self.pat_cache) >= 8:
+            self.pat_cache.pop(next(iter(self.pat_cache)))
+        self.pat_cache[key] = surf
+
+    def draw_pattern_body(self, mod, snap, geo):
+        body, rh = geo["body"], self.ROW_H
+        mid = (body.h // rh) // 2
+        pos = snap.pos if snap else 0
+        cur_pat = snap.pattern if snap else (mod.orders[0] if mod.orders else 0)
+        cur_row = snap.row if snap else 0
+        clip = self.screen.get_clip()
+        self.screen.set_clip(body)
+        y_cur = body.y + (mid - cur_row) * rh
+        self.screen.blit(self.pattern_surface(mod, cur_pat, False, geo), (body.x, y_cur))
+        if y_cur > body.y and pos > 0:
+            prev = mod.orders[pos - 1]
+            if mod.rows(prev):
+                self.screen.blit(self.pattern_surface(mod, prev, True, geo),
+                                 (body.x, y_cur - mod.rows(prev) * rh))
+        y_next = y_cur + mod.rows(cur_pat) * rh
+        if y_next < body.bottom and pos + 1 < len(mod.orders):
+            nxt = mod.orders[pos + 1]
+            if mod.rows(nxt):
+                self.screen.blit(self.pattern_surface(mod, nxt, True, geo), (body.x, y_next))
+        # the cursor row: brighten what is under it towards blue
+        self.screen.fill((42, 62, 138), (body.x, body.y + mid * rh, body.w, rh),
+                         special_flags=pygame.BLEND_RGB_ADD)
+        self.screen.set_clip(clip)
+
+    def cell(self, ev, fields, dim, cw):
+        key = (ev, fields, dim)
+        surf = self.cells.get(key)
+        if surf is None:
+            if len(self.cells) > 4000:
+                self.cells.clear()
+            parts = cell_fields(ev, fields)
+            w = sum(len(t) + 1 for t, _ in parts) * cw
+            surf = pygame.Surface((w, 12), pygame.SRCALPHA)
+            x = 0
+            colors = {"n": C_NOTE, "i": C_INS, "v": C_VOL, "f": C_FX, ".": C_DOTS}
+            for t, kind in parts:
+                col = colors[kind]
+                if dim and kind != ".":
+                    col = tuple(int(v * 0.45 + 12) for v in col)
+                surf.blit(self.font(11, True).render(t, True, col), (x, -1))
+                x += (len(t) + 1) * cw
+            self.cells[key] = surf
+        return surf
+
+    def draw_instruments(self, mod, area):
+        names = mod.instruments or ["" for _ in mod.samples]
+        row_h = 14
+        page = (area.h - 22) // row_h
+        if names:
+            li = self.last_inst - 1
+            if not self.inst_top <= li < self.inst_top + page:
+                self.inst_top = max(0, min(li - page // 2, len(names) - page))
+        key = (id(mod), self.inst_top, area.size)
+        if self.inst_key != key:                       # the names, rendered once
+            self.inst_key = key
+            surf = pygame.Surface((area.w - 6, page * row_h), pygame.SRCALPHA)
+            for k in range(page):
+                i = self.inst_top + k
+                if i >= len(names):
+                    break
+                surf.blit(self.text(f"{i + 1:02X}", 11, C_INS, True), (3, k * row_h))
+                surf.blit(self.text(self.fit(names[i], area.w - 40, 11), 11, C_TEXT),
+                          (27, k * row_h))
+            self.inst_surf = surf
+        for k in range(page):
+            v = self.inst_vu.get(self.inst_top + k + 1, 0.0)
+            if v > 0.02:
+                glow = tuple(int(a + (b - a) * v) for a, b in zip(C_FACE, C_CURSOR))
+                pygame.draw.rect(self.screen, glow, (area.x + 3, area.y + 20 + k * row_h,
+                                                     area.w - 6, row_h))
+        self.screen.blit(self.inst_surf, (area.x + 3, area.y + 20))
+
+
+def vu_color(v):
+    if v < 0.55:
+        return (80, 220, 120)
+    if v < 0.8:
+        return (240, 210, 80)
+    return (245, 90, 80)
+
+
+def main(argv):
+    def opt(name, default=None):
+        if name in argv:
+            i = argv.index(name)
+            if i + 1 < len(argv):
+                return argv[i + 1]
+        return default
+
+    # Knulli's audio server (PipeWire) is only reachable with XDG_RUNTIME_DIR set.
+    # EmulationStation passes it on; this covers starting the app from an SSH shell.
+    if sys.platform.startswith("linux") and "XDG_RUNTIME_DIR" not in os.environ \
+            and os.path.exists("/var/run/pipewire-0"):
+        os.environ["XDG_RUNTIME_DIR"] = "/var/run"
+
+    shot = opt("--screenshot")
+    headless = bool(shot) or "--headless" in argv
+    if headless:
+        pygame.font.init()
+        screen = pygame.Surface((W, H))
+    else:
+        pygame.mixer.pre_init(44100, -16, 2, 1024)
+        pygame.init()
+        pygame.display.set_caption("Pocket Tracker")
+        if "--windowed" in argv:
+            screen = pygame.display.set_mode((W, H))
+        else:
+            info = pygame.display.Info()
+            flags = pygame.FULLSCREEN
+            if (info.current_w, info.current_h) != (W, H):
+                flags |= pygame.SCALED
+            screen = pygame.display.set_mode((W, H), flags)
+        pygame.mouse.set_visible(False)
+
+    app = App(screen, headless=headless, data_dir=opt("--data"), offline="--offline" in argv)
+    song = opt("--play")
+    if song:
+        app.playlist = ("local", [e for e in app.entries], 0)
+        for i, e in enumerate(app.entries):
+            if os.path.realpath(e.path) == os.path.realpath(song):
+                app.playlist = ("local", app.entries, i)
+        app.play_file(song)
+        at = float(opt("--at", 0) or 0)
+        if at > 0 and isinstance(app.out, NullOut):
+            app.out.advance(app.player, at)
+    if opt("--screen"):
+        app.state = opt("--screen")
+
+    if shot:
+        if app.player.module:                           # let the meters settle
+            for _ in range(30):
+                app.update_vu(app.player.current(), 1 / FPS)
+        app.draw()
+        pygame.image.save(app.screen, shot)
+        print(f"saved {shot}")
+    else:
+        frames = int(opt("--frames", 0) or 0)
+        n = app.run(frames=frames)
+        if headless:
+            print(f"ran {n} frames, state {app.state}")
+    app.player.close()
+    pygame.quit()
+
+
+if __name__ == "__main__":
+    main(sys.argv)
