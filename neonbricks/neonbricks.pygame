@@ -732,6 +732,8 @@ class Game:
             frames += 1
             if max_frames and frames >= max_frames:
                 break
+        if self.state in ("play", "pause", "clear"):
+            self.check_hiscore()  # Select+Start / hotkey quit mid-game
         return frames
 
     def update(self, dt):
@@ -957,7 +959,10 @@ class Game:
                 b.stuck_off = b.x - self.px
                 b.stuck_t = 0.0
             return True
-        b.vx = math.copysign(abs(b.vx) + 30, b.x - self.px)
+        # side hit: deflect once and push the ball clear of the paddle
+        side = math.copysign(1.0, b.x - self.px)
+        b.vx = side * (abs(b.vx) + 30)
+        b.x = self.px + side * (half + r + 0.5)
         return False
 
     def brick_collide(self, b):
