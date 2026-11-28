@@ -445,13 +445,13 @@ class SystemFilterTests(unittest.TestCase):
                              roms=tmp, offline=True)
                 self.assertEqual({c[2] for c in app.consoles}, {"snes", "nes"})
                 self.assertEqual(app.catalog.key, "romspedia")
-                app.switch_catalogue()
+                app.step_source(1)
                 self.assertEqual(app.catalog.key, "emuland")
                 self.assertEqual({c[2] for c in app.consoles}, {"snes", "nes"})
-                app.switch_catalogue()
+                app.step_source(1)
                 self.assertEqual(app.catalog.key, "romsgames")
                 self.assertEqual({c[2] for c in app.consoles}, {"snes", "nes"})
-                app.switch_catalogue()
+                app.step_source(1)
                 self.assertEqual(app.catalog.key, "planetemu")
                 self.assertEqual({c[2] for c in app.consoles}, {"snes", "nes"})
         finally:
@@ -560,9 +560,7 @@ class NavigationTests(unittest.TestCase):
             app = rs.App(pygame.Surface((rs.W, rs.H)), headless=True,
                          roms=tmp, offline=True)
             for key in rs.CATALOGUES:
-                app.catalogue = key
-                app.catalog = app.catalogues[key]
-                app.consoles = app.available_consoles()
+                app.set_catalogue(key, announce=False)
                 self.assertTrue(app.consoles)
                 app.state = "consoles"
                 app.draw()                       # must not raise
@@ -1440,9 +1438,7 @@ class SourcePickerTests(unittest.TestCase):
         self.app.state = "sources"
         for n, key in enumerate(self.app.catalogue_keys()):
             self.app.source_sel = n
-            self.app.catalogue = key
-            self.app.catalog = self.app.catalogues[key]
-            self.app.consoles = self.app.available_consoles()
+            self.app.set_catalogue(key, announce=False)
             self.app.draw()                      # must not raise
         self.app.source_sel = len(self.app.catalogue_keys()) - 1
         self.app.draw()
@@ -1488,6 +1484,166 @@ class SourcePickerTests(unittest.TestCase):
                     self.app.draw()              # must not raise
         finally:
             rs.schedule_menu_reload = original
+
+
+class FakeSource:
+    """An archive.org source with one SNES game in it."""
+
+    def __init__(self, name="Super Mario World (USA).zip"):
+        self.match = {"name": name, "size": 8192, "item": "set", "url": "http://x/" + name}
+
+    def items(self, system):
+        return ["set"] if system == "snes" else []
+
+    def find(self, system, name, refresh=False, alternates=None):
+        return self.match
+
+    def discs(self, system, match):
+        return [match]
+
+
+class FakeDownloads:
+    """Http stand-in: downloads write a small zip, everything else fails."""
+
+    def __init__(self, fail=None):
+        self.fail = fail
+
+    def download(self, url, dest, progress=None, cancel=None):
+        if self.fail:
+            raise self.fail
+        with zipfile.ZipFile(dest, "w") as z:
+            z.writestr("Super Mario World (USA).sfc", b"\x00" * 8192)
+        if progress:
+            progress(8192, 8192)
+        return 8192, 8192
+
+    def get_bytes(self, url, timeout=None):
+        raise rs.HttpError("no network in tests")
+
+
+class InstallWorkerTests(unittest.TestCase):
+    """The whole install, as the install screen runs it (in its thread)."""
+
+    def setUp(self):
+        pygame.font.init()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.app = rs.App(pygame.Surface((rs.W, rs.H)), headless=True,
+                          roms=self.tmp.name, offline=True)
+        self.app.source = FakeSource()
+        self.app.schedule_reload = lambda: None          # no real reload watcher
+        self.app.detail = {"name": "Super Mario World", "system": "snes",
+                           "console": "SNES", "image": "http://x/cover.jpg"}
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_install(self):
+        self.app.start_install()
+        deadline = time.time() + 10
+        while self.app.job["state"] == "running" and time.time() < deadline:
+            self.app.drain_events()
+            self.app.draw()                          # every stage must draw
+            time.sleep(0.01)
+        return self.app.job
+
+    def test_install_through_the_worker(self):
+        self.app.http = FakeDownloads()
+        job = self.run_install()
+        self.assertEqual(job["state"], "done", job.get("error"))
+        self.assertEqual(job["result"]["relpath"], "Super Mario World (USA).sfc")
+        self.assertTrue(os.path.exists(
+            os.path.join(self.tmp.name, "snes", "Super Mario World (USA).sfc")))
+        tmp = os.path.join(self.tmp.name, rs.APP_DIR, "tmp")
+        self.assertEqual([n for n in os.listdir(tmp) if os.path.isfile(os.path.join(tmp, n))],
+                         [])                        # the download is cleaned up
+        self.app.draw()
+        again = self.run_install()                  # second time: already on disk
+        self.assertEqual(again["state"], "done")
+        self.assertTrue(again["result"]["already"])
+
+    def test_cancelled_download(self):
+        self.app.http = FakeDownloads(fail=rs.Cancelled("cancelled"))
+        job = self.run_install()
+        self.assertEqual(job["state"], "error")
+        self.assertEqual(job["error"], "Cancelled")
+
+    def test_game_not_in_the_set(self):
+        self.app.source.find = lambda *a, **k: None
+        job = self.run_install()
+        self.assertEqual(job["state"], "error")
+        self.assertIn("not in the SNES set", job["error"])
+
+    def test_every_install_has_its_own_cancel_flag(self):
+        self.app.http = FakeDownloads()
+        self.run_install()
+        first = self.app.cancel
+        first.set()
+        self.run_install()
+        self.assertIsNot(self.app.cancel, first)
+        self.assertFalse(self.app.cancel.is_set())
+
+
+class DetailTests(unittest.TestCase):
+    def test_source_label_survives_loading_the_game_page(self):
+        pygame.font.init()
+        with tempfile.TemporaryDirectory() as tmp:
+            app = rs.App(pygame.Surface((rs.W, rs.H)), headless=True, roms=tmp, offline=True)
+
+            class FakeCatalogue:
+                label = "example.org"
+
+                def details(self, card):
+                    return dict(card, desc="Loaded")
+
+            app.catalogues[app.catalogue] = FakeCatalogue()
+            app.open_detail({"name": "Game", "system": "snes", "url": "/game"})
+            deadline = time.time() + 5
+            while app.detail_loading and time.time() < deadline:
+                app.drain_events()
+                time.sleep(0.01)
+            self.assertEqual(app.detail["desc"], "Loaded")
+            self.assertEqual(app.detail["catalogue"], "example.org")
+
+
+class TextLayoutTests(unittest.TestCase):
+    def setUp(self):
+        pygame.font.init()
+        self.font = pygame.font.Font(None, 20)
+
+    def test_cut_text_ends_in_an_ellipsis(self):
+        text = " ".join(["word"] * 200)
+        lines = rs.wrap(self.font, text, 200, 3)
+        self.assertEqual(len(lines), 3)
+        self.assertTrue(lines[-1].endswith("..."))
+        self.assertLessEqual(self.font.size(lines[-1])[0], 200)
+
+    def test_text_that_fits_is_left_alone(self):
+        self.assertEqual(rs.wrap(self.font, "two words", 200, 3), ["two words"])
+        self.assertEqual(rs.wrap(self.font, "one two", 200, 1), ["one two"])
+        self.assertEqual(rs.ellipsize(self.font, "short", 200), "short")
+
+    def test_no_dot_before_the_ellipsis(self):
+        lines = rs.wrap(self.font, "First sentence. " * 50, 200, 2)
+        self.assertFalse(lines[-1].endswith("...."))
+
+    def test_a_word_wider_than_the_line_is_split(self):
+        lines = rs.wrap(self.font, "x" * 300, 100)
+        self.assertGreater(len(lines), 1)
+        self.assertTrue(all(self.font.size(line)[0] <= 100 for line in lines))
+
+
+class CommandLineTests(unittest.TestCase):
+    def test_options(self):
+        args = rs.parse_args(["--screenshot", "a.png", "--screen", "done", "--demo",
+                              "--wait", "2", "--source", "planetemu"])
+        self.assertEqual((args.screenshot, args.screen, args.demo, args.wait, args.source),
+                         ("a.png", "done", True, 2.0, "planetemu"))
+
+    def test_defaults_and_unknown_arguments(self):
+        args = rs.parse_args(["--from-the-launcher"])
+        self.assertEqual(args.source, rs.DEFAULT_CATALOGUE)
+        self.assertEqual(args.roms, rs.DEFAULT_ROMS)
+        self.assertFalse(args.headless)
 
 
 if __name__ == "__main__":
