@@ -647,22 +647,44 @@ class AgentTests(unittest.TestCase):
 
 
     def test_allow_all_switches_survive_a_restart(self):
-        agent, _ = self.agent([])
-        app = pc.App(pygame.Surface((pc.W, pc.H)), headless=True, workspace=str(self.d.ws),
-                     read_root=str(self.d.base), config_dir=str(self.d.cfg),
-                     api_url=self.fake.url)
-        app.state = "menu"
-        app.menu_sel = [k for k, *_ in app.menu_items()].index("edits")
-        app.input.pressed = {"a"}
-        app.handle_menu()                   # saved straight away, no message needed
-        self.assertTrue(app.agent.auto_edits)
-        again = pc.Agent(pc.Api("k", self.fake.url), pc.Transcript(), str(self.d.ws),
-                         str(self.d.base), str(self.d.cfg))
-        self.assertTrue(again.load())
-        self.assertTrue(again.auto_edits)
-        self.assertFalse(again.auto_commands)
-        again.new_chat()                    # a new chat asks again
-        self.assertFalse(again.auto_edits)
+        self.agent([])                      # an API key
+        def app():
+            return pc.App(pygame.Surface((pc.W, pc.H)), headless=True,
+                          workspace=str(self.d.ws), read_root=str(self.d.base),
+                          config_dir=str(self.d.cfg), api_url=self.fake.url)
+        a = app()
+        a.state = "menu"
+        a.menu_sel = [k for k, *_ in a.menu_items()].index("edits")
+        a.input.pressed = {"a"}
+        a.handle_menu()                     # saved straight away, no message needed
+        self.assertTrue(a.agent.auto_edits)
+        b = app()
+        self.assertTrue(b.agent.auto_edits)
+        self.assertFalse(b.agent.auto_commands)
+        self.assertTrue(b.agent.new_chat()) # a new chat keeps them
+        self.assertTrue(b.agent.auto_edits)
+        self.assertTrue(app().agent.auto_edits)
+
+    def test_allow_all_from_the_approval_card_is_saved_right_away(self):
+        self.agent([])
+        def app():
+            return pc.App(pygame.Surface((pc.W, pc.H)), headless=True,
+                          workspace=str(self.d.ws), read_root=str(self.d.base),
+                          config_dir=str(self.d.cfg), api_url=self.fake.url)
+        a = app()
+        t = threading.Thread(target=a.agent.ask, args=("command", "Run", ["make"]))
+        t.start()
+        end = time.time() + 5
+        while not a.agent.pending and time.time() < end:
+            time.sleep(0.01)
+        a.agent.answer("always")
+        t.join(5)
+        a.state = "chat"
+        a.input.pressed = set()
+        a.update()                          # the next frame saves it
+        b = app()                           # e.g. the app was killed mid-turn
+        self.assertTrue(b.agent.auto_commands)
+        self.assertFalse(b.agent.auto_edits)
 
 
 def guess_reply(text, stop="end_turn"):
@@ -949,6 +971,27 @@ class AppTests(unittest.TestCase):
         app.kb.row = 0                      # off the bar it follows along too
         app.guesser.results[("make the ", "")] = ["lives"]
         self.assertEqual(app.bar_words()[0], "lives")
+
+    def test_menu_button_opens_the_menu_from_the_keyboard(self):
+        app = self.app()
+        app.state = "compose"
+        app.set_draft("make the ")
+        app.input.pressed = {"menu"}
+        app.handle_compose()
+        self.assertEqual(app.state, "menu")
+        self.assertEqual(app.menu_items()[0][1], "Back to the keyboard")
+        app.draw()                          # the keyboard shows behind the menu
+        app.handle_menu()                   # Menu again closes it
+        self.assertEqual(app.state, "compose")
+        self.assertEqual(app.draft, "make the ")
+        app.input.pressed = {"select"}      # Select still goes back to the chat
+        app.handle_compose()
+        self.assertEqual(app.state, "chat")
+        app.input.pressed = {"menu"}
+        app.handle_chat()
+        self.assertEqual(app.menu_items()[0][1], "Back to the chat")
+        app.handle_menu()
+        self.assertEqual(app.state, "chat")
 
     def test_the_guesses_switch_is_saved(self):
         app = self.app()

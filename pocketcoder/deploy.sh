@@ -33,7 +33,7 @@ fi
 
 echo "==> Copying Pocket Coder to $HOST:$DEST"
 "${SSH[@]}" "$HOST" "mkdir -p '$DEST' '$CONF'" || { echo "ERROR connecting over SSH"; exit 1; }
-"${SCP[@]}" "$SRC/pocketcoder.pygame" "$HOST:$DEST/" || { echo "ERROR copying using SCP"; exit 1; }
+"${SCP[@]}" "$SRC/pocketcoder.pygame" "$SRC/headless.py" "$HOST:$DEST/" || { echo "ERROR copying using SCP"; exit 1; }
 if [[ -f "$SRC/words.txt" ]]; then      # the word list for suggestions (optional)
   "${SCP[@]}" "$SRC/words.txt" "$HOST:$DEST/" || { echo "ERROR copying using SCP"; exit 1; }
 fi

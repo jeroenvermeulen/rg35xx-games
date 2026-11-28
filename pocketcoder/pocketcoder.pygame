@@ -19,7 +19,8 @@ device. It needs Wi-Fi and an API key in /userdata/system/.pocketcoder/api_key
 What Claude may do:
   * read files under /userdata (never the .pocketcoder folder with the key),
   * write files only inside the Pygame folder, each change approved by you
-    (Y on the approval card: allow every edit for the rest of this chat),
+    (Y on the approval card: allow every edit from now on; the menu turns
+    it off again),
     with a backup of the old file in /userdata/system/.pocketcoder/backups,
   * run shell commands in the Pygame folder: read-only ones such as ls, cat
     or grep run straight away, every other command waits for your approval.
@@ -35,7 +36,7 @@ Controls                     handheld            keyboard
   page up / down             L1 / R1             Q / E
   jump to the newest line    X                   C
   stop Claude                B                   X
-  menu (new chat, effort)    Select              Backspace
+  menu (new chat, effort)    Menu / Select       Backspace
   quit                       Select + Start      Backspace + Enter
 
 On the keyboard screen: A types the highlighted key, B deletes, X adds a
@@ -1028,8 +1029,9 @@ class Agent:
         self.running = False
         self.status = ""
         self.pending = None               # approval the UI must answer
-        self.auto_edits = False
+        self.auto_edits = False           # the app's settings, kept in settings.json
         self.auto_commands = False
+        self.on_allow_all = None          # called when Y on an approval card flips one
         self.cancel = threading.Event()
         self.thread = None
         self.optional = {"fallbacks": True, "cache_control": True, "display": True}
@@ -1048,8 +1050,7 @@ class Agent:
     def save(self):
         items, _ = self.transcript.snapshot()
         data = {"version": 1, "model": MODEL, "messages": self.messages, "items": items,
-                "cost": self.cost, "effort": self.effort, "last_input": self.last_input,
-                "auto_edits": self.auto_edits, "auto_commands": self.auto_commands}
+                "cost": self.cost, "effort": self.effort, "last_input": self.last_input}
         try:
             os.makedirs(self.config_dir, exist_ok=True)
             tmp = self.chat_path + ".tmp"
@@ -1072,8 +1073,6 @@ class Agent:
         self.last_input = int(data.get("last_input") or 0)
         if data.get("effort") in EFFORTS:
             self.effort = data["effort"]
-        self.auto_edits = data.get("auto_edits") is True
-        self.auto_commands = data.get("auto_commands") is True
         items = [i for i in data.get("items") or [] if isinstance(i, dict)]
         for i in items:
             if i.get("status") == "run":
@@ -1087,7 +1086,6 @@ class Agent:
         self.messages = []
         self.cost = 0.0
         self.last_input = 0
-        self.auto_edits = self.auto_commands = False
         self.tools.backed_up.clear()
         self.transcript.clear()
         try:
@@ -1182,6 +1180,8 @@ class Agent:
                 self.auto_edits = True
             else:
                 self.auto_commands = True
+            if self.on_allow_all:
+                self.on_allow_all()
             return "yes"
         return req["answer"] or "no"
 
@@ -2283,13 +2283,15 @@ class App:
         self.quick = 0
         self.scroll = 0                   # rows up from the newest line
         self.menu_sel = 0
+        self.menu_return = "chat"          # the screen the menu goes back to
         self.toast = None
         self.was_running = False
         self.was_pending = False
         self.games = []
         self.words = Suggester(os.path.join(self.config_dir, "words.json"),
                                background=not headless)
-        self.settings = {"claude_guesses": True}
+        self.settings = {"claude_guesses": True, "auto_edits": False, "auto_commands": False}
+        self.allow_all_dirty = False
         self.load_settings()
         self.guesser = None
         self.guessing = not headless          # tests switch it on themselves
@@ -2306,6 +2308,9 @@ class App:
         self.agent = Agent(Api(self.key, self.api_url), self.transcript, self.workspace,
                            self.read_root, self.config_dir, tools_dir=self.tools_dir)
         self.agent.load()
+        self.agent.auto_edits = self.settings["auto_edits"]
+        self.agent.auto_commands = self.settings["auto_commands"]
+        self.agent.on_allow_all = self.allow_all_changed
         self.guesser = Guesser(self.key, self.api_url, on_cost=self.add_guess_cost,
                                on_stop=lambda why: log(self.config_dir,
                                                        "Claude word guesses stopped: " + why))
@@ -2321,10 +2326,25 @@ class App:
         try:
             with open(os.path.join(self.config_dir, "settings.json"), encoding="utf-8") as f:
                 data = json.load(f)
-            if isinstance(data.get("claude_guesses"), bool):
-                self.settings["claude_guesses"] = data["claude_guesses"]
+            for name in self.settings:
+                if isinstance(data.get(name), bool):
+                    self.settings[name] = data[name]
         except (OSError, ValueError, AttributeError):
             pass
+
+    def allow_all_changed(self):
+        """Y on an approval card turned an "Allow all" switch on (worker thread)."""
+        self.allow_all_dirty = True
+
+    def sync_allow_all(self):
+        """Save the agent's "Allow all" switches if they changed."""
+        self.allow_all_dirty = False
+        a = self.agent
+        if a and (self.settings["auto_edits"], self.settings["auto_commands"]) != \
+                (a.auto_edits, a.auto_commands):
+            self.settings["auto_edits"] = a.auto_edits
+            self.settings["auto_commands"] = a.auto_commands
+            self.save_settings()
 
     def save_settings(self):
         try:
@@ -2638,10 +2658,13 @@ class App:
                 if self.agent.thread:
                     self.agent.thread.join(3)
             self.agent.save()
+            self.sync_allow_all()
         return n
 
     def update(self):
         a = self.agent
+        if self.allow_all_dirty:
+            self.sync_allow_all()
         if a:
             if a.pending and not self.was_pending:
                 self.snd.play("ask")
@@ -2685,9 +2708,13 @@ class App:
             else:
                 self.open_compose()
         if i.hit("select", "menu"):
-            self.menu_sel = 0
-            self.state = "menu"
-            self.snd.play("move")
+            self.open_menu()
+
+    def open_menu(self):
+        self.menu_return = self.state if self.state == "compose" else "chat"
+        self.menu_sel = 0
+        self.state = "menu"
+        self.snd.play("move")
 
     def open_compose(self):
         self.games = [g.split("/")[0] for g in self.agent.inventory()]
@@ -2716,10 +2743,10 @@ class App:
         self.draw_status()
         if self.agent.running:
             self.footer([("B", "stop"), ("L1", "page up"), ("R1", "page down"),
-                         ("X", "newest"), ("SELECT", "menu")])
+                         ("X", "newest"), ("MENU", "menu")])
         else:
             self.footer([("A", "write"), ("L1", "page up"), ("R1", "page down"),
-                         ("X", "newest"), ("SELECT", "menu")])
+                         ("X", "newest"), ("MENU", "menu")])
 
     def draw_empty(self):
         cx = W // 2
@@ -2971,6 +2998,8 @@ class App:
                 kb.shift = not kb.shift
         if i.hit("start"):
             self.send()
+        elif i.hit("menu"):
+            self.open_menu()
         elif i.hit("select"):
             self.state = "chat"
             self.snd.play("back")
@@ -3135,7 +3164,8 @@ class App:
     def menu_items(self):
         a = self.agent
         return [
-            ("back", "Back to the chat", ""),
+            ("back", "Back to the keyboard" if self.menu_return == "compose"
+             else "Back to the chat", ""),
             ("new", "New chat", "forget this conversation"),
             ("effort", f"Effort: {a.effort}", "left / right: how hard Claude thinks"),
             ("edits", f"Allow all edits: {'on' if a.auto_edits else 'off'}",
@@ -3163,13 +3193,13 @@ class App:
             a.effort = EFFORTS[clamp(n, 0, len(EFFORTS) - 1)]
             self.snd.play("move")
         if i.hit("b", "select", "menu"):
-            self.state = "chat"
+            self.state = self.menu_return
             self.snd.play("back")
             return
         if not i.hit("a"):
             return
         if key == "back":
-            self.state = "chat"
+            self.state = self.menu_return
         elif key == "new":
             if a.new_chat():
                 self.scroll = 0
@@ -3183,10 +3213,10 @@ class App:
             a.effort = EFFORTS[n]
         elif key == "edits":
             a.auto_edits = not a.auto_edits
-            a.save()
+            self.sync_allow_all()
         elif key == "commands":
             a.auto_commands = not a.auto_commands
-            a.save()
+            self.sync_allow_all()
         elif key == "guesses":
             self.settings["claude_guesses"] = not self.settings["claude_guesses"]
             self.save_settings()
@@ -3195,7 +3225,7 @@ class App:
         self.snd.play("ok")
 
     def draw_menu(self):
-        self.draw_chat()
+        getattr(self, "draw_" + self.menu_return)()
         s = self.screen
         shade = pygame.Surface((W, H), pygame.SRCALPHA)
         shade.fill((3, 4, 10, 170))
