@@ -44,7 +44,9 @@ three words, the best in the middle: ways to finish the word you're typing,
 or, after a space, a full stop or at the start, a guess at the next word.
 Y (Tab on a desktop keyboard) takes the middle one, or move up past the
 number row and pick one with A; Y switches capitals only when the bar is
-empty. Suggestions learn the words you send and the chat's words.
+empty. Suggestions learn the words you send and the chat's words; between
+words Claude Haiku also guesses from the whole draft (menu: Claude word
+guesses).
 
 Command line:
   --windowed            run in a window instead of fullscreen
@@ -98,6 +100,11 @@ MAX_STEPS = 40                 # model calls per message, so a loop can't run aw
 UA = "PocketCoder/1.0 (Anbernic RG35XX; Knulli)"
 # Claude Opus 5.5, dollars per million tokens: input, output, cache write, cache read.
 PRICE = (4.00, 20.00, 5.00, 0.20)
+# Next-word guesses on the keyboard come from Claude Haiku 5.5: fast and cheap.
+GUESS_MODEL = "claude-haiku-5-5"
+GUESS_PRICE = (0.10, 0.50, 0.125, 0.01)
+GUESS_PAUSE = 0.35             # seconds the cursor rests between words before asking
+GUESS_CONTEXT = 6000           # characters of the latest chat sent along
 
 CMD_TIMEOUT = 60
 OUTPUT_LIMIT = 12000           # characters of tool output sent back to Claude
@@ -311,10 +318,10 @@ def is_safe_command(cmd, workspace, config_dir):
     return True
 
 
-def message_cost(usage):
+def message_cost(usage, price=PRICE):
     """Dollars for one response's usage block."""
     u = usage or {}
-    p_in, p_out, p_cw, p_cr = PRICE
+    p_in, p_out, p_cw, p_cr = price
     return ((u.get("input_tokens") or 0) * p_in + (u.get("output_tokens") or 0) * p_out
             + (u.get("cache_creation_input_tokens") or 0) * p_cw
             + (u.get("cache_read_input_tokens") or 0) * p_cr) / 1e6
@@ -1796,16 +1803,20 @@ class Suggester:
 
     @staticmethod
     def count_pairs(table, text):
+        """Count which word follows which: after one word ("paddle") and after
+        two ("the paddle"); "^" is the start of a sentence."""
         for ws in sentences(text):
-            prev = "^"
+            prev2, prev = None, "^"
             for w in ws:
                 if len(w) > 40:
-                    prev = None
+                    prev2 = prev = None
                     continue
-                if prev is not None:
-                    nxt = table.setdefault(prev, {})
-                    nxt[w.lower()] = nxt.get(w.lower(), 0) + 1
-                prev = w.lower()
+                w = w.lower()
+                for key in (prev, prev2 and prev and prev2 + " " + prev):
+                    if key:
+                        nxt = table.setdefault(key, {})
+                        nxt[w] = nxt.get(w, 0) + 1
+                prev2, prev = prev, w
 
     # ---------------------------------------------------------- sources
     def set_chat(self, texts, ver=None, prose=()):
@@ -1878,16 +1889,19 @@ class Suggester:
             pass
 
     # ---------------------------------------------------------- lookup
-    def predict(self, prev, n=BAR_SLOTS):
-        """Up to n guesses for the word after `prev` ("^": a new sentence)."""
+    def predict(self, prev, prev2=None, n=BAR_SLOTS):
+        """Up to n guesses for the word after `prev` ("^": a new sentence), with
+        `prev2` the word before that: what followed both words counts most."""
         prev = "^" if prev == "^" else (prev or "").lower()
-        hit = self.cache.get(("next", prev, n))
+        pair = f"{prev2.lower() if prev2 != '^' else '^'} {prev}" if prev2 else None
+        hit = self.cache.get(("next", prev, pair, n))
         if hit is not None:
             return hit
         scores = {}
         for table, weight in ((self.learned_next, 1.5), (self.chat_next, 1.0)):
-            for w, count in (table.get(prev) or {}).items():
-                scores[w] = scores.get(w, 0.0) + weight * math.log2(1 + count)
+            for key, w2 in ((prev, weight), (pair, 2 * weight)):
+                for w, count in (table.get(key) or {}).items() if key else ():
+                    scores[w] = scores.get(w, 0.0) + w2 * math.log2(1 + count)
         for w, sc in (self.builtin_next.get(prev) or {}).items():
             scores[w] = scores.get(w, 0.0) + sc
         scores.pop(prev, None)
@@ -1901,7 +1915,7 @@ class Suggester:
                 w = w[0].upper() + w[1:]
             if w not in words:
                 words.append(w)
-        self.cache[("next", prev, n)] = words
+        self.cache[("next", prev, pair, n)] = words
         return words
 
     def suggest(self, typed, n=BAR_SLOTS):
@@ -1949,6 +1963,133 @@ class Suggester:
         starts.update(k for k in learned if len(k) > len(p) and one_edit(p, k[:len(p)]))
         near = (whole | starts) - skip - {p}
         return sorted(near, key=lambda k: (k not in whole, -self.score(k), len(k), k))
+
+
+GUESS_PROMPT = """You are the word prediction of an on-screen keyboard on a game handheld. \
+The user is typing a message to Pocket Coder, a coding assistant that explains and changes \
+the pygame games on the handheld; <chat> holds the latest part of their conversation. Guess \
+the word the user will type next, right where the text in <before_cursor> ends (text after \
+the cursor, if any, is in <after_cursor>).
+
+Reply with three different guesses, the most likely first, separated by single spaces, and \
+nothing else. Each guess is one word as it would be written there: capitalized at the start \
+of a sentence, and names from the chat (games, files, variables such as BALL_SPEED) spelled \
+exactly as in the chat."""
+
+
+class Guesser:
+    """Next-word guesses from Claude Haiku, fetched in a background thread.
+
+    One request runs at a time; meanwhile only the newest draft waits its
+    turn, so a fast typist doesn't queue up requests. Results are kept per
+    (text before the cursor, text after it). After a network error it waits a
+    little before trying again; a refused key or bad request stops it."""
+
+    def __init__(self, key, url=API_URL, on_cost=None, on_stop=None, timeout=10):
+        self.key = key
+        self.on_stop = on_stop or (lambda reason: None)
+        self.url = url
+        self.timeout = timeout
+        self.ctx = ssl_context() if url.startswith("https") else None
+        self.on_cost = on_cost or (lambda dollars: None)
+        self.lock = threading.Lock()
+        self.wanted = None
+        self.busy = False
+        self.results = {}
+        self.failures = 0
+        self.quiet_until = 0.0
+        self.stopped = ""                 # why it gave up, if it did
+
+    def get(self, before, after):
+        return self.results.get((before, after))
+
+    def want(self, before, after, context):
+        """Ask for guesses at this spot unless they're known or being fetched."""
+        key = (before, after)
+        if key in self.results or self.stopped or time.time() < self.quiet_until:
+            return
+        with self.lock:
+            if self.wanted and self.wanted[0] == key:
+                return
+            self.wanted = (key, context)
+            if self.busy:
+                return
+            self.busy = True
+        threading.Thread(target=self._work, daemon=True).start()
+
+    def _work(self):
+        while True:
+            with self.lock:
+                job, self.wanted = self.wanted, None
+                if job is None:
+                    self.busy = False
+                    return
+            (before, after), context = job
+            try:
+                words = self.ask(before, after, context)
+                self.failures = 0
+            except ApiError as e:
+                if e.retry:
+                    self.failures += 1
+                    self.quiet_until = time.time() + min(60, 3 * 2 ** self.failures)
+                else:
+                    self.stopped = str(e)
+                    self.on_stop(self.stopped)
+                continue
+            except Exception as e:                   # never take the app down
+                self.stopped = f"{type(e).__name__}: {e}"
+                self.on_stop(self.stopped)
+                continue
+            if len(self.results) > 300:
+                self.results.clear()
+            self.results[(before, after)] = words
+
+    @staticmethod
+    def body(before, after, context):
+        draft = f"<before_cursor>{before}</before_cursor>"
+        if after.strip():
+            draft += f"\n<after_cursor>{after}</after_cursor>"
+        content = [{"type": "text", "text": draft}]
+        if context.strip():             # the chat changes less often: cache it
+            content.insert(0, {"type": "text", "text": f"<chat>\n{context}\n</chat>",
+                               "cache_control": {"type": "ephemeral"}})
+        return {
+            "model": GUESS_MODEL,
+            "max_tokens": 32,
+            "system": GUESS_PROMPT,
+            "thinking": {"type": "disabled"},     # accepted at low effort; keeps it quick
+            "output_config": {"effort": "low"},
+            "messages": [{"role": "user", "content": content}],
+        }
+
+    def ask(self, before, after, context):
+        """Up to three guesses; [] when Claude declines. Raises ApiError."""
+        body = self.body(before, after, context)
+        req = urllib.request.Request(self.url, data=json.dumps(body).encode("utf-8"),
+                                     method="POST", headers={
+                                         "content-type": "application/json",
+                                         "x-api-key": self.key,
+                                         "anthropic-version": API_VERSION,
+                                         "user-agent": UA})
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout, context=self.ctx) as resp:
+                data = json.loads(resp.read().decode("utf-8", "replace"))
+        except urllib.error.HTTPError as e:
+            raise Api.http_error(e, body) from None
+        except urllib.error.URLError as e:
+            raise Api.net_error(e.reason) from None
+        except (OSError, ValueError) as e:
+            raise ApiError(f"Guess failed ({type(e).__name__}).", retry=True) from None
+        self.on_cost(message_cost(data.get("usage"), GUESS_PRICE))
+        if data.get("stop_reason") == "refusal":
+            return []
+        text = " ".join(b.get("text", "") for b in data.get("content") or []
+                        if b.get("type") == "text")
+        words = []
+        for w in words_in(text):
+            if w.lower() not in (x.lower() for x in words):
+                words.append(w)
+        return words[:BAR_SLOTS]
 
 
 # ---------------------------------------------------------------- sounds -----
@@ -2076,6 +2217,13 @@ class App:
         self.games = []
         self.words = Suggester(os.path.join(self.config_dir, "words.json"),
                                background=not headless)
+        self.settings = {"claude_guesses": True}
+        self.load_settings()
+        self.guesser = None
+        self.guessing = not headless          # tests switch it on themselves
+        self.guess_spot = None                # where the cursor rests, and since when
+        self.guess_since = 0.0
+        self.guess_context = ""
         self.start_agent()
 
     def start_agent(self):
@@ -2086,9 +2234,35 @@ class App:
         self.agent = Agent(Api(self.key, self.api_url), self.transcript, self.workspace,
                            self.read_root, self.config_dir)
         self.agent.load()
+        self.guesser = Guesser(self.key, self.api_url, on_cost=self.add_guess_cost,
+                               on_stop=lambda why: log(self.config_dir,
+                                                       "Claude word guesses stopped: " + why))
         self.games = [g.split("/")[0] for g in self.agent.inventory()]
         self.state = "chat"
         return True
+
+    def add_guess_cost(self, dollars):
+        if self.agent:
+            self.agent.cost += dollars        # shown in the top bar with the chat's
+
+    def load_settings(self):
+        try:
+            with open(os.path.join(self.config_dir, "settings.json"), encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data.get("claude_guesses"), bool):
+                self.settings["claude_guesses"] = data["claude_guesses"]
+        except (OSError, ValueError, AttributeError):
+            pass
+
+    def save_settings(self):
+        try:
+            os.makedirs(self.config_dir, exist_ok=True)
+            path = os.path.join(self.config_dir, "settings.json")
+            with open(path + ".tmp", "w", encoding="utf-8") as f:
+                json.dump(self.settings, f)
+            os.replace(path + ".tmp", path)
+        except OSError:
+            pass
 
     # ---------------------------------------------------------- drawing basics
     def font(self, size, bold=False, mono=False):
@@ -2456,6 +2630,9 @@ class App:
             [" ".join(i.get("detail") or []) for i in items] + self.games
         prose = [i.get("text", "") for i in items if i["kind"] in ("user", "assistant")]
         self.words.set_chat(texts, (ver, tuple(self.games)), prose)
+        chat = "\n\n".join(("User: " if i["kind"] == "user" else "Claude: ") + i.get("text", "")
+                           for i in items if i["kind"] in ("user", "assistant"))
+        self.guess_context = chat[-GUESS_CONTEXT:]
 
     def draw_chat(self):
         self.chrome("Chat")
@@ -2570,9 +2747,9 @@ class App:
         return a if a < c else None
 
     def next_word(self):
-        """Between words: (previous word, or "^" at a sentence start; the space to
-        put before a guess). None where no word can go, such as just before a
-        word or after a bracket."""
+        """Between words: (previous word, or "^" at a sentence start; the word
+        before that, "^" or None; the space to put before a guess). None where no
+        word can go, such as just before a word or after a bracket."""
         c = clamp(self.cursor, 0, len(self.draft))
         if self.word_start() is not None or (c < len(self.draft)
                                               and is_word_char(self.draft[c])):
@@ -2582,10 +2759,12 @@ class App:
         spaced = len(text) < len(before)
         lead = "" if spaced or not text or text.endswith("\n") else " "
         if not text or text.endswith("\n") or text[-1] in ".!?":
-            return "^", lead
+            return "^", None, lead
         if text[-1] in ",;:" or (is_word_char(text[-1]) and spaced):
-            words = words_in(text.split("\n")[-1])
-            return (words[-1] if words else None), lead
+            words = words_in(SENTENCE_SPLIT.split(text.split("\n")[-1])[-1])
+            if not words:
+                return None, None, lead
+            return words[-1], (words[-2] if len(words) > 1 else "^"), lead
         return None
 
     def suggestions(self):
@@ -2597,10 +2776,26 @@ class App:
         nxt = self.next_word()
         if nxt is None:
             return []
-        words = self.words.predict(nxt[0])
+        words = self.words.predict(nxt[0], nxt[1])
+        if self.guesser and self.settings["claude_guesses"]:
+            claude = self.guesser.get(self.draft[:self.cursor], self.draft[self.cursor:])
+            if claude:                        # Claude's first, the local ones fill up
+                seen = {w.lower() for w in claude}
+                words = (claude + [w for w in words if w.lower() not in seen])[:BAR_SLOTS]
         if self.kb.shift:
             words = [w[0].upper() + w[1:] for w in words]
         return words
+
+    def maybe_guess(self):
+        """Once the cursor has rested between words for a moment, ask Claude."""
+        spot = (self.draft[:self.cursor], self.draft[self.cursor:])
+        if spot != self.guess_spot:
+            self.guess_spot, self.guess_since = spot, time.time()
+            return
+        if (self.guessing and self.guesser and self.settings["claude_guesses"]
+                and time.time() - self.guess_since >= GUESS_PAUSE
+                and self.next_word() is not None):
+            self.guesser.want(spot[0], spot[1], self.guess_context)
 
     @staticmethod
     def bar_order(words):
@@ -2619,7 +2814,7 @@ class App:
             if nxt is None:
                 return False
             a = self.cursor
-            word = nxt[1] + word
+            word = nxt[2] + word
             self.kb.shift = False              # the capital went to this word
         if len(self.draft) - (self.cursor - a) + len(word) > MAX_DRAFT:
             return False
@@ -2695,6 +2890,8 @@ class App:
         elif i.hit("select"):
             self.state = "chat"
             self.snd.play("back")
+        else:
+            self.maybe_guess()
 
     def send(self):
         if not self.draft.strip():
@@ -2861,6 +3058,8 @@ class App:
              "skip the approval card for file changes"),
             ("commands", f"Allow all commands: {'on' if a.auto_commands else 'off'}",
              "skip the approval card for commands"),
+            ("guesses", f"Claude word guesses: {'on' if self.settings['claude_guesses'] else 'off'}",
+             "Haiku guesses your next word; costs a little"),
             ("quit", "Quit", "the chat is saved"),
         ]
 
@@ -2904,6 +3103,9 @@ class App:
         elif key == "commands":
             a.auto_commands = not a.auto_commands
             a.save()
+        elif key == "guesses":
+            self.settings["claude_guesses"] = not self.settings["claude_guesses"]
+            self.save_settings()
         elif key == "quit":
             self.running = False
         self.snd.play("ok")
@@ -2915,12 +3117,14 @@ class App:
         shade.fill((3, 4, 10, 170))
         s.blit(shade, (0, 0))
         items = self.menu_items()
-        rect = pygame.Rect(110, 70, W - 220, 40 + len(items) * 50)
+        pitch = 48
+        height = 40 + len(items) * pitch
+        rect = pygame.Rect(110, max(TOP_H + 8, (H - FOOT_H - height) // 2), W - 220, height)
         pygame.draw.rect(s, C_PANEL, rect, border_radius=14)
         pygame.draw.rect(s, C_LINE, rect, 1, border_radius=14)
         self.text("MENU", 12, C_DIM, (rect.x + 20, rect.y + 14), bold=True)
         for n, (key, label, sub) in enumerate(items):
-            r = pygame.Rect(rect.x + 10, rect.y + 34 + n * 50, rect.w - 20, 46)
+            r = pygame.Rect(rect.x + 10, rect.y + 34 + n * pitch, rect.w - 20, pitch - 4)
             if n == self.menu_sel:
                 pygame.draw.rect(s, C_SEL, r, border_radius=10)
                 pygame.draw.rect(s, C_ACCENT, r, 2, border_radius=10)

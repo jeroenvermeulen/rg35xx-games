@@ -94,6 +94,14 @@ class FakeApi:
                 step = fake.script.pop(0) if fake.script else ("events", message(
                     [{"type": "text", "text": "out of script"}]))
                 kind, payload = step
+                if kind == "json":                    # a plain, non-streamed reply
+                    data = json.dumps(payload).encode()
+                    self.send_response(200)
+                    self.send_header("content-type", "application/json")
+                    self.send_header("content-length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
                 if kind == "status":
                     code, err = payload
                     data = json.dumps({"type": "error", "error": err}).encode()
@@ -526,6 +534,82 @@ class AgentTests(unittest.TestCase):
         self.assertFalse(again.auto_edits)
 
 
+def guess_reply(text, stop="end_turn"):
+    return ("json", {"type": "message", "role": "assistant", "model": pc.GUESS_MODEL,
+                     "content": [{"type": "text", "text": text}] if text else [],
+                     "stop_reason": stop,
+                     "usage": {"input_tokens": 300, "output_tokens": 6,
+                               "cache_read_input_tokens": 1500}})
+
+
+class GuesserTests(unittest.TestCase):
+    def setUp(self):
+        self.fake = None
+        self.cost = 0.0
+
+    def tearDown(self):
+        if self.fake:
+            self.fake.close()
+
+    def guesser(self, script):
+        self.fake = FakeApi(script)
+
+        def add(d):
+            self.cost += d
+        self.stops = []
+        return pc.Guesser("sk-test", self.fake.url, on_cost=add, on_stop=self.stops.append)
+
+    def test_asks_haiku_with_the_draft_and_the_chat(self):
+        g = self.guesser([guess_reply("paddle, ball\nBALL_SPEED extra")])
+        words = g.ask("Make the ", "", "User: hi\n\nClaude: The paddle is wide.")
+        self.assertEqual(words, ["paddle", "ball", "BALL_SPEED"])
+        req = self.fake.requests[0]
+        h = {k.lower(): v for k, v in req["headers"].items()}
+        self.assertEqual(h["x-api-key"], "sk-test")
+        self.assertEqual(h["anthropic-version"], pc.API_VERSION)
+        b = req["body"]
+        self.assertEqual(b["model"], "claude-haiku-5-5")
+        self.assertEqual(b["thinking"], {"type": "disabled"})
+        self.assertEqual(b["output_config"], {"effort": "low"})
+        for field in ("fallbacks", "temperature", "stream"):
+            self.assertNotIn(field, b)
+        chat, draft = b["messages"][0]["content"]
+        self.assertIn("The paddle is wide.", chat["text"])
+        self.assertEqual(chat["cache_control"], {"type": "ephemeral"})
+        self.assertEqual(draft["text"], "<before_cursor>Make the </before_cursor>")
+        self.assertAlmostEqual(self.cost, (300 * 0.10 + 6 * 0.50 + 1500 * 0.01) / 1e6)
+
+    def test_text_after_the_cursor_is_sent_and_no_chat_no_chat_block(self):
+        g = self.guesser([guess_reply("the")])
+        g.ask("make ", "paddle smaller", "")
+        content = self.fake.requests[0]["body"]["messages"][0]["content"]
+        self.assertEqual(len(content), 1)
+        self.assertIn("<after_cursor>paddle smaller</after_cursor>", content[0]["text"])
+
+    def test_a_declined_request_gives_no_words(self):
+        g = self.guesser([guess_reply("", stop="refusal")])
+        self.assertEqual(g.ask("x ", "", ""), [])
+
+    def test_runs_in_the_background_and_stops_on_a_bad_key(self):
+        g = self.guesser([guess_reply("speed faster")])
+        g.want("make it ", "", "")
+        end = time.time() + 5
+        while g.get("make it ", "") is None and time.time() < end:
+            time.sleep(0.01)
+        self.assertEqual(g.get("make it ", ""), ["speed", "faster"])
+        g.want("make it ", "", "")          # known: not asked again
+        self.fake.script.append(("status", (401, {"type": "authentication_error",
+                                                  "message": "invalid x-api-key"})))
+        g.want("other ", "", "")
+        while not g.stopped and time.time() < end:
+            time.sleep(0.01)
+        self.assertIn("API key", g.stopped)
+        self.assertEqual(self.stops, [g.stopped])       # reported once, for the log
+        g.want("more ", "", "")             # stopped: no more requests
+        time.sleep(0.1)
+        self.assertEqual(len(self.fake.requests), 2)
+
+
 class AppTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -673,6 +757,56 @@ class AppTests(unittest.TestCase):
         self.assertEqual(app.suggestions(), [])
         app.set_draft("(")
         self.assertEqual(app.suggestions(), [])
+
+    def test_two_previous_words_guide_the_guess(self):
+        w = pc.Suggester()
+        w.learn("Make the paddle smaller. Make the paddle wider. Hit the ball.")
+        self.assertEqual(w.predict("the", "make")[0], "paddle")
+        self.assertEqual(w.predict("the", "hit")[0], "ball")
+        app = self.app()
+        app.words = w
+        app.set_draft("Hit the ")
+        self.assertEqual(app.next_word(), ("the", "Hit", ""))
+        self.assertEqual(app.suggestions()[0], "ball")
+        app.set_draft("Done. Make the ")    # only the current sentence counts
+        self.assertEqual(app.next_word(), ("the", "Make", ""))
+
+    def test_claude_guesses_come_first_once_the_cursor_rests(self):
+        fake = FakeApi([guess_reply("speed lives")])
+        try:
+            app = self.app()
+            app.guesser = pc.Guesser("k", fake.url)
+            app.guessing = True
+            app.state = "compose"
+            app.set_draft("make the ")
+            app.input.pressed = set()
+            app.handle_compose()            # the cursor just got here
+            self.assertEqual(fake.requests, [])
+            app.guess_since -= 1            # ...and has rested a while
+            app.handle_compose()
+            end = time.time() + 5
+            while app.guesser.get("make the ", "") is None and time.time() < end:
+                time.sleep(0.01)
+            self.assertEqual(app.suggestions(), ["speed", "lives", "game"])
+            app.settings["claude_guesses"] = False
+            self.assertEqual(app.suggestions()[0], "game")
+            app.set_draft("make the lev")   # finishing a word: never asks
+            app.handle_compose()
+            app.guess_since -= 1
+            app.handle_compose()
+            time.sleep(0.1)
+            self.assertEqual(len(fake.requests), 1)
+        finally:
+            fake.close()
+
+    def test_the_guesses_switch_is_saved(self):
+        app = self.app()
+        app.state = "menu"
+        app.menu_sel = [k for k, *_ in app.menu_items()].index("guesses")
+        app.input.pressed = {"a"}
+        app.handle_menu()
+        self.assertFalse(app.settings["claude_guesses"])
+        self.assertFalse(self.app().settings["claude_guesses"])
 
     def test_shift_capitalizes_the_guess(self):
         app = self.app()
