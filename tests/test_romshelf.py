@@ -599,10 +599,60 @@ class KeyboardTests(unittest.TestCase):
         self.assertTrue(all(len(row) == rs.App.KB_COLS
                             for row in rs.App.KEYBOARD_LAYOUT))
         keys = self.app.kb_keys()
-        for ch in "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789":
+        for ch in "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-":
             self.assertEqual(keys.count(ch), 1, ch)
-        for key in ("SPACE", "DEL", "CLEAR", "-"):
-            self.assertEqual(keys.count(key), 1, key)
+        # A wide key fills neighbouring cells of one row, and only that row.
+        for key in ("SPACE", "DEL", "CLEAR", "SEARCH"):
+            rows = [n for n, row in enumerate(rs.App.KEYBOARD_LAYOUT) if key in row]
+            self.assertEqual(len(rows), 1, key)
+            row = rs.App.KEYBOARD_LAYOUT[rows[0]]
+            first = row.index(key)
+            self.assertEqual(row[first:first + row.count(key)], [key] * row.count(key))
+
+    def test_left_and_right_step_over_wide_keys(self):
+        self.app.open_keyboard("")
+        self.app.kb_index = self.app.kb_keys().index("M")
+        self.press("right")
+        self.assertEqual(self.key(), "DEL")
+        self.press("right")                 # past the rest of DEL, onto the next row
+        self.assertEqual(self.key(), "CLEAR")
+        self.press("right")
+        self.assertEqual(self.key(), "SPACE")
+        self.press("right")
+        self.assertEqual(self.key(), "SEARCH")
+        self.press("right")                 # the last key
+        self.assertEqual(self.key(), "SEARCH")
+        self.press("left")
+        self.assertEqual(self.key(), "SPACE")
+        self.press("up")                    # straight up from where SPACE was entered
+        self.assertEqual(self.key(), "M")
+
+    def test_search_key_runs_the_search(self):
+        self.app.open_keyboard("")
+        self.app.kb_index = self.app.kb_keys().index("SEARCH")
+        self.press("a")                     # nothing typed yet
+        self.assertEqual(self.app.state, "keyboard")
+        self.app.query = "mario"
+        self.press("a")
+        self.assertEqual(self.app.state, "results")
+        self.assertEqual(self.app.results_source, ("search", "mario"))
+
+    def test_the_last_search_is_kept(self):
+        self.app.state = "home"
+        self.app.open_keyboard("")
+        self.app.query = "zelda"
+        self.press("start")
+        self.assertEqual(self.app.state, "results")
+        self.press("b")                     # back home, switch source, search again
+        self.assertEqual(self.app.state, "home")
+        self.press("r1")
+        self.press("start")
+        self.assertEqual(self.app.state, "keyboard")
+        self.assertEqual(self.app.query, "zelda")
+        self.app.home_sel = 0
+        self.press("select")
+        self.press("a")                     # the SEARCH tile shows it too
+        self.assertEqual(self.app.query, "zelda")
 
     def test_opening_the_keyboard_starts_on_q(self):
         self.app.open_keyboard("")

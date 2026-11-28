@@ -2897,7 +2897,10 @@ class App:
 
     # ---------------------------------------------------------- actions
     def open_keyboard(self, query=None):
-        self.query = query or ""
+        """Show the search keyboard. Without `query` it keeps the last search,
+        so coming back (after switching source, say) shows what was typed."""
+        if query is not None:
+            self.query = query
         self.kb_index = self.KB_KEYS.index(self.KB_START)
         if self.state in ("home", "consoles"):
             self.search_from = self.state
@@ -3126,7 +3129,8 @@ class App:
 
     # ---------------------------------------------------------- input
     # QWERTY, in the same order as Knulli's own on-screen keyboard: the number
-    # row on top, then the three letter rows. Every row has the same width, so
+    # row on top, then the three letter rows, then a row of wide keys. Every
+    # row is KB_COLS cells; a wide key fills several cells side by side, so
     # D-pad up/down moves exactly one row and left/right one key.
     KB_COLS = 10
     KB_START = "Q"                    # the highlight starts on the first letter
@@ -3134,12 +3138,22 @@ class App:
         list("1234567890"),
         list("QWERTYUIOP"),
         list("ASDFGHJKL-"),
-        list("ZXCVBNM") + ["SPACE", "DEL", "CLEAR"],
+        list("ZXCVBNM") + ["DEL"] * 3,
+        ["CLEAR"] * 2 + ["SPACE"] * 5 + ["SEARCH"] * 3,
     ]
-    KB_KEYS = [k for row in KEYBOARD_LAYOUT for k in row]
+    KB_KEYS = [k for row in KEYBOARD_LAYOUT for k in row]    # one per cell
 
     def kb_keys(self):
         return self.KB_KEYS
+
+    def kb_step(self, d):
+        """Move the highlight one key left (-1) or right (+1), past the rest
+        of a wide key; it wraps from row to row and stops at the ends."""
+        keys, n = self.KB_KEYS, self.kb_index
+        while 0 <= n + d < len(keys) and keys[n + d] == keys[n]:
+            n += d
+        if 0 <= n + d < len(keys):
+            self.kb_index = n + d
 
     def handle_input(self):
         handler = getattr(self, "handle_" + self.state, None)
@@ -3158,13 +3172,13 @@ class App:
             self.snd.play("ok")
             tile = HOME_TILES[self.home_sel][0]
             if tile == "SEARCH":
-                self.open_keyboard("")
+                self.open_keyboard()
             elif tile == "CONSOLES":
                 self.open_consoles()
             else:
                 self.open_sources("home")
         elif i.hit("start"):
-            self.open_keyboard("")
+            self.open_keyboard()
         elif i.hit("x"):
             self.open_sources("home")
         elif i.hit("l1"):
@@ -3208,7 +3222,9 @@ class App:
 
     def press_key(self, key):
         """One key of the on-screen keyboard."""
-        if key == "DEL":
+        if key == "SEARCH":
+            self.start_search()
+        elif key == "DEL":
             self.query = self.query[:-1]
             self.snd.play("back")
         elif key == "CLEAR":
@@ -3222,10 +3238,10 @@ class App:
         keys, cols = self.KB_KEYS, self.KB_COLS
         self.type_text(i.typed)            # a desktop keyboard types directly
         before = self.kb_index
-        if i.menu_left() and self.kb_index > 0:
-            self.kb_index -= 1
-        if i.menu_right() and self.kb_index < len(keys) - 1:
-            self.kb_index += 1
+        if i.menu_left():
+            self.kb_step(-1)
+        if i.menu_right():
+            self.kb_step(1)
         if i.menu_up() and self.kb_index >= cols:
             self.kb_index -= cols
         if i.menu_down() and self.kb_index < len(keys) - cols:
@@ -3235,12 +3251,14 @@ class App:
 
         if i.hit("a"):
             self.press_key(keys[self.kb_index])
+        elif i.hit("start"):
+            self.start_search()
+        if self.state != "keyboard":       # the SEARCH key or START ran the search
+            return
         for button, key in (("b", "DEL"), ("x", "SPACE"), ("y", "CLEAR")):
             if i.hit(button):              # shortcuts for the special keys
                 self.press_key(key)
-        if i.hit("start"):
-            self.start_search()
-        elif i.hit("select"):
+        if i.hit("select"):
             self.state = self.kb_from
             self.snd.play("back")
 
@@ -3259,7 +3277,7 @@ class App:
                     "home", "consoles") else "home"
             return
         if i.hit("start"):
-            self.open_keyboard(self.query)
+            self.open_keyboard()
             return
         if self.results_loading:
             return
@@ -3343,7 +3361,7 @@ class App:
         elif i.hit("r1"):
             self.step_source(1)
         elif i.hit("start"):
-            self.open_keyboard("")
+            self.open_keyboard()
 
     def handle_install(self):
         i = self.input
@@ -3661,31 +3679,49 @@ class App:
             pygame.draw.rect(self.screen, C_ACCENT, (caret_x, box.y + 13, 2, 24))
         self.text(f"{len(self.query)}/{MAX_QUERY}", 12, C_DIM2, (box.right - 14, box.centery), "midright")
         keys = self.kb_keys()
-        kh, gap = 44, 6
+        kh, gap = 38, 6
         kw = (592 - gap * (self.KB_COLS - 1)) // self.KB_COLS
         x0 = (W - (kw * self.KB_COLS + gap * (self.KB_COLS - 1))) // 2
+        current = keys[self.kb_index]
         for n, key in enumerate(keys):
             row, col = divmod(n, self.KB_COLS)
-            rect = pygame.Rect(x0 + col * (kw + gap), 132 + row * (kh + gap), kw, kh)
+            if col and keys[n - 1] == key:
+                continue                   # drawn with its first cell
+            span = 1
+            while col + span < self.KB_COLS and keys[n + span] == key:
+                span += 1
+            rect = pygame.Rect(x0 + col * (kw + gap), 132 + row * (kh + gap),
+                               kw * span + gap * (span - 1), kh)
             special = len(key) > 1
-            if n == self.kb_index:
+            go = key == "SEARCH"
+            if key == current:
                 rect = rect.inflate(4, 4)
                 pygame.draw.rect(self.screen, scale_col(C_ACCENT, 0.3), rect.inflate(6, 6), 2,
                                  border_radius=11)
                 pygame.draw.rect(self.screen, C_ACCENT, rect, border_radius=9)
                 color = C_INK
+            elif go:
+                pygame.draw.rect(self.screen, scale_col(C_ACCENT, 0.3), rect, border_radius=8)
+                pygame.draw.rect(self.screen, C_ACCENT, rect, 1, border_radius=8)
+                color = C_ACCENT
             else:
                 pygame.draw.rect(self.screen, C_PANEL2 if special else C_PANEL, rect,
                                  border_radius=8)
                 color = C_DIM if special else C_TEXT2
-            self.text(key, 11 if special else 18, color, rect.center, "center", bold=True)
+            if go:
+                label_w = self.font(11, True).size(key)[0]
+                ix = rect.centerx - (label_w + 22) // 2
+                self.icon("search", ix + 7, rect.centery, color, 0.35)
+                self.text(key, 11, color, (ix + 22, rect.centery), "midleft", bold=True)
+            else:
+                self.text(key, 11 if special else 18, color, rect.center, "center", bold=True)
         # Three steps from a name to a game in the menu.
         steps = (("Search", f"on {self.catalog.label}"),
                  ("Pick", "open a game, press A"),
                  ("Play", "ROM, art and menu entry"))
         w = (592 - 2 * 12) // 3
         for n, (title, sub) in enumerate(steps):
-            rect = pygame.Rect(24 + n * (w + 12), 346, w, 84)
+            rect = pygame.Rect(24 + n * (w + 12), 358, w, 80)
             pygame.draw.rect(self.screen, C_PANEL, rect, border_radius=12)
             pygame.draw.circle(self.screen, scale_col(C_ACCENT2, 0.25), (rect.x + 26, rect.y + 28), 13)
             self.text(str(n + 1), 14, C_ACCENT2, (rect.x + 26, rect.y + 29), "center", bold=True)
