@@ -452,6 +452,119 @@ class PlayerTest(unittest.TestCase):
             self.assertNotEqual(app.state, "player")
             app.player.close()
 
+    def test_a_pattern_rendered_in_pieces_matches_one_rendered_at_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app = make_app(tmp)
+            app.play_file(str(SAMPLES / "stardust_drift.s3m"))
+            mod = app.player.module
+            geo = app.player_geometry(mod)
+            pat = mod.orders[1]
+            whole = pygame.image.tobytes(app.pattern_surface(mod, pat, geo), "RGB")
+            app.pat_cache.clear()
+            tries = 0
+            while (surf := app.pattern_surface(mod, pat, geo, time.perf_counter())) is None:
+                tries += 1                              # an expired deadline: one row a call
+            self.assertEqual(tries, mod.rows(pat) - 1)
+            self.assertEqual(pygame.image.tobytes(surf, "RGB"), whole)
+            app.player.close()
+
+    def test_the_next_pattern_is_ready_before_it_shows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app = make_app(tmp)
+            app.play_file(str(SAMPLES / "pocket_overture.mod"))
+            mod = app.player.module
+            for _ in range(120):                       # two seconds of frames into pattern 0
+                app.out.advance(app.player, 1 / 60)
+                app.draw()
+            self.assertEqual(app.player.current().pos, 0)
+            self.assertIn(mod.orders[1], {k[1] for k in app.pat_cache})
+            app.player.close()
+
+
+class FakeSource:
+    """Stands in for Player: hands out silence and counts what was taken."""
+
+    def __init__(self):
+        import threading
+        self.lock = threading.RLock()
+        self.module, self.paused, self.done = object(), False, False
+        self.frame = 0
+
+    def take(self, frames):
+        start, self.frame = self.frame, self.frame + frames
+        return start, bytes(frames * 4), frames
+
+
+class SdlOutTest(unittest.TestCase):
+    """The audio path, on SDL's dummy driver (which plays in real time)."""
+
+    def setUp(self):
+        os.environ["SDL_AUDIODRIVER"] = "dummy"
+        try:
+            self.out = pt.SdlOut()
+        except RuntimeError as e:
+            self.skipTest(f"no SDL audio: {e}")
+
+    def tearDown(self):
+        self.out.close()
+
+    def spin(self, secs):
+        """A main loop stuck in Python, like a slow frame."""
+        end = time.perf_counter() + secs
+        while time.perf_counter() < end:
+            sum(range(1000))
+
+    def test_the_queue_stays_full_while_the_main_thread_is_busy(self):
+        src = FakeSource()
+        self.out.start(src)
+        time.sleep(0.3)
+        before = self.out.played_frame()
+        self.spin(0.6)
+        heard = self.out.played_frame() - before
+        self.assertEqual(self.out.underruns, 0)
+        self.assertAlmostEqual(heard / self.out.rate, 0.6, delta=0.1)
+        self.assertGreater(src.frame - self.out.played_frame(), self.out.rate * 0.1)
+
+    def test_pause_holds_the_clock(self):
+        src = FakeSource()
+        self.out.start(src)
+        time.sleep(0.2)
+        with src.lock:
+            src.paused = True
+            self.out.set_paused(True)
+        held = self.out.played_frame()
+        time.sleep(0.2)
+        self.assertEqual(self.out.played_frame(), held)
+        with src.lock:
+            src.paused = False
+            self.out.set_paused(False)
+        self.assertAlmostEqual(self.out.played_frame(), held, delta=self.out.rate * 0.02)
+        time.sleep(0.2)
+        self.assertGreater(self.out.played_frame(), held + self.out.rate * 0.1)
+
+    def test_close_stops_the_thread(self):
+        self.out.start(FakeSource())
+        self.out.close()
+        self.assertIsNone(self.out.thread)
+        self.out.close()                                # twice is fine
+
+    @needs_libxmp
+    def test_a_song_plays_in_real_time_while_the_main_loop_stalls(self):
+        player = pt.Player(LIB, self.out)
+        self.out.start(player)
+        player.load(str(SAMPLES / "pocket_overture.mod"))
+        time.sleep(0.3)
+        before = player.current().time
+        self.spin(0.6)
+        after = player.current().time
+        self.assertEqual(self.out.underruns, 0)
+        self.assertAlmostEqual(after - before, 600, delta=60)      # ms of song heard
+        self.assertTrue(player.seek(2))
+        time.sleep(0.4)
+        self.assertEqual(player.current().pos, 2)
+        player.close()
+        self.assertIsNone(self.out.thread)
+
 
 if __name__ == "__main__":
     unittest.main()

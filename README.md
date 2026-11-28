@@ -272,7 +272,7 @@ python3 -m unittest tests.test_pocketcoder -v        # tests; uses a local fake 
 
 A music module player that looks like the trackers the songs were written in. While a MOD, S3M, XM or IT plays, the pattern scrolls past a cursor row, every channel has an oscilloscope and a VU meter, and the instrument list lights up as instruments are played. The position, pattern, row, speed and BPM boxes follow the song. It plays modules; it doesn't edit them.
 
-- **Playback** is done by [libxmp](https://xmp.sourceforge.net), which Knulli already ships (`/usr/lib/libxmp.so.4`, the library SDL_mixer uses for modules). Pocket Tracker loads it with ctypes, renders one tick at a time and streams it to pygame's mixer. libxmp also hands over the pattern data and each channel's sample, volume and position, which is what the display is drawn from. Every tick is timestamped, so the screen shows the row you hear.
+- **Playback** is done by [libxmp](https://xmp.sourceforge.net), which Knulli already ships (`/usr/lib/libxmp.so.4`, the library SDL_mixer uses for modules). Pocket Tracker loads it with ctypes and renders one tick at a time on a thread of its own, which keeps 0.2 s of sound queued on an SDL audio device (`SDL_QueueAudio`). SDL's audio thread only reads that queue, so the sound doesn't wait for the screen. pygame's mixer is only a fallback: its `Channel.queue` needs Python's GIL at the end of every chunk, and while the main loop holds it the player can skip part of a chunk. libxmp also hands over the pattern data and each channel's sample, volume and position, which is what the display is drawn from. Every tick is timestamped, so the screen shows the row you hear.
 - **Scopes** draw each channel's actual sample data at its playback rate. The **VU meters** follow the sample's level times the channel volume.
 - **Notes and effects** are written the FastTracker 2 way for every format: FT2 octaves, hex rows and instruments, and FT2 effect letters (an S3M `A06` shows as `F06`).
 - **Up to 64 channels.** With 4 channels each cell shows note, instrument, volume and effect, with the instrument list beside the pattern. More channels get narrower cells. Above 16, the view shows 12 channels at a time and follows the selected one.
@@ -315,7 +315,7 @@ In the lists, A plays, B goes back, L1/R1 page and Start opens the player. In th
 ### Develop
 
 ```sh
-brew install libxmp                                   # for sound and the player tests on a Mac
+./tools/setup_venv.sh                                 # builds libxmp into .venv/lib (needs cmake)
 python3 pockettracker/pockettracker.pygame --windowed
 python3 pockettracker/pockettracker.pygame --screenshot shot.png \
     --play pockettracker/samples/stardust_drift.s3m --at 20   # the player 20 s in
@@ -324,7 +324,7 @@ python3 tools/make_sample_mods.py                     # rewrite the sample songs
 
 Without libxmp the app still starts and says it can't play, and the player tests are skipped. The app looks for libxmp in the usual system places, in `.venv/lib`, and at `$POCKETTRACKER_LIBXMP`. `--data DIR` keeps downloads, the index and settings somewhere other than next to the app. Errors go to `cache/pockettracker.log`.
 
-On the RG35XX a player frame takes about 7 ms (the budget is 16.7). Each pattern is rendered once and scrolled, the panels are cached, and libxmp needs 1-2% of the CPU to mix even 24-channel IT files.
+On the RG35XX a player frame takes about 10 ms (the budget is 16.7). Each pattern is rendered once and scrolled, the next one a few rows per frame before it shows (all at once, a long XM pattern takes over 100 ms), the panels are cached, and libxmp needs 1-2% of the CPU to mix even 24-channel IT files. If the speaker ever runs dry, `cache/pockettracker.log` says how often per song ("N audio dropouts").
 
 ## Retrotrivia
 

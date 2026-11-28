@@ -5,8 +5,9 @@ the old DOS trackers: scrolling pattern view, channel scopes, VU meters.
 Playback is done by libxmp (Knulli ships libxmp.so.4, the library SDL_mixer
 uses), loaded with ctypes. libxmp also hands over the pattern data, the row
 being played and each channel's sample, volume and position, which is what the
-display is drawn from. Audio is rendered one tick at a time and streamed to
-pygame's mixer; every tick is timestamped, so the screen shows the row you hear.
+display is drawn from. Audio is rendered one tick at a time by a thread of its
+own and queued on an SDL audio device (SdlOut), so a slow frame can't make the
+sound stutter; every tick is timestamped, so the screen shows the row you hear.
 
 Modules come from the sample songs next to this file, from downloads, and from
 /userdata/music. Modland (ftp.modland.com, a free public module archive) can
@@ -422,11 +423,189 @@ def fmt_size(n):
 
 
 # =================================================================== audio ==
+class SdlAudioSpec(ctypes.Structure):
+    _fields_ = [("freq", c_int), ("format", ctypes.c_uint16), ("channels", c_ubyte),
+                ("silence", c_ubyte), ("samples", ctypes.c_uint16), ("padding", ctypes.c_uint16),
+                ("size", ctypes.c_uint32), ("callback", ctypes.c_void_p),
+                ("userdata", ctypes.c_void_p)]
+
+
+SDL_INIT_AUDIO = 0x10
+AUDIO_S16SYS = 0x8010 if sys.byteorder == "little" else 0x9010
+
+
+def find_sdl():
+    """The SDL2 library pygame runs on, or None. Knulli's pygame uses
+    /usr/lib/libSDL2-2.0.so.0; pip wheels carry their own copy."""
+    pg = os.path.dirname(pygame.__file__)
+    candidates = [os.environ.get("POCKETTRACKER_LIBSDL")]
+    for d in (os.path.join(pg, ".dylibs"), os.path.join(os.path.dirname(pg), "pygame.libs")):
+        if os.path.isdir(d):
+            candidates += sorted(os.path.join(d, n) for n in os.listdir(d)
+                                 if n.startswith("libSDL2-2"))
+    candidates += ["libSDL2-2.0.so.0", "libSDL2.so", "libSDL2-2.0.0.dylib",
+                   ctypes.util.find_library("SDL2")]
+    for name in candidates:
+        if not name:
+            continue
+        try:
+            lib = ctypes.CDLL(name)
+            lib.SDL_QueueAudio  # noqa: B018 - is it really SDL2?
+        except (OSError, AttributeError):
+            continue
+        u32, spec = ctypes.c_uint32, ctypes.POINTER(SdlAudioSpec)
+        sig = {
+            "SDL_InitSubSystem": (c_int, [u32]),
+            "SDL_QuitSubSystem": (None, [u32]),
+            "SDL_GetError": (ctypes.c_char_p, []),
+            "SDL_OpenAudioDevice": (u32, [ctypes.c_char_p, c_int, spec, spec, c_int]),
+            "SDL_CloseAudioDevice": (None, [u32]),
+            "SDL_PauseAudioDevice": (None, [u32, c_int]),
+            "SDL_QueueAudio": (c_int, [u32, ctypes.c_char_p, u32]),
+            "SDL_GetQueuedAudioSize": (u32, [u32]),
+            "SDL_ClearQueuedAudio": (None, [u32]),
+        }
+        for fn_name, (res, args) in sig.items():
+            fn = getattr(lib, fn_name)
+            fn.restype = res
+            fn.argtypes = args
+        return lib
+    return None
+
+
+class SdlOut:
+    """Plays rendered audio through an SDL audio device of its own, fed with
+    SDL_QueueAudio, and knows which output frame is being heard right now.
+
+    SDL's audio thread only reads that queue and never waits for Python. A
+    feeder thread keeps LEAD seconds in it, so the speaker doesn't depend on
+    the screen: drawing a new pattern can take 100 ms on the H700."""
+    CHUNK = 1024                        # frames rendered at a time
+    LEAD = 0.2                          # seconds of audio kept queued
+    POLL = 0.01                         # how often the feeder thread looks
+    feeds_itself = True                 # Player.update leaves it to the thread
+
+    def __init__(self, rate=44100, channels=2):
+        self.sdl = find_sdl()
+        if not self.sdl:
+            raise RuntimeError("SDL2 library not found")
+        if self.sdl.SDL_InitSubSystem(SDL_INIT_AUDIO) != 0:
+            raise RuntimeError(_cstr(self.sdl.SDL_GetError() or b""))
+        want = SdlAudioSpec(freq=rate, format=AUDIO_S16SYS, channels=channels, samples=1024)
+        have = SdlAudioSpec()
+        self.dev = self.sdl.SDL_OpenAudioDevice(None, 0, ctypes.byref(want), ctypes.byref(have), 0)
+        if not self.dev:
+            err = _cstr(self.sdl.SDL_GetError() or b"")
+            self.sdl.SDL_QuitSubSystem(SDL_INIT_AUDIO)
+            raise RuntimeError(err or "can't open an audio device")
+        self.rate, self.channels = rate, channels
+        self.bpf = 2 * channels
+        self.latency = have.samples or 1024     # frames in the device buffer, past the queue
+        self.end_frame = 0              # end of what's queued, in the Player's frame numbers
+        self.floor = 0                  # where the audio queued since the last flush starts
+        self.fed = False                # anything queued since the last flush?
+        self.left = 0                   # frames in SDL's queue at the last look
+        self.t_left = time.perf_counter()   # when SDL last took some
+        self.paused = False
+        self.pause_frame = 0.0
+        self.underruns = 0
+        self.dry = False
+        self.thread = None
+        self.quit = threading.Event()
+        self.sdl.SDL_PauseAudioDevice(self.dev, 0)
+
+    def start(self, player):
+        """Feed `player`'s audio from a background thread until close()."""
+        def run():
+            while not self.quit.wait(self.POLL):
+                with player.lock:
+                    if player.module is not None and not player.paused:
+                        self.update(player)
+        self.quit.clear()
+        self.thread = threading.Thread(target=run, name="pockettracker-audio", daemon=True)
+        self.thread.start()
+
+    def close(self):
+        self.quit.set()
+        if self.thread is not None:
+            self.thread.join(1.0)
+            self.thread = None
+        if self.dev:
+            self.sdl.SDL_CloseAudioDevice(self.dev)
+            self.sdl.SDL_QuitSubSystem(SDL_INIT_AUDIO)
+            self.dev = 0
+
+    def _look(self):
+        left = self.sdl.SDL_GetQueuedAudioSize(self.dev) // self.bpf
+        if left != self.left:
+            self.left = left
+            self.t_left = time.perf_counter()
+
+    def flush(self):
+        if self.dev:
+            self.sdl.SDL_ClearQueuedAudio(self.dev)
+        self.left = 0
+        self.fed = False
+
+    def set_paused(self, on):
+        if on == self.paused or not self.dev:
+            return
+        if on:
+            self.pause_frame = self.played_frame()
+            self.sdl.SDL_PauseAudioDevice(self.dev, 1)
+        else:
+            self._look()            # carry on from the frame that was showing
+            base = self.end_frame - self.left - self.latency
+            self.t_left = time.perf_counter() - max(0.0, self.pause_frame - base) / self.rate
+            self.sdl.SDL_PauseAudioDevice(self.dev, 0)
+        self.paused = on
+
+    def update(self, player):
+        if self.paused or not self.dev:
+            return
+        self._look()
+        if self.fed and self.left == 0 and not player.done and not self.dry:
+            self.underruns += 1                         # the queue ran dry
+            self.dry = True
+        target = int(self.LEAD * self.rate)
+        while self.left < target:
+            chunk = player.take(self.CHUNK)
+            if not chunk:
+                break
+            start, data, n = chunk
+            if not self.fed:
+                self.floor, self.fed = start, True
+            self.sdl.SDL_QueueAudio(self.dev, data, len(data))
+            self.end_frame = start + n
+            self.left += n
+            self.dry = False
+
+    def played_frame(self):
+        if self.paused:
+            return self.pause_frame
+        if not self.fed or not self.dev:
+            return self.end_frame
+        self._look()
+        # SDL moves `latency` frames at a time into the device buffer, which then
+        # plays: so the heard frame is just behind the queue, plus the time since.
+        since = min(self.latency, (time.perf_counter() - self.t_left) * self.rate)
+        f = self.end_frame - self.left - self.latency + since
+        return max(self.floor, min(f, self.end_frame))
+
+    def idle(self):
+        return self.played_frame() >= self.end_frame
+
+
 class MixerOut:
-    """Streams rendered audio through one pygame mixer channel: one chunk
-    playing, one queued. Knows which output frame is being heard right now.
-    A chunk is ~93 ms, so a slow frame doesn't starve the speaker."""
+    """The fallback when SdlOut can't open a device: streams rendered audio
+    through one pygame mixer channel, one chunk playing, one queued, fed from
+    the main loop. Knows which output frame is being heard right now.
+
+    It can skip audio: at the end of a chunk SDL's audio thread needs the GIL
+    to start the queued one, and while it waits get_busy() says the channel
+    is idle, so update() plays a new chunk over the one that was starting."""
     CHUNK = 4096
+    feeds_itself = False
 
     def __init__(self):
         rate, size, channels = pygame.mixer.get_init()
@@ -443,6 +622,12 @@ class MixerOut:
         self.paused = False
         self.pause_t = 0.0
         self.underruns = 0
+
+    def start(self, player):
+        pass
+
+    def close(self):
+        pass
 
     def flush(self):
         self.ch.stop()
@@ -510,6 +695,8 @@ class MixerOut:
 class NullOut:
     """No sound: a clock that runs in real time (or is moved by advance())."""
     CHUNK = 1024
+    feeds_itself = False
+    underruns = 0
 
     def __init__(self, rate=44100, channels=2, realtime=True):
         self.rate, self.channels = rate, channels
@@ -519,6 +706,12 @@ class NullOut:
         self.paused = False
         self.last = None
         self.done = False
+
+    def start(self, player):
+        pass
+
+    def close(self):
+        pass
 
     def flush(self):
         self.last = None
@@ -568,11 +761,15 @@ class Snapshot:
 
 class Player:
     """One libxmp context, rendering a tick at a time for an output (MixerOut
-    or NullOut), with a timeline of what each tick was playing."""
+    or NullOut), with a timeline of what each tick was playing.
+
+    MixerOut renders from its own thread, so everything that touches the
+    context or the timeline holds `lock`."""
 
     def __init__(self, lib, out):
         self.lib = lib
         self.out = out
+        self.lock = threading.RLock()
         self.ctx = lib.xmp_create_context() if lib else None
         self.fi = XmpFrameInfo()
         self.ci_offset = XmpFrameInfo.channel_info.offset
@@ -593,45 +790,49 @@ class Player:
 
     def load(self, path):
         """Load and start a module. Raises RuntimeError with a readable reason."""
-        if not self.lib:
-            raise RuntimeError("libxmp is missing, so nothing can play")
-        self.stop()
-        err = self.lib.xmp_load_module(self.ctx, os.fsencode(path))
-        if err != 0:
-            raise RuntimeError(XMP_ERRORS.get(-err, f"libxmp error {err}"))
-        flags = XMP_FORMAT_MONO if self.out.channels == 1 else 0
-        err = self.lib.xmp_start_player(self.ctx, self.out.rate, flags)
-        if err != 0:
-            self.lib.xmp_release_module(self.ctx)
-            raise RuntimeError(XMP_ERRORS.get(-err, f"libxmp error {err}"))
-        self.module = Module(self.lib, self.ctx, path)
-        self.frame_out = 0
-        self._reset()
-        self.out.flush()
-        self.out.end_frame = 0
-        if isinstance(self.out, NullOut):
-            self.out.frame = 0.0
-        self.muted = set()
-        for c in range(self.module.chn):            # mutes live in the context
-            self.lib.xmp_channel_mute(self.ctx, c, 0)
-        self.paused = False
-        self.out.set_paused(False)
-        self.bytes_per_frame = 2 * self.out.channels
-        return self.module
+        with self.lock:
+            if not self.lib:
+                raise RuntimeError("libxmp is missing, so nothing can play")
+            self.stop()
+            err = self.lib.xmp_load_module(self.ctx, os.fsencode(path))
+            if err != 0:
+                raise RuntimeError(XMP_ERRORS.get(-err, f"libxmp error {err}"))
+            flags = XMP_FORMAT_MONO if self.out.channels == 1 else 0
+            err = self.lib.xmp_start_player(self.ctx, self.out.rate, flags)
+            if err != 0:
+                self.lib.xmp_release_module(self.ctx)
+                raise RuntimeError(XMP_ERRORS.get(-err, f"libxmp error {err}"))
+            self.module = Module(self.lib, self.ctx, path)
+            self.frame_out = 0
+            self._reset()
+            self.out.flush()
+            self.out.end_frame = 0
+            if isinstance(self.out, NullOut):
+                self.out.frame = 0.0
+            self.muted = set()
+            for c in range(self.module.chn):            # mutes live in the context
+                self.lib.xmp_channel_mute(self.ctx, c, 0)
+            self.paused = False
+            self.out.set_paused(False)
+            self.bytes_per_frame = 2 * self.out.channels
+            return self.module
 
     def stop(self):
-        if self.module is not None:
-            self.out.flush()
-            self.lib.xmp_end_player(self.ctx)
-            self.lib.xmp_release_module(self.ctx)
-            self.module = None
-        self._reset()
+        with self.lock:
+            if self.module is not None:
+                self.out.flush()
+                self.lib.xmp_end_player(self.ctx)
+                self.lib.xmp_release_module(self.ctx)
+                self.module = None
+            self._reset()
 
     def close(self):
-        self.stop()
-        if self.ctx:
-            self.lib.xmp_free_context(self.ctx)
-            self.ctx = None
+        self.out.close()                # before taking the lock the feeder waits on
+        with self.lock:
+            self.stop()
+            if self.ctx:
+                self.lib.xmp_free_context(self.ctx)
+                self.ctx = None
 
     # ---- rendering
     def _render_tick(self):
@@ -699,65 +900,72 @@ class Player:
             del self.snaps[:i]
 
     def update(self):
-        if self.module is not None and not self.paused:
-            self.out.update(self)
+        with self.lock:
+            if self.module is not None and not self.paused and not self.out.feeds_itself:
+                self.out.update(self)
 
     def current(self):
         """The Snapshot of the tick being heard, or None before the first one."""
-        if not self.snaps:
-            return None
-        f = self.out.played_frame()
-        i = bisect.bisect_right(self.starts, f) - 1
-        return self.snaps[max(0, i)]
+        with self.lock:
+            if not self.snaps:
+                return None
+            f = self.out.played_frame()
+            i = bisect.bisect_right(self.starts, f) - 1
+            return self.snaps[max(0, i)]
 
     def finished(self):
-        return (self.module is not None and self.done and not self.pending
-                and self.out.idle())
+        with self.lock:
+            return (self.module is not None and self.done and not self.pending
+                    and self.out.idle())
 
     # ---- control
     def set_paused(self, on):
-        if self.module is None:
-            return
-        self.paused = on
-        self.out.set_paused(on)
+        with self.lock:
+            if self.module is None:
+                return
+            self.paused = on
+            self.out.set_paused(on)
 
     def seek(self, pos):
         """Jump to order position `pos`, dropping the audio already queued."""
-        if self.module is None or not 0 <= pos < len(self.module.orders):
-            return False
-        self.out.flush()
-        self.lib.xmp_set_position(self.ctx, pos)
-        heard = int(self.out.played_frame())
-        self.frame_out = max(heard, 0)
-        self.pending = bytearray()
-        self.starts, self.snaps = [], []
-        self.done = False
-        self.prev_pos = {}
-        if isinstance(self.out, NullOut):
-            self.out.end_frame = self.frame_out
-            self.out.frame = float(self.frame_out)
-        else:
-            self.out.end_frame = self.frame_out
-        return True
+        with self.lock:
+            if self.module is None or not 0 <= pos < len(self.module.orders):
+                return False
+            self.out.flush()
+            self.lib.xmp_set_position(self.ctx, pos)
+            heard = int(self.out.played_frame())
+            self.frame_out = max(heard, 0)
+            self.pending = bytearray()
+            self.starts, self.snaps = [], []
+            self.done = False
+            self.prev_pos = {}
+            if isinstance(self.out, NullOut):
+                self.out.end_frame = self.frame_out
+                self.out.frame = float(self.frame_out)
+            else:
+                self.out.end_frame = self.frame_out
+            return True
 
     def toggle_mute(self, ch):
-        if self.module is None:
-            return
-        on = ch not in self.muted
-        self.muted.symmetric_difference_update({ch})
-        self.lib.xmp_channel_mute(self.ctx, ch, 1 if on else 0)
+        with self.lock:
+            if self.module is None:
+                return
+            on = ch not in self.muted
+            self.muted.symmetric_difference_update({ch})
+            self.lib.xmp_channel_mute(self.ctx, ch, 1 if on else 0)
 
     def solo(self, ch):
-        if self.module is None:
-            return
-        n = self.module.chn
-        if self.muted == set(range(n)) - {ch}:
-            targets = set()                      # solo again: everyone back
-        else:
-            targets = set(range(n)) - {ch}
-        for c in range(n):
-            self.lib.xmp_channel_mute(self.ctx, c, 1 if c in targets else 0)
-        self.muted = targets
+        with self.lock:
+            if self.module is None:
+                return
+            n = self.module.chn
+            if self.muted == set(range(n)) - {ch}:
+                targets = set()                      # solo again: everyone back
+            else:
+                targets = set(range(n)) - {ch}
+            for c in range(n):
+                self.lib.xmp_channel_mute(self.ctx, c, 1 if c in targets else 0)
+            self.muted = targets
 
 
 # ================================================================== library ==
@@ -1180,14 +1388,10 @@ class App:
         self.http = Http(offline=offline)
         self.index = ModlandIndex(os.path.join(self.cache, "modland_index.txt"))
         self.lib = find_libxmp()
-        out = None
-        if audio and not headless and pygame.mixer.get_init():
-            try:
-                out = MixerOut()
-            except (RuntimeError, pygame.error) as e:
-                self.log(f"no mixer output: {e}")
+        out = self.open_audio() if audio and not headless else None
         self.out = out or NullOut(realtime=not headless)
         self.player = Player(self.lib, self.out)
+        self.out.start(self.player)
         self.input = Input()
         self.events = queue.Queue()
         self.fonts = {}
@@ -1198,6 +1402,7 @@ class App:
         self.orders_key = self.orders_surf = None
         self.inst_key = self.inst_surf = None
         self.pat_cache = {}
+        self.pat_jobs = {}              # patterns half rendered: key -> [surface, next row]
         self.vu_bars = []
         self.running = True
         self.toast = None
@@ -1239,6 +1444,21 @@ class App:
         self.rescan()
         if not self.lib:
             self.log("libxmp not found: install it (Knulli has /usr/lib/libxmp.so.4)")
+
+    def open_audio(self):
+        """SdlOut, else pygame's mixer, else None."""
+        if pygame.mixer.get_init():
+            pygame.mixer.quit()                 # SdlOut opens a device of its own
+        try:
+            return SdlOut()
+        except RuntimeError as e:
+            self.log(f"no SDL audio queue ({e}), using pygame's mixer")
+        try:
+            pygame.mixer.init(44100, -16, 2, 1024)
+            return MixerOut()
+        except (RuntimeError, pygame.error) as e:
+            self.log(f"no mixer output: {e}")
+        return None
 
     # ---- housekeeping
     def log(self, msg):
@@ -1415,6 +1635,7 @@ class App:
                 break
             if seconds and time.time() - started >= seconds:
                 break
+        self.log_dropouts()
         self.save_settings()
         return n
 
@@ -1460,7 +1681,15 @@ class App:
                     self.say("Nothing found")
 
     # ---- playback control
+    def log_dropouts(self):
+        """Note in the log how often the speaker ran dry during the last song."""
+        n = self.out.underruns
+        if n:
+            self.out.underruns = 0
+            self.log(f"{n} audio dropout{'s' if n != 1 else ''} in {self.now_title or 'a song'}")
+
     def play_file(self, path):
+        self.log_dropouts()
         try:
             mod = self.player.load(path)
         except RuntimeError as e:
@@ -1474,6 +1703,7 @@ class App:
         self.last_inst = self.inst_top = 0
         self.bg_key = self.orders_key = self.inst_key = None
         self.pat_cache = {}
+        self.pat_jobs = {}
         self.cells = {}
         if self.state != "player":
             self.back_to = self.state
@@ -2212,6 +2442,7 @@ class App:
     # once into its own surface and scrolled, and only the moving parts
     # (values, scopes, meters, cursor) drawn every frame.
     PAT_TOP = 190
+    PREFETCH_SECS = 0.003
     ROW_H = 12
     HEAD_H = 18
 
@@ -2409,40 +2640,45 @@ class App:
             self.orders_surf = surf
         self.screen.blit(self.orders_surf, (area.x + 56, area.y + 2))
 
-    def pattern_surface(self, mod, pat, dim, geo):
-        """One whole pattern rendered for the current channel layout (cached)."""
-        key = (id(mod), pat, dim, geo["chans"], geo["fields"])
+    def pattern_surface(self, mod, pat, geo, deadline=None):
+        """One whole pattern rendered for the current channel layout (cached).
+
+        With a `deadline` (a perf_counter time) it renders rows until then and
+        returns None if the pattern isn't finished yet; the next call carries on.
+        Rendering a pattern in one go can take 100 ms on the H700."""
+        key = (id(mod), pat, geo["chans"], geo["fields"])
         surf = self.pat_cache.get(key)
         if surf is not None:
             return surf
-        if dim:                                         # a darkened copy, cheap
-            surf = self.pattern_surface(mod, pat, False, geo).copy()
-            surf.fill((92, 92, 104), special_flags=pygame.BLEND_RGB_MULT)
-            self._cache_pattern(key, surf)
-            return surf
         rows = mod.rows(pat)
-        rh, cw, cell_w, rn_w = self.ROW_H, geo["cw"], geo["cell_w"], geo["rn_w"]
-        surf = pygame.Surface((geo["total_w"], max(1, rows * rh)))
-        surf.fill(C_PAT_BG)
-        rn_col = C_DIM
-        for r in range(rows):
+        total_w, rh, cw, cell_w, rn_w = (geo["total_w"], self.ROW_H, geo["cw"], geo["cell_w"],
+                                         geo["rn_w"])
+        job = self.pat_jobs.get(key)
+        if job is None:
+            if len(self.pat_jobs) >= 4:
+                self.pat_jobs.clear()
+            job = self.pat_jobs[key] = [pygame.Surface((total_w, max(1, rows * rh))), 0]
+        surf, first = job
+        for r in range(first, rows):                    # at least a row per call
+            if r > first and deadline is not None and time.perf_counter() > deadline:
+                job[1] = r
+                return None
             y = r * rh
-            if r % 16 == 0:
-                surf.fill(C_PAT_BAR, (0, y, geo["total_w"], rh))
-            elif r % 4 == 0:
-                surf.fill(C_PAT_BEAT, (0, y, geo["total_w"], rh))
-            surf.blit(self.text(f"{r:02X}", 11, rn_col, True), (2, y))
+            bg = C_PAT_BAR if r % 16 == 0 else C_PAT_BEAT if r % 4 == 0 else C_PAT_BG
+            surf.fill(bg, (0, y, total_w, rh))
+            surf.blit(self.text(f"{r:02X}", 11, C_DIM, True), (2, y))
             for j, c in enumerate(geo["chans"]):
                 surf.blit(self.cell(mod.event(pat, r, c), geo["fields"], False, cw),
                           (rn_w + j * cell_w, y))
         for j in range(len(geo["chans"]) + 1):         # column separators
             x = rn_w + j * cell_w - 2
             pygame.draw.line(surf, C_LO, (x, 0), (x, surf.get_height()))
+        del self.pat_jobs[key]
         self._cache_pattern(key, surf)
         return surf
 
     def _cache_pattern(self, key, surf):
-        if len(self.pat_cache) >= 8:
+        if len(self.pat_cache) >= 6:
             self.pat_cache.pop(next(iter(self.pat_cache)))
         self.pat_cache[key] = surf
 
@@ -2454,22 +2690,33 @@ class App:
         cur_row = snap.row if snap else 0
         clip = self.screen.get_clip()
         self.screen.set_clip(body)
+
+        def dimmed(pat, y):
+            """The pattern before or after the current one, darkened where it shows."""
+            self.screen.blit(self.pattern_surface(mod, pat, geo), (body.x, y))
+            self.screen.fill((92, 92, 104), (body.x, y, geo["total_w"], mod.rows(pat) * rh),
+                             special_flags=pygame.BLEND_RGB_MULT)
+
         y_cur = body.y + (mid - cur_row) * rh
-        self.screen.blit(self.pattern_surface(mod, cur_pat, False, geo), (body.x, y_cur))
+        self.screen.blit(self.pattern_surface(mod, cur_pat, geo), (body.x, y_cur))
         if y_cur > body.y and pos > 0:
             prev = mod.orders[pos - 1]
             if mod.rows(prev):
-                self.screen.blit(self.pattern_surface(mod, prev, True, geo),
-                                 (body.x, y_cur - mod.rows(prev) * rh))
+                dimmed(prev, y_cur - mod.rows(prev) * rh)
         y_next = y_cur + mod.rows(cur_pat) * rh
         if y_next < body.bottom and pos + 1 < len(mod.orders):
             nxt = mod.orders[pos + 1]
             if mod.rows(nxt):
-                self.screen.blit(self.pattern_surface(mod, nxt, True, geo), (body.x, y_next))
+                dimmed(nxt, y_next)
         # the cursor row: brighten what is under it towards blue
         self.screen.fill((42, 62, 138), (body.x, body.y + mid * rh, body.w, rh),
                          special_flags=pygame.BLEND_RGB_ADD)
         self.screen.set_clip(clip)
+        # Get the next pattern ready a few rows per frame, so it doesn't all
+        # render in the frame it scrolls into view.
+        if pos + 1 < len(mod.orders) and mod.rows(mod.orders[pos + 1]):
+            self.pattern_surface(mod, mod.orders[pos + 1], geo,
+                                 time.perf_counter() + self.PREFETCH_SECS)
 
     def cell(self, ev, fields, dim, cw):
         key = (ev, fields, dim)
@@ -2548,7 +2795,6 @@ def main(argv):
         pygame.font.init()
         screen = pygame.Surface((W, H))
     else:
-        pygame.mixer.pre_init(44100, -16, 2, 1024)
         pygame.init()
         pygame.display.set_caption("Pocket Tracker")
         if "--windowed" in argv:
