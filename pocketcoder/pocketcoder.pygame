@@ -189,6 +189,19 @@ def scale_col(col, f):
     return tuple(clamp(int(c * f), 0, 255) for c in col)
 
 
+def fit_len(font, text, width):
+    """The longest n for which text[:n] fits `width` pixels. A binary search:
+    measuring one character less at a time takes minutes on a long text."""
+    lo, hi = 0, min(len(text), max(0, int(width)))    # no glyph is under 1 px wide
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if font.size(text[:mid])[0] <= width:
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo
+
+
 def wrap(font, text, width):
     """Lines of text that fit `width` pixels; long words are split."""
     out = []
@@ -204,9 +217,7 @@ def wrap(font, text, width):
                 out.append(line)
                 line = ""
             while font.size(word)[0] > width and len(word) > 1:
-                n = len(word)
-                while n > 1 and font.size(word[:n])[0] > width:
-                    n -= 1
+                n = max(1, fit_len(font, word, width))
                 out.append(word[:n])
                 word = word[n:]
             line = word
@@ -239,11 +250,9 @@ def wrap_spans(font, text, width):
 
 def ellipsize(font, text, width):
     text = str(text)
-    if font.size(text)[0] <= width:
+    if len(text) <= width and font.size(text)[0] <= width:
         return text
-    while text and font.size(text + "...")[0] > width:
-        text = text[:-1]
-    return text + "..."
+    return text[:fit_len(font, text, width - font.size("...")[0])] + "..."
 
 
 def clip_output(text, limit=OUTPUT_LIMIT):

@@ -165,6 +165,37 @@ def run_agent(agent, text, answers=("yes",), timeout=10):
 
 
 # ---------------------------------------------------------------- tests -----
+class TextFitTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        pygame.font.init()
+        cls.font = pygame.font.Font(None, 17)
+
+    def test_ellipsize(self):
+        f = self.font
+        self.assertEqual(pc.ellipsize(f, "short", 200), "short")
+        text = "a fairly long sentence that cannot fit " * 5
+        out = pc.ellipsize(f, text, 200)
+        self.assertTrue(out.endswith("..."))
+        self.assertLessEqual(f.size(out)[0], 200)
+        n = len(out) - 3
+        self.assertTrue(text.startswith(out[:-3]))
+        self.assertGreater(f.size(text[:n + 1] + "...")[0], 200)   # no more would fit
+
+    def test_wrap_splits_long_words(self):
+        lines = pc.wrap(self.font, "x" * 300, 100)
+        self.assertEqual("".join(lines), "x" * 300)
+        self.assertTrue(all(self.font.size(line)[0] <= 100 for line in lines))
+
+    def test_long_text_is_fast(self):
+        # A saved chat with long thinking blocks once took minutes to show.
+        text = "word " * 20000
+        start = time.monotonic()
+        pc.ellipsize(self.font, text, 600)
+        pc.wrap(self.font, "y" * 20000, 600)
+        self.assertLess(time.monotonic() - start, 2)
+
+
 class StreamTests(unittest.TestCase):
     def build(self, blocks, stop="end_turn"):
         b = pc.MessageBuilder()
