@@ -1946,6 +1946,24 @@ def libretro_boxart_urls(system, archive_name):
             for repo in LIBRETRO_REPOS.get(system, []) for n in names]
 
 
+def libretro_link(url, data):
+    """Where a symlinked box art points, or None.
+
+    One in ten libretro covers is a git symlink to another region's file, and
+    raw.githubusercontent.com serves a symlink as its target's file name
+    ("A Sangre Fria (Spain) (Disc 1).png") instead of the picture.
+    """
+    if not data or len(data) > 512 or image_ext(data):
+        return None
+    try:
+        target = data.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        return None
+    if not target.lower().endswith(".png") or "\n" in target or target.startswith("/"):
+        return None
+    return urllib.parse.urljoin(url, urllib.parse.quote(target))
+
+
 def archive_kind(path):
     try:
         with open(path, "rb") as f:
@@ -3186,6 +3204,9 @@ class App:
         for url in urls:
             try:
                 data = self.http.get_bytes(url, timeout=15)
+                link = libretro_link(url, data)
+                if link:
+                    data = self.http.get_bytes(link, timeout=15)
             except Exception as e:
                 self.log(f"box art {url}: {e}")
                 continue

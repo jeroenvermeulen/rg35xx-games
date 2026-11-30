@@ -754,6 +754,17 @@ class TitleTests(unittest.TestCase):
         self.assertEqual(rs.libretro_boxart_urls("mame", "005.zip"), [])
         self.assertEqual(rs.libretro_boxart_urls("snes", ""), [])
 
+    def test_libretro_link(self):
+        url = ("https://raw.githubusercontent.com/libretro-thumbnails/Sony_-_PlayStation/"
+               "master/Named_Boxarts/A%20Sangre%20Fria%20%28Europe%29.png")
+        self.assertEqual(rs.libretro_link(url, b"A Sangre Fria (Spain) (Disc 1).png"),
+                         "https://raw.githubusercontent.com/libretro-thumbnails/"
+                         "Sony_-_PlayStation/master/Named_Boxarts/"
+                         "A%20Sangre%20Fria%20%28Spain%29%20%28Disc%201%29.png")
+        self.assertIsNone(rs.libretro_link(url, b"\x89PNG\r\n\x1a\n" + b"x" * 40))
+        self.assertIsNone(rs.libretro_link(url, b"404: Not Found"))
+        self.assertIsNone(rs.libretro_link(url, b""))
+
     def test_libretro_repos_match_fetch_images(self):
         """Same repositories as tools/fetch_images.py, minus the arcade sets."""
         import ast
@@ -1672,6 +1683,21 @@ class InstallWorkerTests(unittest.TestCase):
         with open(os.path.join(self.tmp.name, "snes", job["result"]["image"]), "rb") as f:
             self.assertEqual(f.read(), b"\x89PNG libretro")
         self.assertEqual(len(self.app.http.asked), 1)      # the store was not needed
+
+    def test_symlinked_libretro_box_art_is_followed(self):
+        class Covers(FakeDownloads):
+            def get_bytes(self, url, timeout=None):
+                if url.endswith("/Super%20Mario%20World%20%28USA%29.png"):
+                    return b"Super Mario World (Europe).png"     # a git symlink
+                if url.endswith("/Super%20Mario%20World%20%28Europe%29.png"):
+                    return b"\x89PNG europe"
+                return b"\xff\xd8\xff store"
+
+        self.app.http = Covers()
+        job = self.run_install()
+        self.assertEqual(job["state"], "done", job.get("error"))
+        with open(os.path.join(self.tmp.name, "snes", job["result"]["image"]), "rb") as f:
+            self.assertEqual(f.read(), b"\x89PNG europe")
 
     def test_store_cover_when_libretro_has_none(self):
         class Covers(FakeDownloads):
