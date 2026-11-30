@@ -22,6 +22,23 @@ source .venv/bin/activate       # then the python3 commands below use it
 python3 -m unittest discover -s tests -v
 ```
 
+## Installing everything onto an SD card
+
+Each app's `deploy.sh` installs it over SSH (or adb). To set up a card without the handheld, for example a freshly flashed one, put the card in the computer. Knulli's data partition mounts as **SHARE** (exFAT) and holds what the device sees as `/userdata`. Then:
+
+```sh
+.venv/bin/python tools/install_to_sd.py                     # card at /Volumes/SHARE
+.venv/bin/python tools/install_to_sd.py --install-key       # ...and $ANTHROPIC_API_KEY for Pocket Coder
+.venv/bin/python tools/install_to_sd.py --only neonbricks,amber
+diskutil eject /Volumes/SHARE
+```
+
+It does what the deploy scripts do: it copies each app to `roms/pygame/<name>` (ROM Shelf and Pocket Coder to `roms/tools/<name>`, with their `.sh` launchers), renders `cover.png` with the computer's pygame, and adds the menu entries to the `gamelist.xml` files, backing each one up as `gamelist.xml.before-<name>` first. Retrotrivia ships with Knulli, so it's only copied when the card lacks it. Running the script again only renders the covers again: it doesn't add menu entries twice or copy unchanged files.
+
+- **Files changed on the device.** A file on the card that differs from the repo copy (Pocket Coder may have changed it) is moved to `system/backups/sd-install-<time>/` before it's replaced, and the script names it. Copy such changes into the repo first (see `AGENTS.md`).
+- **macOS `._` files.** macOS writes `._name` metadata files next to files on exFAT, and EmulationStation would list `._game.pygame` as a game. The script deletes them in `roms/pygame` and `roms/tools`. If you copy anything onto the card with Finder, run it again (or `dot_clean -m /Volumes/SHARE/roms`) before ejecting.
+- Pocket Tracker's cover is rendered from the repo folder, where it finds the libxmp that `setup_venv.sh` builds. Without it, the cover shows the "libxmp is missing" screen.
+
 ## Neon Bricks
 
 A neon brick-breaker written in Python with pygame. It installs as a game of Knulli's **Pygame** system, which already includes pygame, so there's nothing to compile.
@@ -249,11 +266,20 @@ The script checks that the device can reach `api.anthropic.com` over verified HT
 | menu: new chat, effort, auto-approve | Menu or Select (Menu also on the keyboard screen) | Backspace |
 | quit | Select + Start | Backspace + Enter |
 
-On the keyboard screen, A types the highlighted key, B deletes, X adds a space and Y switches capitals. As you type a word, the bar above the keys suggests up to three ways to finish it, the best guess in the middle as on a phone. Between words (after a space, a comma or a full stop, and at the start of the message) it guesses the next word instead, capitalized at the start of a sentence. Y (Tab on a desktop keyboard) takes the middle one and adds a space, or press up from the number row and pick any of them with A. A full stop or comma right after that space replaces it. Since the bar is rarely empty, Y switches capitals only when it is; the SHIFT key on the keyboard always does, and a guessed word taken with SHIFT on gets a capital. Suggestions come from a built-in word list, the words and word pairs in the chat (game names, things Claude mentioned) and what you've sent before, which Pocket Coder keeps in `words.json` in its config folder so it carries over to new chats. Words one typo away fill empty slots, but only when what you typed isn't a word itself. Local next-word guesses look at the two words before the cursor.
+On the keyboard screen, A types the highlighted key, B deletes (hold it and, after a second, it deletes whole words), X adds a space and Y takes the best suggestion. Left and right wrap around a row, so `q` to `p` is one press. The keyboard is meant to feel like a phone's:
 
-When the cursor rests between words for a moment, Pocket Coder also asks Claude Haiku 5.5 for the next word, sending the draft and the last few thousand characters of the chat. Its three guesses replace the local ones when they arrive (usually after about a second), so they follow the whole sentence and the conversation. These requests cost little (Haiku is $0.10 / $0.50 per million tokens; roughly a third of a cent per message) and are added to the cost in the top bar. **Claude word guesses** in the menu turns them off, and the setting is kept in `settings.json`.
+- **The suggestion bar** above the keys has three slots, the best in the middle. Y (Tab on a desktop keyboard) takes the middle one and adds a space. To pick another, press up from the number row and pick it with A. While you type a word, the bar offers ways to finish it, ranked by how common the word is, how often you sent it, the chat, and how well it follows the words before it. Between words (after a space, a comma or a full stop, and at the start) it guesses the next word.
+- **Phrases.** Pocket Coder remembers the messages you send. When the last words you typed match something you sent before, the right-hand slot (in blue) offers the next few words of that sentence, ending with its full stop if the sentence ended there. Taking it inserts them all. Those sentences also make the next-word guesses follow what you wrote. Two very common words like "of the" don't start a phrase.
+- **Autocorrect.** When the word you typed isn't a word and one likely typo away is, the bar shows `"what you typed" | fix | another word`, with the fix outlined in gold. A space or `.,?!` then puts the fix in. B right after that undoes it, and Pocket Coder treats that word as a word from then on (so does picking `"what you typed"`). Keys next to each other on the keyboard, and a key pressed twice, count as the likeliest typos, because that is how a d-pad misses. `dont` becomes `don't` and `i` becomes `I`. It leaves alone words you have sent twice, words in the chat, words that are the start of a longer word, and anything that looks like code: capitals or digits inside a word, `_`, or a word right after `/`, `.` or `` ` ``. **Autocorrect** in the menu turns it off.
+- **Capitals** come by themselves at the start of the message and after `. ` `! ` `? ` or a new line, like on a phone. SHIFT on the keyboard capitalizes the next letter; pressed twice quickly it locks capitals (the key then says CAPS) until you press it again. When the bar is empty, Y toggles shift.
+- **Punctuation**: two spaces after a word make `. `, and a full stop, comma, `?`, `!`, `:` or `;` typed right after a suggestion's space goes before that space (`level, `).
+- **L1 / R1** step through your last messages, newest first, and then the ready-made prompts.
 
-The big word list is `pocketcoder/words.txt` (English words, most frequent first), which `deploy.sh` copies next to the app; without it only a few hundred built-in words are known. `tools/make_wordlist.py` makes it from [wordfreq](https://github.com/rspeer/wordfreq) (word data CC BY-SA 4.0); its header says how to run it. L2 / R2 move the text cursor left and right (Home / End on a desktop keyboard), so you can fix a typo mid-sentence: typing and deleting happen at the cursor. L1 / R1 pick a ready-made prompt, Start sends, and Select goes back with the draft kept. On the approval card, A allows, B says no (Claude stops and waits for you), and Y allows every edit, or every command, from then on (the menu has the same switches, **Allow all edits** and **Allow all commands**, to turn them off again). Like **Claude word guesses**, they are kept in `settings.json` in the config folder, so they stay as you left them when you quit, come back or start a new chat.
+What you send is kept in `words.json` in the config folder (its words, which word follows which, and the last 200 messages), so it carries over to new chats.
+
+When the cursor rests between words for a moment, Pocket Coder also asks Claude Haiku 5.5 for the next word, sending the draft and the last few thousand characters of the chat. Its guesses go first on the bar when they arrive (usually after about a second), so they follow the whole sentence and the conversation, and they still count as you start typing that word. While the bar is highlighted it doesn't change under you until the draft does. These requests cost little (Haiku is $0.10 / $0.50 per million tokens; roughly a third of a cent per message) and are added to the cost in the top bar. **Claude word guesses** in the menu turns them off. Both switches are kept in `settings.json`.
+
+The big word list is `pocketcoder/words.txt` (English words, most frequent first), which `deploy.sh` copies next to the app; without it only a few hundred built-in words are known. `tools/make_wordlist.py` makes it from [wordfreq](https://github.com/rspeer/wordfreq) (word data CC BY-SA 4.0); its header says how to run it. L2 / R2 move the text cursor left and right (Home / End on a desktop keyboard), so you can fix a typo mid-sentence: typing and deleting happen at the cursor. Start sends, and Select goes back with the draft kept. On the approval card, A allows, B says no (Claude stops and waits for you), and Y allows every edit, or every command, from then on (the menu has the same switches, **Allow all edits** and **Allow all commands**, to turn them off again). Like **Claude word guesses**, they are kept in `settings.json` in the config folder, so they stay as you left them when you quit, come back or start a new chat.
 
 ### What Claude can and can't do
 
