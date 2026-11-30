@@ -31,6 +31,13 @@ Installing a game:
   * EmulationStation is asked to reload its menu when you exit ROM Shelf
     (Y on the home or done screen does that immediately).
 
+Removing a game ("My games" on the home screen): pick a console, then a game,
+and hold A on the confirm screen. Everything that belongs to it goes: the ROM
+and the files it names (a cue's tracks, a playlist's discs), its art, video and
+manual, its gamelist.xml entry, its saves (X keeps them), its per-game settings
+in knulli.conf and its lines in custom collections. Menu entries whose ROM is
+already gone are listed too, so their leftovers can be cleaned up.
+
 Controls                     handheld            keyboard
   move / scroll              D-pad / stick       arrow keys
   select / type              A                   Space / Z
@@ -40,6 +47,8 @@ Controls                     handheld            keyboard
   pick the source            X (home / consoles) C
   switch the source          L1 / R1             Q / E
   refresh menu & exit        Y (home / done)     V
+  remove a game (hold)       A (remove screen)   Space / Z
+  keep / delete the saves    X (remove screen)   C
   page up / down             L1 / R1             Q / E
   search (on-screen keyboard) Start              Enter / Esc
   quit immediately           Select + Start      Backspace + Enter
@@ -53,7 +62,8 @@ Command line:
   --headless            no video/audio output (for testing)
   --screenshot FILE     render a screen to FILE and exit
   --screen NAME         screen for --screenshot: home, keyboard, results,
-                        detail, consoles, sources, install, done, error
+                        detail, consoles, sources, install, done, error,
+                        library, games, remove
   --demo                fill the screens with demo data
   --wait SECONDS        keep loading (images, details) before the screenshot
   --roms DIR            ROM root (default /userdata/roms)
@@ -2895,6 +2905,434 @@ def install_discs(roms, system, archives, name, cover=None, desc="", rating=None
         raise
 
 
+# ---------------------------------------------------------------- my games ---
+# "My games" lists what is in the console folders and removes one game with
+# everything that belongs to it: the ROM and the files it points at (a cue's
+# tracks, a playlist's discs), its box art and video, its menu entry, its saves,
+# its per-game settings in knulli.conf and its lines in custom collections.
+# Everything outside roms/ is found next to it (/userdata/saves, /userdata/system),
+# the way missing_bios() finds /userdata/bios.
+
+# roms/ folders that hold apps rather than games (ROM Shelf itself is in pygame).
+NOT_GAMES = frozenset({
+    "pygame", "ports", "tools", "emulators", "odcommander", "vaixterm", "moonlight",
+    "mpv", "flatpak", "steam", "kodi", "imageviewer", "library", "windows", "music",
+})
+MEDIA_DIRS = frozenset({"images", "videos", "manuals", "media", "downloaded_images",
+                        "downloaded_videos", "downloaded_media"})
+# "<rom stem><suffix>" in a media folder: what scrapers and ROM Shelf name the art.
+MEDIA_SUFFIX_RE = re.compile(
+    r"-(?:image|thumb|thumbnail|marquee|video|manual|fanart|boxart|boxback|titleshot"
+    r"|wheel|mix|bezel|map|cartridge|magazine|screenshot)\.[A-Za-z0-9]{2,4}$", re.I)
+# "<rom stem><suffix>" in saves/<system>: battery saves, memory cards, save states
+# (and their screenshots).
+SAVE_SUFFIX_RE = re.compile(
+    r"(?:_\d+)?\.(?:srm|sav|rtc|eep|sra|fla|mpk|mcr|mcd|nv|nvr|dsv|ldci|hi|bsv"
+    r"|state\d*|state\.auto)(?:\.png|\.bak)?$", re.I)
+# Playlists and disc sheets: the files they name belong to them, and the menu
+# hides those files (so a game with a .cue shows once, not once per track).
+SHEET_EXTS = (".m3u", ".cue", ".gdi", ".ccd", ".mds")
+DISC_EXTS = frozenset({".cue", ".chd", ".iso", ".gdi", ".cdi", ".pbp", ".ccd", ".mds"})
+GAME_ENTRY_RE = re.compile(r"[ \t]*<game\b[^>]*>(.*?)</game>[ \t]*\r?\n?", re.S)
+COLLECTIONS_DIR = os.path.join("system", "configs", "emulationstation", "collections")
+CONF_FILES = ("knulli.conf", "batocera.conf")
+
+
+def _inside(path, folder):
+    return os.path.abspath(path).startswith(os.path.abspath(folder) + os.sep)
+
+
+def _xml_field(body, tag):
+    m = re.search(rf"<{tag}>(.*?)</{tag}>", body, re.S)
+    return htmllib.unescape(m.group(1)).strip() if m else ""
+
+
+def _file_size(path):
+    try:
+        return os.path.getsize(path)
+    except OSError:
+        return 0
+
+
+def sheet_files(path, folder):
+    """The files a playlist or disc sheet names, followed through (an .m3u's
+    .cue files and their tracks), as absolute paths. Only existing files inside
+    `folder` count, so a stray "../" never reaches another console's games."""
+    found, todo, seen = [], [path], {os.path.abspath(path)}
+    while todo:
+        cur = todo.pop(0)
+        ext = file_ext(cur)
+        base = os.path.dirname(cur)
+        stem = os.path.splitext(os.path.basename(cur))[0]
+        refs = []
+        if ext in (".m3u", ".cue", ".gdi"):
+            try:
+                with open(cur, encoding="utf-8", errors="replace") as f:
+                    text = f.read(1 << 18)
+            except OSError:
+                continue
+            for line in text.splitlines():
+                line = line.strip()
+                if ext == ".m3u":
+                    if line and not line.startswith("#"):
+                        refs.append(line)
+                elif ext == ".cue":
+                    m = re.match(r'FILE\s+(?:"([^"]+)"|(\S+))', line, re.I)
+                    if m:
+                        refs.append(m.group(1) or m.group(2))
+                else:                       # "track lba type sector file offset"
+                    m = re.match(r'\d+\s+\d+\s+\d+\s+\d+\s+(?:"([^"]+)"|(\S+))', line)
+                    if m:
+                        refs.append(m.group(1) or m.group(2))
+        elif ext == ".ccd":
+            refs = [stem + ".img", stem + ".sub"]
+        elif ext == ".mds":
+            refs = [stem + ".mdf"]
+        for ref in refs:
+            p = os.path.abspath(os.path.join(base, ref.replace("\\", "/")))
+            if p not in seen and os.path.isfile(p) and _inside(p, folder):
+                seen.add(p)
+                found.append(p)
+                todo.append(p)
+    return found
+
+
+def gamelist_rel(folder, system, value):
+    """A gamelist <path> as a path relative to the console folder ("/"-separated)."""
+    value = value.strip().replace("\\", "/")
+    for prefix in (os.path.abspath(folder), f"{DEFAULT_ROMS}/{system}", f"%ROMPATH%/{system}"):
+        prefix = prefix.replace(os.sep, "/")
+        if value.startswith(prefix + "/"):
+            value = value[len(prefix) + 1:]
+            break
+    return os.path.normpath(value).replace(os.sep, "/")
+
+
+def gamelist_entries(folder, system):
+    """{rel path: {"name": ..., "media": {tag: rel path}}} from the folder's gamelist.xml."""
+    try:
+        with open(os.path.join(folder, "gamelist.xml"), encoding="utf-8",
+                  errors="replace") as f:
+            text = f.read()
+    except OSError:
+        return {}
+    entries = {}
+    for m in GAME_ENTRY_RE.finditer(text):
+        body = m.group(1)
+        path = _xml_field(body, "path")
+        if not path:
+            continue
+        media = {}
+        for tag in re.findall(r"<(\w+)>\s*\.?/", body):
+            if tag != "path":
+                value = _xml_field(body, tag)
+                if value:
+                    media[tag] = gamelist_rel(folder, system, value)
+        entries[gamelist_rel(folder, system, path)] = {
+            "name": _xml_field(body, "name"), "media": media}
+    return entries
+
+
+def gamelist_remove(path, rels, folder, system, stamp=None):
+    """Drop the <game> entries whose path is in `rels` (with a backup first).
+    Returns how many were removed."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    except OSError:
+        return 0
+    removed = 0
+
+    def drop(m):
+        nonlocal removed
+        value = _xml_field(m.group(1), "path")
+        if value and gamelist_rel(folder, system, value) in rels:
+            removed += 1
+            return ""
+        return m.group(0)
+    new = GAME_ENTRY_RE.sub(drop, text)
+    if removed:
+        _backup(path, stamp)
+        _write_text(path, new)
+    return removed
+
+
+def _backup(path, stamp=None):
+    stamp = stamp or time.strftime("%Y%m%d-%H%M%S")
+    backup = f"{path}.before-romshelf-{stamp}"
+    if not os.path.exists(backup):
+        shutil.copy2(path, backup)
+
+
+def _write_text(path, text):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8", newline="") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
+def _line_filter(path, unwanted, stamp=None, dry_run=False):
+    """Remove the lines for which unwanted(line) is true. Returns the count."""
+    try:
+        with open(path, encoding="utf-8", errors="replace", newline="") as f:
+            lines = f.read().splitlines(keepends=True)
+    except OSError:
+        return 0
+    keep = [line for line in lines if not unwanted(line.strip())]
+    count = len(lines) - len(keep)
+    if count and not dry_run:
+        _backup(path, stamp)
+        _write_text(path, "".join(keep))
+    return count
+
+
+def _media_image(folder, entry, stem):
+    """The game's box art on disk (absolute path), or ""."""
+    for tag in ("image", "thumbnail", "boxart", "mix"):
+        rel = entry.get("media", {}).get(tag)
+        if rel and file_ext(rel) in (".png", ".jpg", ".jpeg") and \
+                os.path.isfile(os.path.join(folder, rel)):
+            return os.path.join(folder, rel)
+    for kind in ("image", "thumb", "boxart"):
+        for ext in (".png", ".jpg", ".jpeg"):
+            p = os.path.join(folder, "images", f"{stem}-{kind}{ext}")
+            if os.path.isfile(p):
+                return p
+    return ""
+
+
+def scan_games(roms, system, exts=None):
+    """The games in roms/<system>, sorted by name.
+
+    A game is a file the menu would list (one of the system's extensions, or
+    any likely ROM when they are unknown), minus the files a playlist or cue
+    sheet names. A menu entry whose ROM is gone is listed too, with path None:
+    its box art, saves and entry are leftovers to clean up. Each game is a dict
+    with name, rel (relative to the console folder), path, files (the ROM and
+    what it names), size, image (absolute) and media (the gamelist's, relative).
+    """
+    folder = os.path.join(os.path.abspath(roms), system)
+    exts = {e.lower() for e in exts} if exts else None
+    files = []
+    for dirpath, dirnames, filenames in os.walk(folder):
+        dirnames[:] = sorted(d for d in dirnames
+                             if not d.startswith(".") and d not in MEDIA_DIRS)
+        for name in filenames:
+            ext = file_ext(name)
+            if name.startswith(".") or name.startswith("gamelist.xml") or \
+                    name == "_info.txt" or name.endswith(".tmp"):
+                continue
+            if (ext not in exts) if exts is not None else (not ext or ext in IGNORED_EXTS):
+                continue
+            files.append(os.path.join(dirpath, name))
+    named = {p: sheet_files(p, folder) for p in files if file_ext(p) in SHEET_EXTS}
+    hidden = {c for refs in named.values() for c in refs}
+    entries = gamelist_entries(folder, system)
+    games, seen = [], set()
+    for p in files:
+        if p in hidden:
+            continue
+        rel = os.path.relpath(p, folder).replace(os.sep, "/")
+        seen.add(rel)
+        entry = entries.get(rel, {})
+        own = [p] + named.get(p, [])
+        stem = os.path.splitext(os.path.basename(p))[0]
+        games.append({"name": entry.get("name") or stem, "rel": rel, "path": p,
+                      "files": own, "size": sum(_file_size(f) for f in own),
+                      "image": _media_image(folder, entry, stem),
+                      "media": entry.get("media", {})})
+    hidden_rels = {os.path.relpath(p, folder).replace(os.sep, "/") for p in hidden}
+    for rel, entry in entries.items():
+        if rel in seen or rel in hidden_rels or rel.startswith(("../", "/")) or \
+                os.path.exists(os.path.join(folder, rel)):
+            continue
+        stem = os.path.splitext(os.path.basename(rel))[0]
+        games.append({"name": entry.get("name") or stem, "rel": rel, "path": None,
+                      "files": [], "size": 0, "image": _media_image(folder, entry, stem),
+                      "media": entry.get("media", {})})
+    games.sort(key=lambda g: (g["name"].lower(), g["rel"].lower()))
+    return games
+
+
+def system_extensions(system, system_exts=None):
+    """The extensions the menu lists for `system` (from es_systems.cfg when it
+    was read), or None when unknown: then any likely ROM file counts."""
+    if system_exts:
+        return system_exts.get(system) or None
+    exts = SYSTEM_EXTS.get(system)
+    if exts and system in PLAYLIST_SYSTEMS:
+        exts = exts + [".m3u"]
+    return exts
+
+
+def game_folders(roms, system_exts=None):
+    """{system: extensions or None} for the console folders under roms/.
+
+    With es_systems.cfg's systems (`system_exts`), only those folders count;
+    without it, every folder does. App folders never do."""
+    try:
+        names = sorted(os.listdir(roms))
+    except OSError:
+        return {}
+    return {name: system_extensions(name, system_exts) for name in names
+            if not name.startswith(".") and name not in NOT_GAMES
+            and os.path.isdir(os.path.join(roms, name))
+            and (not system_exts or name in system_exts)}
+
+
+def scan_library(roms, system_exts=None):
+    """[(system, games)] for every console folder that has games (or leftovers)."""
+    library = []
+    for system, exts in game_folders(roms, system_exts).items():
+        games = scan_games(roms, system, exts)
+        if games:
+            library.append((system, games))
+    return library
+
+
+def _save_stems(game):
+    """ROM names whose saves are this game's: the ROM, and a playlist's discs."""
+    stems = set()
+    for n, f in enumerate([game["rel"]] + game.get("files", [])[1:]):
+        if n == 0 or file_ext(f) in DISC_EXTS:
+            stems.add(os.path.splitext(os.path.basename(f))[0])
+    return stems
+
+
+def removal_plan(roms, system, game, games):
+    """Everything that belongs to `game`, without touching anything yet.
+
+    `games` is the console's whole list (scan_games): a file another game still
+    uses stays, and so do art and saves when another game has the same name
+    (Game.sfc and Game.smc share Game-image.png and Game.srm)."""
+    roms = os.path.abspath(roms)
+    folder = os.path.join(roms, system)
+    userdata = os.path.dirname(roms)
+    others = [g for g in games if g["rel"] != game["rel"]]
+    other_files = {f for g in others for f in g["files"]}
+    other_media = {os.path.join(folder, rel) for g in others for rel in g["media"].values()}
+    other_stems = {s for g in others for s in _save_stems(g)}
+    stems = _save_stems(game) - other_stems
+
+    rom_files = [f for f in game["files"] if os.path.isfile(f) and f not in other_files]
+
+    def named_for(name, names):
+        return any(name.startswith(s) and MEDIA_SUFFIX_RE.fullmatch(name[len(s):])
+                   for s in names)
+    media = []
+    for rel in game["media"].values():
+        p = os.path.join(folder, rel)
+        if os.path.isfile(p) and _inside(p, folder) and p not in other_media \
+                and p not in rom_files and p not in media \
+                and not named_for(os.path.basename(p), other_stems):
+            media.append(p)
+    for d in sorted(MEDIA_DIRS):
+        try:
+            names = sorted(os.listdir(os.path.join(folder, d)))
+        except OSError:
+            continue
+        for name in names:
+            p = os.path.join(folder, d, name)
+            if p not in media and p not in other_media and named_for(name, stems):
+                media.append(p)
+    saves = []
+    save_dir = os.path.join(userdata, "saves", system)
+    try:
+        names = sorted(os.listdir(save_dir))
+    except OSError:
+        names = []
+    for name in names:
+        p = os.path.join(save_dir, name)
+        if os.path.isfile(p) and any(name.startswith(s) and SAVE_SUFFIX_RE.fullmatch(
+                name[len(s):]) for s in stems):
+            saves.append(p)
+
+    entries = {game["rel"]} | {os.path.relpath(f, folder).replace(os.sep, "/")
+                               for f in rom_files}
+    listed = gamelist_entries(folder, system)
+    menu = sum(1 for rel in entries if rel in listed)
+    settings = []
+    if game["path"] or rom_files:
+        prefix = f'{system}["{os.path.basename(game["rel"])}"].'
+        for name in CONF_FILES:
+            conf = os.path.join(userdata, "system", name)
+            n = _line_filter(conf, lambda line: line.startswith(prefix), dry_run=True)
+            if n:
+                settings.append((conf, n))
+    collections = []
+    targets = collection_paths(roms, system, game["rel"])
+    try:
+        names = sorted(os.listdir(os.path.join(userdata, COLLECTIONS_DIR)))
+    except OSError:
+        names = []
+    for name in names:
+        if name.startswith("custom-") and name.endswith(".cfg"):
+            path = os.path.join(userdata, COLLECTIONS_DIR, name)
+            n = _line_filter(path, lambda line: line in targets, dry_run=True)
+            if n:
+                collections.append((path, n))
+    return {
+        "system": system, "name": game["name"], "rel": game["rel"],
+        "image": game.get("image", ""), "folder": folder, "missing": not game["path"],
+        "roms": rom_files, "media": media, "saves": saves, "entries": sorted(entries),
+        "menu": menu, "settings": settings, "collections": collections,
+        "rom_size": sum(_file_size(f) for f in rom_files),
+        "media_size": sum(_file_size(f) for f in media),
+        "save_size": sum(_file_size(f) for f in saves),
+    }
+
+
+def collection_paths(roms, system, rel):
+    """The ways a custom collection may write this game's path."""
+    return {os.path.join(roms, system, rel).replace(os.sep, "/"),
+            f"{DEFAULT_ROMS}/{system}/{rel}", f"%ROMPATH%/{system}/{rel}"}
+
+
+def remove_game(plan, keep_saves=False, log=None, stamp=None):
+    """Carry out a removal_plan. Returns {"freed": bytes, "files": n, "failed": [...]}.
+
+    Files go first, then the folders they leave empty (a multi-file game's own
+    folder), then the menu entry, per-game settings and collection lines."""
+    log = log or (lambda msg: None)
+    stamp = stamp or time.strftime("%Y%m%d-%H%M%S")
+    folder = plan["folder"]
+    freed, count, failed = 0, 0, []
+    for path in plan["roms"] + plan["media"] + ([] if keep_saves else plan["saves"]):
+        size = _file_size(path)
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            continue
+        except OSError as e:
+            failed.append(path)
+            log(f"remove {path}: {e}")
+            continue
+        freed += size
+        count += 1
+        log(f"removed {path}")
+    for d in sorted({os.path.dirname(p) for p in plan["roms"]}, key=len, reverse=True):
+        while _inside(d, folder):
+            try:
+                os.rmdir(d)                 # only when empty
+            except OSError:
+                break
+            log(f"removed the empty folder {d}")
+            d = os.path.dirname(d)
+    menu = gamelist_remove(os.path.join(folder, "gamelist.xml"), set(plan["entries"]),
+                           folder, plan["system"], stamp)
+    prefix = f'{plan["system"]}["{os.path.basename(plan["rel"])}"].'
+    settings = sum(_line_filter(conf, lambda line: line.startswith(prefix), stamp)
+                   for conf, _n in plan["settings"])
+    targets = collection_paths(os.path.dirname(folder), plan["system"], plan["rel"])
+    collections = sum(_line_filter(path, lambda line: line in targets, stamp)
+                      for path, _n in plan["collections"])
+    log(f"removed {plan['system']}/{plan['rel']}: {count} files, {freed} bytes, "
+        f"{menu} menu entries, {settings} settings, {collections} collection lines"
+        + (f", {len(failed)} files failed" if failed else ""))
+    return {"freed": freed, "files": count, "failed": failed, "menu": menu,
+            "settings": settings, "collections": collections}
+
+
 # ---------------------------------------------------------------- input ------
 # Joystick button ids of the Anbernic RG35XX controller (from Knulli's es_input.cfg).
 JOY_BUTTONS = {3: "a", 4: "b", 5: "y", 6: "x", 7: "l1", 8: "r1",
@@ -3077,6 +3515,7 @@ class Sounds:
 class Images:
     """Cover loader: disk cache, background downloads, decode on the main thread.
 
+    `url` may also be an absolute path, for box art already on the device.
     Workers only fetch bytes (and read the disk cache); pygame calls happen in
     the game loop, which keeps SDL out of threads. Requests are made only for
     the rows that are on screen, never for a whole search result. Decoded
@@ -3121,7 +3560,7 @@ class Images:
         try:
             surf = pygame.image.load(io.BytesIO(payload))
             path = self._path(url)
-            if not os.path.exists(path):       # cache only images that decode
+            if not os.path.isabs(url) and not os.path.exists(path):   # cache only images that decode
                 with open(path, "wb") as f:
                     f.write(payload)
             w, h = surf.get_size()
@@ -3146,8 +3585,8 @@ class Images:
     def _fetch(self, key):
         url, _size = key
         try:
-            path = self._path(url)
-            if os.path.exists(path):
+            path = url if os.path.isabs(url) else self._path(url)   # a path: art on the device
+            if os.path.exists(path) or path == url:
                 with open(path, "rb") as f:
                     payload = f.read()
             else:
@@ -3170,10 +3609,12 @@ CONSOLE_COLS = 2      # the console grid: columns...
 CONSOLE_ROWS = 6      # ...and rows on screen
 SOURCE_ROWS = 4       # source rows on the source picker
 HOME_TILES = (        # the home screen: (label, subtitle, icon); no subtitle = the source
-    ("SEARCH", "find a game by name", "search"),
-    ("CONSOLES", "browse every game", "pad"),
+    ("SEARCH", "find by name", "search"),
+    ("CONSOLES", "browse a console", "pad"),
+    ("MY GAMES", "on this handheld", "shelf"),
     ("SOURCE", None, "source"),
 )
+HOLD_TO_REMOVE = 0.8  # seconds A is held on the remove screen
 ROW_H, ROW_GAP = 50, 2     # result row height and the gap between rows
 # Install progress, as the steps the install screen shows: (label, stages).
 INSTALL_STEPS = (
@@ -3286,6 +3727,22 @@ class App:
         self.job = None
         self.reload_scheduled = False
         self.exit_at = 0.0
+        # My games: the console folders on this handheld, one console's games,
+        # and the removal being confirmed.
+        self.system_exts = dict(es_systems() or [])
+        self.library = []                  # [(system, games)]
+        self.library_loading = False
+        self.lib_sel = 0
+        self.lib_top = 0
+        self.lib_system = None
+        self.games = []
+        self.game_sel = 0
+        self.game_top = 0
+        self.plan = None                   # removal_plan() of the game on screen
+        self.plan_loading = False
+        self.keep_saves = False
+        self.hold_since = 0.0              # when A went down on the remove screen
+        self.removing = False
 
     # ---------------------------------------------------------- settings
     def settings(self):
@@ -3566,9 +4023,21 @@ class App:
                 if self.job is not None:
                     self.job.update(state="error", error=payload[0], text=payload[0])
                 self.snd.play("error")
+            elif kind == "library":
+                self.library = payload[0]
+                self.library_loading = False
+                self.lib_sel = clamp(self.lib_sel, 0, max(0, len(self.library) - 1))
+            elif kind == "plan":
+                self.plan = payload[0]
+                self.plan_loading = False
+            elif kind == "removed":
+                self.finish_remove(*payload)
             elif kind == "error":
                 self.results_loading = False
                 self.detail_loading = False
+                self.library_loading = False
+                self.plan_loading = False
+                self.removing = False
                 self.say(payload[0])
 
     # ---------------------------------------------------------- actions
@@ -3680,6 +4149,88 @@ class App:
         self.say("Refreshing the menu, then closing ROM Shelf...", "ok")
         if not self.exit_at:
             self.exit_at = time.time() + 1.3
+
+    # ---------------------------------------------------------- my games
+    def exts_for(self, system):
+        return system_extensions(system, self.system_exts)
+
+    def open_library(self):
+        """The console folders on this handheld, read again each time."""
+        self.state = "library"
+        self.library_loading = True
+        roms, exts = self.roms, self.system_exts
+        self.background("scan the console folders", "Could not read the console folders",
+                        lambda: ("library", scan_library(roms, exts)))
+
+    def open_games(self, system):
+        games = dict(self.library).get(system) or []
+        if not games:
+            return
+        if system != self.lib_system:
+            self.game_sel = self.game_top = 0
+        self.lib_system, self.games = system, games
+        self.move_game(0)
+        self.state = "games"
+
+    def open_remove(self):
+        """The confirm screen for the selected game; its plan is worked out in a thread."""
+        if not self.games:
+            return
+        game = self.games[clamp(self.game_sel, 0, len(self.games) - 1)]
+        roms, system, games = self.roms, self.lib_system, list(self.games)
+        self.plan = None
+        self.plan_loading = True
+        self.keep_saves = False
+        self.hold_since = 0.0
+        self.removing = False
+        self.state = "remove"
+        self.background(f"plan the removal of {system}/{game['rel']}",
+                        "Could not look at that game's files",
+                        lambda: ("plan", removal_plan(roms, system, game, games)))
+
+    def start_remove(self):
+        plan, keep = self.plan, self.keep_saves
+        if not plan or self.removing:
+            return
+        self.removing = True
+        self.hold_since = 0.0
+        roms, exts = self.roms, self.exts_for(plan["system"])
+
+        def work():
+            summary = remove_game(plan, keep, self.log)
+            return "removed", plan, summary, scan_games(roms, plan["system"], exts)
+        self.background(f"remove {plan['system']}/{plan['rel']}",
+                        "Could not remove that game - see romshelf.log", work)
+
+    def finish_remove(self, plan, summary, games):
+        """Back to the list, without the game; the menu reloads when ROM Shelf exits."""
+        self.removing = False
+        self.plan = None
+        self.library = [(s, games if s == plan["system"] else g) for s, g in self.library]
+        self.library = [(s, g) for s, g in self.library if g]
+        self.games = games
+        self.schedule_reload()
+        freed = f" - {human_size(summary['freed'])} freed" if summary["freed"] else ""
+        if summary["failed"]:
+            self.say(f"Removed {plan['name']}, but {len(summary['failed'])} file(s) "
+                     "could not be deleted - see romshelf.log")
+        else:
+            self.say(f"Removed {plan['name']}{freed}", "done")
+        if games:
+            self.state = "games"
+            self.move_game(0)
+        else:
+            self.state = "library"
+            self.lib_sel = clamp(self.lib_sel, 0, max(0, len(self.library) - 1))
+
+    def move_game(self, d):
+        """Move the selection in the games list and keep it on screen."""
+        before = self.game_sel
+        self.game_sel = clamp(self.game_sel + d, 0, max(0, len(self.games) - 1))
+        self.game_top = clamp(self.game_top, self.game_sel - ROWS + 1, self.game_sel)
+        self.game_top = clamp(self.game_top, 0, max(0, len(self.games) - ROWS))
+        if self.game_sel != before:
+            self.snd.play("move")
 
     # ---------------------------------------------------------- install worker
     # Progress runs 0..1 over the whole job: looking up to 0.05, downloading
@@ -3891,6 +4442,8 @@ class App:
                 self.open_keyboard()
             elif tile == "CONSOLES":
                 self.open_consoles()
+            elif tile == "MY GAMES":
+                self.open_library()
             else:
                 self.open_sources("home")
         elif i.hit("start"):
@@ -4046,23 +4599,28 @@ class App:
             else:
                 self.say("This game has no console in the catalogue")
 
+    def grid_step(self, sel, n, cols=CONSOLE_COLS):
+        """The D-pad on a grid of n tiles, `cols` wide: the new selection."""
+        i = self.input
+        before = sel
+        if i.menu_left() and sel % cols > 0:
+            sel -= 1
+        if i.menu_right() and sel % cols < cols - 1 and sel + 1 < n:
+            sel += 1
+        if i.menu_up() and sel >= cols:
+            sel -= cols
+        if i.menu_down():
+            if sel + cols < n:
+                sel += cols
+            elif sel // cols < (n - 1) // cols:
+                sel = n - 1                      # the last row is not full
+        if sel != before:
+            self.snd.play("move")
+        return sel
+
     def handle_consoles(self):
         i = self.input
-        n, cols = len(self.consoles), CONSOLE_COLS
-        before = self.console_sel
-        if i.menu_left() and self.console_sel % cols > 0:
-            self.console_sel -= 1
-        if i.menu_right() and self.console_sel % cols < cols - 1 and self.console_sel + 1 < n:
-            self.console_sel += 1
-        if i.menu_up() and self.console_sel >= cols:
-            self.console_sel -= cols
-        if i.menu_down():
-            if self.console_sel + cols < n:
-                self.console_sel += cols
-            elif self.console_sel // cols < (n - 1) // cols:
-                self.console_sel = n - 1         # the last row is not full
-        if self.console_sel != before:
-            self.snd.play("move")
+        self.console_sel = self.grid_step(self.console_sel, len(self.consoles))
         self.scroll_consoles()
         if i.hit("a") and self.consoles:
             self.snd.play("ok")
@@ -4078,6 +4636,64 @@ class App:
             self.step_source(1)
         elif i.hit("start"):
             self.open_keyboard()
+
+    def handle_library(self):
+        i = self.input
+        if i.hit("b", "select"):
+            self.new_gen()
+            self.library_loading = False
+            self.state = "home"
+            self.snd.play("back")
+            return
+        if self.library_loading:
+            return
+        self.lib_sel = self.grid_step(self.lib_sel, len(self.library))
+        if i.hit("a") and self.library:
+            self.snd.play("ok")
+            self.open_games(self.library[clamp(self.lib_sel, 0, len(self.library) - 1)][0])
+
+    def handle_games(self):
+        i = self.input
+        if i.hit("b", "select"):
+            self.state = "library"
+            self.snd.play("back")
+            return
+        if i.menu_up():
+            self.move_game(-1)
+        if i.menu_down():
+            self.move_game(1)
+        if i.hit("l1"):
+            self.move_game(-ROWS)
+        if i.hit("r1"):
+            self.move_game(ROWS)
+        if i.hit("a") and self.games:
+            self.snd.play("ok")
+            self.open_remove()
+
+    def handle_remove(self):
+        """Hold A to remove: a press that started on this screen, held a moment,
+        so the A that opened it (or a double tap) can't delete anything."""
+        i = self.input
+        if self.removing:
+            return
+        if i.hit("b", "select"):
+            self.new_gen()
+            self.plan_loading = False
+            self.plan = None
+            self.state = "games"
+            self.snd.play("back")
+            return
+        if self.plan_loading or not self.plan:
+            return
+        if i.hit("x") and self.plan["saves"]:
+            self.keep_saves = not self.keep_saves
+            self.snd.play("move")
+        if i.hit("a"):
+            self.hold_since = time.time()
+        if not i.down("a"):
+            self.hold_since = 0.0
+        elif self.hold_since and time.time() - self.hold_since >= HOLD_TO_REMOVE:
+            self.start_remove()
 
     def handle_install(self):
         i = self.input
@@ -4315,6 +4931,20 @@ class App:
             for a, b in (((-7, -7), (7, 7)), ((-7, 7), (7, -7))):
                 pygame.draw.line(d, color, (cx + k(a[0]), cy + k(a[1])),
                                  (cx + k(b[0]), cy + k(b[1])), max(3, k(4)))
+        elif kind == "shelf":                               # three cartridges on a shelf
+            for x, top in ((-17, -14), (-6, -17), (5, -12)):
+                pygame.draw.rect(d, color, (cx + k(x), cy + k(top), k(9), k(12 - top)),
+                                 lw, border_radius=k(2))
+            pygame.draw.line(d, color, (cx - k(22), cy + k(14)), (cx + k(22), cy + k(14)), lw)
+            pygame.draw.line(d, color, (cx + k(14), cy + k(12)), (cx + k(20), cy - k(10)), lw)
+        elif kind == "trash":
+            pygame.draw.line(d, color, (cx - k(12), cy - k(9)), (cx + k(12), cy - k(9)), lw)
+            pygame.draw.rect(d, color, (cx - k(4), cy - k(14), k(8), k(5)), max(2, k(2)))
+            pygame.draw.polygon(d, color, [(cx - k(10), cy - k(6)), (cx + k(10), cy - k(6)),
+                                           (cx + k(8), cy + k(14)), (cx - k(8), cy + k(14))], lw)
+            for x in (-4, 0, 4):
+                pygame.draw.line(d, color, (cx + k(x), cy - k(2)), (cx + k(x), cy + k(10)),
+                                 max(1, k(2)))
         elif kind == "down":
             pygame.draw.line(d, color, (cx, cy - k(9)), (cx, cy + k(4)), max(3, k(4)))
             pygame.draw.polygon(d, color, [(cx - k(7), cy), (cx + k(7), cy), (cx, cy + k(8))])
@@ -4343,7 +4973,8 @@ class App:
         self.text("What do you want to play?", 24, C_TEXT, (24, 56), bold=True)
         self.text(f"Find a game on {self.catalog.label}, press A, and it lands in your menu.",
                   14, C_DIM, (24, 90), width=592)
-        w, gap = 188, 14
+        gap = 14
+        w = (592 - gap * (len(HOME_TILES) - 1)) // len(HOME_TILES)
         for n, (label, sub, icon) in enumerate(HOME_TILES):
             sel = self.home_sel == n
             rect = pygame.Rect(24 + n * (w + gap), 126 - (4 if sel else 0), w, 160)
@@ -4648,6 +5279,189 @@ class App:
         self.scrollbar(W - 6, 84, SOURCE_ROWS * 88 - 8, self.source_top, SOURCE_ROWS, len(keys))
         self.footer([("A", "use this source"), ("B", "back"), ("L1/R1", "move")])
 
+    def draw_library(self):
+        self.chrome("My games", f"{human_size(self.free_space())} free")
+        if self.library_loading:
+            self.heading("On this handheld")
+            self.spinner(W // 2, 230, f"Looking through {self.fit(self.roms, 13, 300)}...")
+            self.footer([("B", "back")])
+            return
+        count = sum(len(g) for _s, g in self.library)
+        size = sum(x["size"] for _s, g in self.library for x in g)
+        self.heading("On this handheld",
+                     f"{count} game{'s' if count != 1 else ''}  ·  {human_size(size)}"
+                     if count else "")
+        if not self.library:
+            self.icon("shelf", W // 2, 190, C_DIM2, 1.6)
+            self.text("No games on this handheld yet", 20, C_TEXT2, (W // 2, 250), "center",
+                      bold=True)
+            self.text("Search or browse a console to install one.", 14, C_DIM,
+                      (W // 2, 280), "center")
+            self.footer([("B", "back")])
+            return
+        rows = (len(self.library) + CONSOLE_COLS - 1) // CONSOLE_COLS
+        row = self.lib_sel // CONSOLE_COLS
+        self.lib_top = clamp(self.lib_top, row - CONSOLE_ROWS + 1, row)
+        self.lib_top = clamp(self.lib_top, 0, max(0, rows - CONSOLE_ROWS))
+        top, gap, th = 84, 6, 54
+        tw = (W - 24 - 8 - 10) // CONSOLE_COLS
+        first = self.lib_top * CONSOLE_COLS
+        for n in range(first, min(len(self.library), first + CONSOLE_ROWS * CONSOLE_COLS)):
+            system, games = self.library[n]
+            r, c = divmod(n - first, CONSOLE_COLS)
+            rect = pygame.Rect(12 + c * (tw + 8), top + r * (th + gap), tw, th)
+            sel = n == self.lib_sel
+            self.panel(rect, sel, 10)
+            short = system_short(system) or system[:5].upper()
+            badge = pygame.Rect(rect.x + 8, rect.y + 7, 54, 40)
+            pygame.draw.rect(self.screen, scale_col(C_ACCENT, 0.2 if sel else 0.14), badge,
+                             border_radius=8)
+            self.text(short, 13 if len(short) < 5 else 11, C_ACCENT, badge.center, "center",
+                      bold=True, width=badge.w - 4)
+            self.text(system_label(system) or system, 15, C_TEXT if sel else C_TEXT2,
+                      (rect.x + 72, rect.y + 9), bold=True, width=rect.w - 84)
+            left = sum(1 for g in games if not g["path"])
+            real = len(games) - left
+            sub = f"{real} game{'s' if real != 1 else ''}  ·  {human_size(sum(g['size'] for g in games))}" \
+                if real else ""
+            x = self.text(sub, 12, C_DIM, (rect.x + 72, rect.y + 31)).right if sub else rect.x + 60
+            if left:
+                self.text(f"{left} leftover{'s' if left != 1 else ''}", 12, C_GOLD,
+                          (x + 12, rect.y + 31))
+        self.scrollbar(W - 8, top, CONSOLE_ROWS * (th + gap) - gap, self.lib_top,
+                       CONSOLE_ROWS, rows)
+        self.footer([("A", "open"), ("B", "back")])
+
+    def draw_games(self):
+        system = self.lib_system or ""
+        games = self.games
+        self.chrome("My games", f"{len(games)} in roms/{system}")
+        self.heading(system_label(system) or system,
+                     human_size(sum(g["size"] for g in games)))
+        if not games:
+            self.footer([("B", "back")])
+            return
+        top = 84
+        items = games[self.game_top:self.game_top + ROWS]
+        for n, game in enumerate(items):
+            rect = pygame.Rect(12, top + n * (ROW_H + ROW_GAP), 372, ROW_H)
+            sel = self.game_top + n == self.game_sel
+            if sel:
+                pygame.draw.rect(self.screen, C_SEL, rect, border_radius=8)
+                pygame.draw.rect(self.screen, C_ACCENT, rect, 1, border_radius=8)
+                pygame.draw.rect(self.screen, C_ACCENT, (rect.x, rect.y + 10, 3, ROW_H - 20))
+            self.cover(pygame.Rect(rect.x + 12, rect.y + 5, 36, ROW_H - 10), game["image"],
+                       radius=4, label=system_short(system))
+            self.text(game["name"], 15, C_TEXT if sel else C_TEXT2, (rect.x + 60, rect.y + 8),
+                      bold=True, width=rect.w - 76)
+            if game["path"]:
+                self.text(f"{human_size(game['size'])}  ·  {os.path.basename(game['rel'])}", 12,
+                          C_ACCENT if sel else C_DIM, (rect.x + 60, rect.y + 29),
+                          width=rect.w - 76)
+            else:
+                self.text("ROM gone - leftovers only", 12, C_GOLD, (rect.x + 60, rect.y + 29))
+        self.scrollbar(388, top, ROWS * (ROW_H + ROW_GAP) - ROW_GAP, self.game_top, ROWS,
+                       len(games))
+        # The selected game, large.
+        game = games[clamp(self.game_sel, 0, len(games) - 1)]
+        box = pygame.Rect(398, top, 230, ROWS * (ROW_H + ROW_GAP) - ROW_GAP)
+        pygame.draw.rect(self.screen, C_PANEL, box, border_radius=12)
+        self.cover(pygame.Rect(box.x + 15, box.y + 14, box.w - 30, 206), game["image"],
+                   anchor="midbottom", label=system_short(system), shadow=True)
+        y = box.y + 232
+        for line in self.wrap(game["name"], 15, box.w - 30, 2, bold=True):
+            self.text(line, 15, C_TEXT, (box.x + 15, y), bold=True)
+            y += 20
+        self.text(game["rel"], 12, C_DIM, (box.x + 15, y + 4), width=box.w - 30)
+        if game["path"]:
+            extra = len(game["files"]) - 1
+            self.text(human_size(game["size"]) + (f"  ·  {extra + 1} files" if extra else ""),
+                      12, C_DIM2, (box.x + 15, y + 22))
+        else:
+            self.text("The ROM is gone", 12, C_GOLD, (box.x + 15, y + 22))
+        self.icon("trash", box.x + 24, box.bottom - 22, C_ERR, 0.6)
+        self.text("A: remove with everything", 12, C_ERR, (box.x + 38, box.bottom - 22),
+                  "midleft")
+        self.footer([("A", "remove"), ("B", "back"), ("L1/R1", "page")])
+
+    def removal_rows(self, plan):
+        """(label, value, color) for what the remove screen lists."""
+        def files(paths, size):
+            return f"{len(paths)} file{'s' if len(paths) != 1 else ''}  ·  {human_size(size)}"
+        roms = plan["roms"]
+        if roms:
+            rom = os.path.basename(roms[0]) + (f"  (+{len(roms) - 1} files)" if len(roms) > 1
+                                               else "")
+            yield "ROM", f"{human_size(plan['rom_size'])}  ·  {rom}", C_TEXT2
+        else:
+            yield "ROM", "already gone", C_DIM2
+        yield ("Art", files(plan["media"], plan["media_size"]) if plan["media"] else "none",
+               C_TEXT2 if plan["media"] else C_DIM2)
+        yield ("Menu", "its gamelist.xml entry" if plan["menu"] else "not in the menu",
+               C_TEXT2 if plan["menu"] else C_DIM2)
+        if not plan["saves"]:
+            yield "Saves", "none", C_DIM2
+        elif self.keep_saves:
+            yield "Saves", files(plan["saves"], plan["save_size"]) + "  ·  kept", C_OK
+        else:
+            yield "Saves", files(plan["saves"], plan["save_size"]) + "  ·  deleted too", C_GOLD
+        n = sum(c for _p, c in plan["settings"])
+        if n:
+            yield "Settings", f"{n} per-game setting{'s' if n != 1 else ''}", C_TEXT2
+        n = len(plan["collections"])
+        if n:
+            yield "Lists", f"in {n} custom collection{'s' if n != 1 else ''}", C_TEXT2
+
+    def draw_remove(self):
+        plan = self.plan
+        game = self.games[clamp(self.game_sel, 0, len(self.games) - 1)] if self.games else {}
+        system = self.lib_system or ""
+        self.chrome("Remove", system_label(system) or system)
+        col = pygame.Rect(24, 58, 170, 232)
+        art = self.cover(col, (plan or game).get("image", ""), anchor="midtop", shadow=True,
+                         label=system_short(system))
+        self.caps(f"roms/{system}", C_DIM, (col.centerx, art.bottom + 16), "midtop")
+        x, wid = 216, 404
+        pygame.draw.circle(self.screen, scale_col(C_ERR, 0.2), (x + 18, 78), 18)
+        pygame.draw.circle(self.screen, C_ERR, (x + 18, 78), 18, 2)
+        self.icon("trash", x + 18, 79, C_ERR, 0.62)
+        self.caps("Remove this game?", C_ERR, (x + 48, 70), "midleft", 11)
+        y = 104
+        for line in self.wrap((plan or game).get("name", ""), 20, wid, 2, bold=True):
+            self.text(line, 20, C_TEXT, (x, y), bold=True)
+            y += 26
+        y = max(y + 12, 160)
+        if self.removing or self.plan_loading or not plan:
+            self.spinner(x + wid // 2, 260, "Removing..." if self.removing
+                         else "Finding its files...")
+            self.footer([] if self.removing else [("B", "back")])
+            return
+        for label, value, color in self.removal_rows(plan):
+            self.caps(label, C_DIM2, (x, y + 3))
+            self.text(value, 13, color, (x + 76, y), width=wid - 76)
+            y += 24
+        freed = plan["rom_size"] + plan["media_size"] + (0 if self.keep_saves
+                                                         else plan["save_size"])
+        btn = pygame.Rect(x, 364, wid, 44)
+        held = (time.time() - self.hold_since) / HOLD_TO_REMOVE if self.hold_since else 0
+        pygame.draw.rect(self.screen, scale_col(C_ERR, 0.16), btn, border_radius=10)
+        if held > 0:
+            fill = btn.copy()
+            fill.w = max(20, int(btn.w * clamp(held, 0, 1)))
+            pygame.draw.rect(self.screen, C_ERR, fill, border_radius=10)
+        pygame.draw.rect(self.screen, C_ERR, btn, 2, border_radius=10)
+        label = "Hold A to remove" + (f"  ·  frees {human_size(freed)}" if freed else "")
+        gx = btn.centerx - (18 + 10 + self.font(16, True).size(label)[0]) // 2
+        ink = C_INK if held > 0.5 else C_TEXT
+        self.glyph("A", gx, btn.centery, ink, C_ERR if held > 0.5 else C_INK)
+        self.text(label, 16, ink, (gx + 28, btn.centery), "midleft", bold=True)
+        self.text("This can't be undone. The menu updates when you leave ROM Shelf.", 11,
+                  C_DIM, (x, btn.bottom + 8), width=wid)
+        hints = [("A", "hold to remove"), ("B", "cancel")]
+        if plan["saves"]:
+            hints.insert(1, ("X", "delete saves" if self.keep_saves else "keep saves"))
+        self.footer(hints)
+
     def install_step(self, job):
         """Index into INSTALL_STEPS for the job's stage (kept while cancelling)."""
         stage = job.get("stage", "")
@@ -4800,13 +5614,45 @@ class App:
             if screen == "error":
                 self.job["error"] = ("'Super Mario World' is not in the SNES set on "
                                      "archive.org, so there is nothing to download")
+        elif screen in ("library", "games", "remove"):
+            self.setup_demo_library(screen)
         else:
             self.state = screen if screen in ("home", "keyboard", "results", "detail",
                                               "consoles", "sources") else "results"
 
+    def setup_demo_library(self, screen):
+        def game(name, rel, size, image="", files=1):
+            path = f"/userdata/roms/snes/{rel}"
+            return {"name": name, "rel": rel, "path": path, "files": [path] * files,
+                    "size": size, "image": image, "media": {}}
+        snes = [game(name, f"{name} (USA).sfc", size, img)
+                for (name, _s, _u, img), size in zip(DEMO_RESULTS, (
+                    524288, 4194304, 2621440, 524288, 1048576, 4194304))]
+        snes.insert(2, dict(game("Star Fox", "Star Fox (USA).sfc", 0), path=None, files=[]))
+        self.library = [
+            ("snes", snes),
+            ("gba", [game("Metroid Fusion", "Metroid Fusion (USA).gba", 8388608)] * 3),
+            ("psx", [game("Final Fantasy VII", "Final Fantasy VII (USA).m3u",
+                          2147483648, files=4)]),
+            ("megadrive", [game("Sonic the Hedgehog", "Sonic.md", 524288)] * 5),
+            ("gb", [game("Tetris", "Tetris.gb", 32768)] * 2),
+            ("pcengine", [game("Bonk's Adventure", "Bonk.pce", 393216)] * 4),
+        ]
+        self.lib_system, self.games = "snes", snes
+        self.game_sel = 1
+        self.state = screen
+        if screen == "remove":
+            self.plan = {
+                "system": "snes", "name": snes[1]["name"], "rel": snes[1]["rel"],
+                "image": snes[1]["image"], "folder": "/userdata/roms/snes", "missing": False,
+                "roms": [snes[1]["path"]], "media": ["image.png", "thumb.png", "video.mp4"],
+                "saves": ["a.srm", "a.state1"], "entries": [snes[1]["rel"]], "menu": 1,
+                "settings": [("knulli.conf", 1)], "collections": [("custom-best.cfg", 1)],
+                "rom_size": 4194304, "media_size": 2411724, "save_size": 140000}
+
 
 SCREENS = ("home", "keyboard", "results", "detail", "consoles", "sources",
-           "install", "done", "error")
+           "install", "done", "error", "library", "games", "remove")
 
 
 def parse_args(argv):
@@ -4862,6 +5708,8 @@ def main(argv):
         app.setup_demo(args.screen or "results")
     elif args.screen in ("install", "done", "error"):
         app.state = "install"          # nothing to show without --demo, but it draws
+    elif args.screen in ("library", "games", "remove"):
+        app.open_library()             # the real folders under --roms
     elif args.screen:
         app.state = args.screen
 

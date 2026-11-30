@@ -1716,7 +1716,7 @@ class SourcePickerTests(unittest.TestCase):
         rs.schedule_menu_reload = lambda log: True       # no real reload watcher
         try:
             for state in ("home", "consoles", "sources", "results", "detail",
-                          "keyboard"):
+                          "keyboard", "library", "games", "remove"):
                 for button in ("a", "b", "x", "y", "start", "select", "l1", "r1",
                                "up", "down", "left", "right"):
                     self.app.state = state
@@ -1963,6 +1963,301 @@ class TextLayoutTests(unittest.TestCase):
         lines = rs.wrap(self.font, "x" * 300, 100)
         self.assertGreater(len(lines), 1)
         self.assertTrue(all(self.font.size(line)[0] <= 100 for line in lines))
+
+
+def write(path, data=b"x" * 2048):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb" if isinstance(data, bytes) else "w") as f:
+        f.write(data)
+
+
+class MyGamesTests(unittest.TestCase):
+    """Browsing the console folders and removing a game with everything it has."""
+
+    EXTS = {"snes": [".sfc", ".smc"], "psx": [".cue", ".bin", ".chd", ".m3u"],
+            "pygame": [".pygame"], "gba": [".gba"]}
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.userdata = os.path.join(self.tmp.name, "userdata")
+        self.roms = os.path.join(self.userdata, "roms")
+        snes = os.path.join(self.roms, "snes")
+        self.smw = os.path.join(snes, "Super Mario World (USA).sfc")
+        self.smw2 = os.path.join(snes, "Super Mario World 2 (USA).sfc")
+        write(self.smw)
+        write(self.smw2)
+        write(os.path.join(snes, "_info.txt"), "about this system")
+        for name in ("Super Mario World (USA)-image.png", "Super Mario World (USA)-thumb.png",
+                     "Super Mario World 2 (USA)-image.png", "Star Fox (USA)-image.png"):
+            write(os.path.join(snes, "images", name))
+        write(os.path.join(snes, "videos", "Super Mario World (USA)-video.mp4"))
+        write(os.path.join(snes, "gamelist.xml"), """<?xml version="1.0"?>
+<gameList>
+\t<game>
+\t\t<path>./Super Mario World (USA).sfc</path>
+\t\t<name>Super Mario World</name>
+\t\t<image>./images/Super Mario World (USA)-image.png</image>
+\t\t<video>./videos/Super Mario World (USA)-video.mp4</video>
+\t\t<playcount>3</playcount>
+\t</game>
+\t<game>
+\t\t<path>./Super Mario World 2 (USA).sfc</path>
+\t\t<name>Yoshi's Island</name>
+\t\t<image>./images/Super Mario World 2 (USA)-image.png</image>
+\t</game>
+\t<game>
+\t\t<path>./Star Fox (USA).sfc</path>
+\t\t<name>Star Fox</name>
+\t\t<image>./images/Star Fox (USA)-image.png</image>
+\t</game>
+</gameList>
+""")
+        saves = os.path.join(self.userdata, "saves", "snes")
+        for name in ("Super Mario World (USA).srm", "Super Mario World (USA).state1",
+                     "Super Mario World (USA).state1.png", "Super Mario World 2 (USA).srm",
+                     "Star Fox (USA).srm"):
+            write(os.path.join(saves, name))
+        self.conf = os.path.join(self.userdata, "system", "knulli.conf")
+        write(self.conf, 'global.ratio=auto\nsnes["Super Mario World (USA).sfc"].core=snes9x\n'
+                         'snes["Super Mario World 2 (USA).sfc"].core=bsnes\n')
+        self.coll = os.path.join(self.userdata, rs.COLLECTIONS_DIR, "custom-best.cfg")
+        write(self.coll, "/userdata/roms/snes/Super Mario World (USA).sfc\n"
+                         "/userdata/roms/snes/Super Mario World 2 (USA).sfc\n")
+        psx = os.path.join(self.roms, "psx")
+        write(os.path.join(psx, "FF7 (USA).m3u"), "FF7 (USA) (Disc 1).cue\nFF7 (USA) (Disc 2).cue\n")
+        for n in (1, 2):
+            write(os.path.join(psx, f"FF7 (USA) (Disc {n}).cue"),
+                  f'FILE "FF7 (USA) (Disc {n}).bin" BINARY\n  TRACK 01 MODE2/2352\n')
+            write(os.path.join(psx, f"FF7 (USA) (Disc {n}).bin"))
+        write(os.path.join(psx, "Crash", "Crash.cue"),
+              'FILE "Crash (Track 1).bin" BINARY\nFILE "Crash (Track 2).bin" BINARY\n')
+        write(os.path.join(psx, "Crash", "Crash (Track 1).bin"))
+        write(os.path.join(psx, "Crash", "Crash (Track 2).bin"))
+        write(os.path.join(self.roms, "pygame", "romshelf", "romshelf.pygame"))
+        os.makedirs(os.path.join(self.roms, "gba"))              # empty: not listed
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def games(self, system):
+        return rs.scan_games(self.roms, system, self.EXTS[system])
+
+    def game(self, system, name):
+        games = self.games(system)
+        return next(g for g in games if g["name"] == name), games
+
+    def remove(self, system, name, keep_saves=False):
+        game, games = self.game(system, name)
+        plan = rs.removal_plan(self.roms, system, game, games)
+        return plan, rs.remove_game(plan, keep_saves, stamp="test")
+
+    def read(self, path):
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+
+    def test_library_lists_consoles_with_games_but_not_apps(self):
+        library = dict(rs.scan_library(self.roms, self.EXTS))
+        self.assertEqual(sorted(library), ["psx", "snes"])
+        snes = {g["name"]: g for g in library["snes"]}
+        self.assertEqual(sorted(snes), ["Star Fox", "Super Mario World", "Yoshi's Island"])
+        self.assertIsNone(snes["Star Fox"]["path"])               # the ROM is gone
+        self.assertTrue(snes["Star Fox"]["image"].endswith("Star Fox (USA)-image.png"))
+        self.assertTrue(snes["Super Mario World"]["image"].endswith("(USA)-image.png"))
+
+    def test_playlist_and_cue_files_belong_to_their_game(self):
+        psx = {g["name"]: g for g in self.games("psx")}
+        self.assertEqual(sorted(psx), ["Crash", "FF7 (USA)"])     # no discs or tracks
+        self.assertEqual(len(psx["FF7 (USA)"]["files"]), 5)       # m3u, 2 cues, 2 bins
+        self.assertEqual(psx["Crash"]["rel"], "Crash/Crash.cue")
+        self.assertEqual(psx["Crash"]["size"], 3 * 2048 - 2048 + len(
+            self.read(os.path.join(self.roms, "psx", "Crash", "Crash.cue"))))
+
+    def test_remove_takes_everything_of_one_game_only(self):
+        plan, summary = self.remove("snes", "Super Mario World")
+        snes = os.path.join(self.roms, "snes")
+        gone = [self.smw, os.path.join(snes, "images", "Super Mario World (USA)-image.png"),
+                os.path.join(snes, "images", "Super Mario World (USA)-thumb.png"),
+                os.path.join(snes, "videos", "Super Mario World (USA)-video.mp4")]
+        gone += [os.path.join(self.userdata, "saves", "snes", n) for n in (
+            "Super Mario World (USA).srm", "Super Mario World (USA).state1",
+            "Super Mario World (USA).state1.png")]
+        for path in gone:
+            self.assertFalse(os.path.exists(path), path)
+        self.assertEqual(summary["files"], len(gone))
+        self.assertEqual(summary["failed"], [])
+        # Super Mario World 2 starts with the same name and keeps all of its own
+        self.assertTrue(os.path.exists(self.smw2))
+        self.assertTrue(os.path.exists(os.path.join(snes, "images",
+                                                    "Super Mario World 2 (USA)-image.png")))
+        self.assertTrue(os.path.exists(os.path.join(self.userdata, "saves", "snes",
+                                                    "Super Mario World 2 (USA).srm")))
+        gamelist = self.read(os.path.join(snes, "gamelist.xml"))
+        self.assertNotIn("<path>./Super Mario World (USA).sfc</path>", gamelist)
+        self.assertIn("<path>./Super Mario World 2 (USA).sfc</path>", gamelist)
+        self.assertIn("<path>./Star Fox (USA).sfc</path>", gamelist)
+        self.assertNotIn("\n\n", gamelist)                     # no blank line left behind
+        self.assertTrue(os.path.exists(os.path.join(snes, "gamelist.xml.before-romshelf-test")))
+        self.assertEqual(self.read(self.conf),
+                         'global.ratio=auto\nsnes["Super Mario World 2 (USA).sfc"].core=bsnes\n')
+        self.assertEqual(self.read(self.coll),
+                         "/userdata/roms/snes/Super Mario World 2 (USA).sfc\n")
+        self.assertEqual((summary["menu"], summary["settings"], summary["collections"]),
+                         (1, 1, 1))
+        self.assertEqual([g["name"] for g in self.games("snes")], ["Star Fox", "Yoshi's Island"])
+
+    def test_plan_lists_what_will_go_without_touching_anything(self):
+        game, games = self.game("snes", "Super Mario World")
+        plan = rs.removal_plan(self.roms, "snes", game, games)
+        self.assertEqual(plan["roms"], [self.smw])
+        self.assertEqual(len(plan["media"]), 3)
+        self.assertEqual(len(plan["saves"]), 3)
+        self.assertEqual(plan["menu"], 1)
+        self.assertEqual([n for _p, n in plan["settings"]], [1])
+        self.assertEqual([n for _p, n in plan["collections"]], [1])
+        self.assertTrue(os.path.exists(self.smw))
+        self.assertIn("Super Mario World (USA).sfc", self.read(self.conf))
+
+    def test_keep_saves(self):
+        _plan, summary = self.remove("snes", "Super Mario World", keep_saves=True)
+        self.assertFalse(os.path.exists(self.smw))
+        self.assertTrue(os.path.exists(os.path.join(self.userdata, "saves", "snes",
+                                                    "Super Mario World (USA).srm")))
+        self.assertEqual(summary["files"], 4)
+
+    def test_leftovers_of_a_game_whose_rom_is_gone(self):
+        plan, _summary = self.remove("snes", "Star Fox")
+        self.assertTrue(plan["missing"])
+        self.assertEqual(plan["roms"], [])
+        snes = os.path.join(self.roms, "snes")
+        self.assertFalse(os.path.exists(os.path.join(snes, "images", "Star Fox (USA)-image.png")))
+        self.assertFalse(os.path.exists(os.path.join(self.userdata, "saves", "snes",
+                                                     "Star Fox (USA).srm")))
+        self.assertNotIn("Star Fox", self.read(os.path.join(snes, "gamelist.xml")))
+
+    def test_multi_disc_game_goes_with_all_its_discs(self):
+        self.remove("psx", "FF7 (USA)")
+        left = sorted(os.listdir(os.path.join(self.roms, "psx")))
+        self.assertEqual(left, ["Crash"])
+
+    def test_a_game_in_its_own_folder_takes_the_folder(self):
+        self.remove("psx", "Crash")
+        self.assertFalse(os.path.exists(os.path.join(self.roms, "psx", "Crash")))
+        self.assertTrue(os.path.exists(os.path.join(self.roms, "psx", "FF7 (USA).m3u")))
+
+    def test_same_name_other_extension_keeps_the_shared_art_and_saves(self):
+        snes = os.path.join(self.roms, "snes")
+        write(os.path.join(snes, "Super Mario World (USA).smc"))
+        plan, _summary = self.remove("snes", "Super Mario World")
+        self.assertEqual(plan["media"], [])        # named after both games: stays
+        self.assertEqual(plan["saves"], [])
+        self.assertTrue(os.path.exists(os.path.join(snes, "Super Mario World (USA).smc")))
+
+    def test_a_playlist_never_reaches_outside_its_console(self):
+        write(os.path.join(self.roms, "psx", "Evil.m3u"), "../snes/Super Mario World (USA).sfc\n")
+        self.remove("psx", "Evil")
+        self.assertTrue(os.path.exists(self.smw))
+
+    def wait(self, app, done):
+        deadline = time.time() + 5
+        while not done() and time.time() < deadline:
+            app.drain_events()
+            time.sleep(0.01)
+        self.assertTrue(done())
+
+    def press(self, app, *names, held=()):
+        app.input.pressed = set(names)
+        app.input.held = set(held) | set(names)
+        app.handle_input()
+        app.input.pressed = set()
+        app.draw()
+
+    def test_remove_from_the_screens(self):
+        pygame.font.init()
+        calls = []
+        original = rs.schedule_menu_reload
+        rs.schedule_menu_reload = lambda log: calls.append(1) or True
+        try:
+            app = rs.App(pygame.Surface((rs.W, rs.H)), headless=True, roms=self.roms,
+                         offline=True)
+            app.system_exts = self.EXTS
+            app.home_sel = [t[0] for t in rs.HOME_TILES].index("MY GAMES")
+            self.press(app, "a")
+            self.assertEqual(app.state, "library")
+            self.wait(app, lambda: not app.library_loading)
+            self.assertEqual([s for s, _g in app.library], ["psx", "snes"])
+            app.lib_sel = 1
+            self.press(app, "a")
+            self.assertEqual((app.state, app.lib_system), ("games", "snes"))
+            self.press(app, "down")
+            self.assertEqual(app.games[app.game_sel]["name"], "Super Mario World")
+            self.press(app, "a")
+            self.assertEqual(app.state, "remove")
+            self.wait(app, lambda: app.plan is not None)
+            # the A that opened the screen is still down: that must not remove anything
+            for _ in range(3):
+                self.press(app, held={"a"})
+            app.hold_since = 0
+            self.press(app, held={"a"})
+            self.assertFalse(app.removing)
+            self.press(app, "x")                       # keep the saves after all
+            self.assertTrue(app.keep_saves)
+            self.press(app, "a")                       # a fresh press, then hold it
+            self.assertFalse(app.removing)
+            app.hold_since -= rs.HOLD_TO_REMOVE
+            self.press(app, held={"a"})
+            self.assertTrue(app.removing)
+            self.wait(app, lambda: not app.removing)
+            self.assertEqual(app.state, "games")
+            self.assertFalse(os.path.exists(self.smw))
+            self.assertTrue(os.path.exists(os.path.join(self.userdata, "saves", "snes",
+                                                        "Super Mario World (USA).srm")))
+            self.assertEqual([g["name"] for g in app.games], ["Star Fox", "Yoshi's Island"])
+            self.assertEqual(calls, [1])               # the menu reloads on exit
+            self.assertIn("Removed Super Mario World", app.toast[0])
+            self.press(app, "b")
+            self.assertEqual(app.state, "library")
+            self.press(app, "b")
+            self.assertEqual(app.state, "home")
+        finally:
+            rs.schedule_menu_reload = original
+
+    def test_letting_go_of_a_before_the_end_cancels(self):
+        pygame.font.init()
+        app = rs.App(pygame.Surface((rs.W, rs.H)), headless=True, roms=self.roms, offline=True)
+        game, games = self.game("snes", "Super Mario World")
+        app.games, app.lib_system, app.state = games, "snes", "remove"
+        app.plan = rs.removal_plan(self.roms, "snes", game, games)
+        self.press(app, "a")
+        self.press(app)                                # released
+        self.assertEqual(app.hold_since, 0)
+        self.assertFalse(app.removing)
+        self.press(app, "b")
+        self.assertEqual(app.state, "games")
+        self.assertTrue(os.path.exists(self.smw))
+
+    def test_demo_screens_draw(self):
+        pygame.font.init()
+        app = rs.App(pygame.Surface((rs.W, rs.H)), headless=True, roms=self.roms,
+                     offline=True, remember=False)
+        for screen in ("library", "games", "remove"):
+            app.setup_demo(screen)
+            self.assertEqual(app.state, screen)
+            app.draw()
+            app.keep_saves = True
+            app.draw()
+
+    def test_local_cover_is_read_from_disk_not_cached(self):
+        pygame.font.init()
+        path = os.path.join(self.tmp.name, "cover.png")
+        surf = pygame.Surface((20, 30))
+        pygame.image.save(surf, path)
+        images = rs.Images(rs.Http(offline=True), os.path.join(self.tmp.name, "cache"),
+                           lambda m: None)
+        deadline = time.time() + 5
+        while images.get(path, (10, 15)) is None and time.time() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(images.get(path, (10, 15)).get_size(), (10, 15))
+        self.assertEqual(os.listdir(images.dir), [])
 
 
 class CommandLineTests(unittest.TestCase):
