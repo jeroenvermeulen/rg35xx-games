@@ -105,7 +105,8 @@ APPS = {
         entry=lambda: deploy_entry("pocketcoder/deploy.sh")),
     "teletekst": dict(
         files=["teletekst.pygame"],
-        cover=[],                # no screenshot mode yet
+        # page 100 as it is now when this computer is online, else the sample page
+        cover=[["teletekst.pygame", "--screenshot", "cover.png"]],
         entry=lambda: deploy_entry("teletekst/deploy.sh")),
 }
 

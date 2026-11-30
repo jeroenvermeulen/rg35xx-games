@@ -391,10 +391,13 @@ D-pad left/right flips pages, up/down shows subpages, L1/R1 picks a link or colo
 ```sh
 ./teletekst/deploy.sh          # over SSH
 ./teletekst/deploy.sh --adb    # over USB
-.venv/bin/python teletekst/teletekst.pygame   # on a computer (opens fullscreen)
+.venv/bin/python teletekst/teletekst.pygame --windowed            # on a computer
+.venv/bin/python teletekst/teletekst.pygame --screenshot cover.png  # the menu image
 ```
 
-Pocket Coder made it under **Tools**, as `tools/teletekst` with the launcher `tools/teletekst.sh`. The deploy script moves it to Pygame the way it moved ROM Shelf and Pocket Coder back: the Tools entry and launcher go, and the old folder is deleted (or kept in `/userdata/system/backups` if it differs). It has no `--screenshot` mode yet, so its menu entry has no image.
+`--screenshot FILE` renders page 100 (or `--page N`) to a PNG and exits, without opening a display, since Knulli's SDL has no headless video driver. Without a connection, or with `--offline`, it renders a built-in sample index page instead, marked "voorbeeldpagina, geen verbinding". The deploy script makes the menu image this way on the handheld, so the cover shows page 100 as it was at install time. Off the handheld, where DejaVu Sans Mono is missing, it uses another monospace font (Menlo or Courier).
+
+Pocket Coder made it under **Tools**, as `tools/teletekst` with the launcher `tools/teletekst.sh`. The deploy script moves it to Pygame the way it moved ROM Shelf and Pocket Coder back: the Tools entry and launcher go, and the old folder is deleted (or kept in `/userdata/system/backups` if it differs).
 
 ## Menu images for your ROMs
 

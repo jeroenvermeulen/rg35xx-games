@@ -1,9 +1,20 @@
 #!/usr/bin/env python3
-"""Teletekst: a viewer for NOS Teletekst on the RG35XX (640x480)."""
+"""Teletekst: a viewer for NOS Teletekst on the RG35XX (640x480).
+
+    teletekst.pygame [--windowed] [--page N]
+    teletekst.pygame --screenshot FILE [--page N] [--offline]
+
+  --windowed         run in a window instead of fullscreen
+  --page N           start on page N (default 100)
+  --screenshot FILE  render the page to FILE (a PNG, for the menu) and exit,
+                     without opening a display. Without a connection, or with
+                     --offline, it renders a built-in sample page instead.
+"""
 import json
 import os
 import queue
 import re
+import sys
 import threading
 import time
 import urllib.error
@@ -34,7 +45,17 @@ BTN = {3: "A", 4: "B", 5: "Y", 6: "X", 7: "L1", 8: "R1",
 
 FONT_PATHS = ["/usr/share/fonts/dejavu/DejaVuSansMono-Bold.ttf",
               "/usr/share/fonts/dejavu/DejaVuSansMono.ttf"]
-FONT_PATH = next((p for p in FONT_PATHS if os.path.exists(p)), None)
+
+
+def font_path():
+    """The device's DejaVu Sans Mono, else a monospace font of this computer:
+    a proportional one, stretched to the cell, turns i and l into blocks."""
+    found = next((p for p in FONT_PATHS if os.path.exists(p)), None)
+    return found or pygame.font.match_font("dejavusansmono,menlo,couriernew,monospace",
+                                           bold=True)
+
+
+FONT_PATH = font_path()
 
 HELP = [
     "D-pad left/right  previous/next page",
@@ -107,6 +128,52 @@ def parse_page(content):
     return rows, links
 
 
+def fetch_now(page):
+    """Fetch one page and wait for it: (data, None) or (None, error message)."""
+    q = queue.Queue()
+    fetch(page, 0, q)
+    _, _, data, err = q.get()
+    return data, err
+
+
+def sample_page():
+    """A made-up index page in the NOS JSON format, for --screenshot --offline."""
+    def span(text, fg="white", bg=None):
+        cls = fg + (" bg-" + bg if bg else "")
+        return '<span class="%s ">%s</span>' % (cls, text)
+
+    def link(page, fg="yellow"):
+        return span('<a class="%s" href="#%s">%s</a>' % (fg, page, page), fg)
+
+    def blocks(code, n):
+        return "&#x%X;" % (0xF000 + code) * n
+
+    index = [("Nieuws", "101", "Tv-gids", "200"),
+             ("Binnenland", "104", "Radio", "300"),
+             ("Buitenland", "130", "Economie", "500"),
+             ("Politiek", "160", "Sport", "601"),
+             ("Cultuur", "180", "Weer", "702"),
+             ("Uitgelicht", "190", "Verkeer", "730")]
+    rows = [" " * 21 + span(" NOS Teletekst", "green") + span(" " + link("100") + " "),
+            " " + span(blocks(0x70, 38), "blue"),               # lower third: band top
+            " " + span(" " * 15 + "TELETEKST" + " " * 14, "white", "blue"),
+            " " + span(blocks(0x23, 38), "blue"),               # upper third: band bottom
+            ""]
+    for left, lp, right, rp in index:
+        rows.append(" " + span(left.ljust(15, "."), "cyan") + " " + link(lp)
+                    + "   " + span(right.ljust(13, "."), "cyan") + " " + link(rp))
+        rows.append("")
+    rows += [""] * (ROWS - 2 - len(rows))
+    rows.append("  " + span("voorbeeldpagina, geen verbinding", "magenta"))
+    fast = [("nieuws", "101", "red"), ("sport", "601", "green"),
+            ("tv gids", "200", "yellow"), ("weer", "702", "cyan")]
+    rows.append(" " + "  ".join(span('<a class="%s" href="#%s">%s</a>' % (c, pg, t), c)
+                                 for t, pg, c in fast))
+    return {"prevPage": "", "nextPage": "101", "prevSubPage": "", "nextSubPage": "",
+            "fastTextLinks": [{"title": t, "page": pg} for t, pg, _ in fast],
+            "content": "\n".join(rows)}
+
+
 def fetch(page, req, q):
     try:
         r = urllib.request.Request(URL + page, headers={"User-Agent": UA})
@@ -169,12 +236,11 @@ class Painter:
 
 # ---------------------------------------------------------------- app
 class App:
-    def __init__(self):
-        pygame.init()
-        self.screen = pygame.display.set_mode((W, H), pygame.FULLSCREEN)
-        pygame.mouse.set_visible(False)
-        pygame.joystick.init()
-        self.joys = [pygame.joystick.Joystick(i) for i in range(pygame.joystick.get_count())]
+    def __init__(self, screen, headless=False):
+        """Draws on screen; headless (for --screenshot) never touches the display."""
+        self.screen = screen
+        self.headless = headless
+        self.joys = []
         self.p = Painter()
         self.small = pygame.font.Font(FONT_PATH, 15)
         self.page_surf = pygame.Surface((W, PAGE_H))
@@ -194,8 +260,6 @@ class App:
         self.held = set()
         self.last_load = time.time()
         self.running = True
-        self.set_status("Menu: help", until=3)
-        self.go("100", push=False)
 
     # ---- state
     def set_status(self, msg, err=False, until=2.5):
@@ -439,7 +503,8 @@ class App:
             pygame.draw.rect(s, COLORS["yellow"], box, 2)
             for i, line in enumerate(HELP):
                 s.blit(self.small.render(line, True, COLORS["white"]), (box.x + 18, box.y + 15 + 24 * i))
-        pygame.display.flip()
+        if not self.headless:
+            pygame.display.flip()
 
     def run(self):
         clock = pygame.time.Clock()
@@ -456,5 +521,48 @@ class App:
         pygame.quit()
 
 
+def screenshot(path, page="100", offline=False):
+    """Render page (or the sample page) to path without opening a display:
+    Knulli's SDL has no headless video driver, but fonts and Surfaces work."""
+    pygame.font.init()
+    app = App(pygame.Surface((W, H)), headless=True)
+    data, err = (None, "offline") if offline else fetch_now(page)
+    if data is None:
+        if not offline:
+            print("teletekst: %s, using the sample page" % err, file=sys.stderr)
+        page, data = "100", sample_page()
+    app.apply(page, data, push=False)
+    app.draw()
+    pygame.image.save(app.screen, path)
+
+
+def main(argv):
+    def opt(name, default=None):
+        if name in argv:
+            i = argv.index(name)
+            if i + 1 >= len(argv):
+                raise SystemExit("%s needs a value\n%s" % (name, __doc__))
+            return argv[i + 1]
+        return default
+
+    page = opt("--page", "100")
+    if not re.fullmatch(r"[1-8]\d\d(-\d+)?", page):
+        raise SystemExit("--page wants a page number like 100 or 101-2")
+    shot = opt("--screenshot")
+    if shot:
+        screenshot(shot, page, offline="--offline" in argv)
+        return
+    pygame.init()
+    flags = 0 if "--windowed" in argv else pygame.FULLSCREEN
+    screen = pygame.display.set_mode((W, H), flags)
+    pygame.mouse.set_visible(False)
+    pygame.joystick.init()
+    app = App(screen)
+    app.joys = [pygame.joystick.Joystick(i) for i in range(pygame.joystick.get_count())]
+    app.set_status("Menu: help", until=3)
+    app.go(page, push=False)
+    app.run()
+
+
 if __name__ == "__main__":
-    App().run()
+    main(sys.argv[1:])

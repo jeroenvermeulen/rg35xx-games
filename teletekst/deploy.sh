@@ -32,6 +32,9 @@ fi
 # what runs on the device once the files are there
 REMOTE=$(cat <<'REMOTE'
 set -e
+cd /userdata/roms/pygame/teletekst
+# Cover: page 100 as it is now, or the built-in sample page when offline.
+python3 teletekst.pygame --screenshot cover.png >/dev/null || echo "   (cover image failed, continuing)"
 ENTRY='<game>
   <path>./teletekst/teletekst.pygame</path>
   <name>Teletekst</name>
@@ -39,6 +42,7 @@ ENTRY='<game>
   <developer>Claude &amp; you</developer>
   <genre>Utility</genre>
   <players>1</players>
+  <image>./teletekst/cover.png</image>
 </game>'
 python3 /tmp/install_in_pygame.py teletekst "$ENTRY"
 rm -f /tmp/install_in_pygame.py
@@ -52,7 +56,7 @@ if [[ $USE_ADB == 1 ]]; then
   adb shell "mkdir -p '$DEST'"
   adb push "$SRC/$NAME.pygame" "$DEST/" >/dev/null
   adb push "$HELPER" /tmp/install_in_pygame.py >/dev/null
-  echo "==> Adding Teletekst to the Pygame menu"
+  echo "==> Rendering a cover image and adding Teletekst to the Pygame menu"
   TMP=$(mktemp)
   printf '%s\n' "$REMOTE" > "$TMP"
   adb push "$TMP" /tmp/teletekst-setup.sh >/dev/null
@@ -63,7 +67,7 @@ else
   "${SSH[@]}" "$HOST" "mkdir -p '$DEST'" || { echo "ERROR connecting over SSH"; exit 1; }
   "${SCP[@]}" "$SRC/$NAME.pygame" "$HOST:$DEST/" || { echo "ERROR copying using SCP"; exit 1; }
   "${SCP[@]}" "$HELPER" "$HOST:/tmp/install_in_pygame.py" || { echo "ERROR copying using SCP"; exit 1; }
-  echo "==> Adding Teletekst to the Pygame menu"
+  echo "==> Rendering a cover image and adding Teletekst to the Pygame menu"
   printf '%s\n' "$REMOTE" | "${SSH[@]}" "$HOST" bash -s || { echo "ERROR setting up over SSH"; exit 1; }
 fi
 

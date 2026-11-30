@@ -132,6 +132,22 @@ class InstallInPygameTest(unittest.TestCase):
         self.assertFalse((self.roms / "tools" / "demo.sh").exists())
         self.assertFalse((self.roms / "backups").exists())
 
+    def test_existing_entry_without_image_gets_one(self):
+        gl = self.roms / "pygame" / "gamelist.xml"
+        gl.write_text(PYGAME_GAMELIST.replace(
+            "</gameList>", "\t<game>\n\t\t<path>./demo/demo.pygame</path>\n"
+            "\t\t<name>Demo</name>\n\t\t<playcount>3</playcount>\n\t</game>\n</gameList>"))
+        self.install()
+        games = self.pygame_games()
+        self.assertEqual(len(games), 2)
+        self.assertEqual(games[1].findtext("image"), "./demo/cover.png")
+        self.assertEqual(games[1].findtext("playcount"), "3")
+        self.assertIn("\t\t<path>./demo/demo.pygame</path>\n\t\t<image>", gl.read_text())
+        self.assertTrue((self.roms / "pygame" / "gamelist.xml.before-demo").exists())
+        before = gl.read_text()
+        self.install()                                       # only once
+        self.assertEqual(gl.read_text(), before)
+
     def test_second_run_changes_nothing(self):
         self.tools_install()
         self.install()

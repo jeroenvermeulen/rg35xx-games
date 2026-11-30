@@ -8,7 +8,9 @@ ENTRY is its <game> element for pygame/gamelist.xml, with
 <path>./NAME/NAME.pygame</path>.
 
 1. Adds ENTRY to pygame/gamelist.xml, unless the app is in it already. The
-   gamelist is backed up first, as gamelist.xml.before-NAME.
+   gamelist is backed up first, as gamelist.xml.before-NAME. An entry that is
+   there already only gets ENTRY's <image> when it has none (Teletekst was
+   first installed without a cover).
 2. For a while ROM Shelf and Pocket Coder were installed under Tools, as the
    folder tools/NAME started by the launcher tools/NAME.sh, and Pocket Coder
    made Teletekst there the same way. When that install is still there, it is
@@ -101,11 +103,31 @@ def write_with_backup(path, text, backup):
         f.write(text)
 
 
-def add_entry(gamelist, entry, backup, old_block=None):
+def add_image(text, block, entry):
+    """text with entry's <image> added to block, if block has none; else None."""
+    image = re.search(r"<image>.*?</image>", entry)
+    if not image or re.search(r"<image\b", block.group(0)):
+        return None
+    game = block.group(0)
+    path = re.search(r"([ \t]*)<path>.*?</path>[ \t]*\n", game)
+    if path:            # on its own line after <path>, indented the same way
+        game = game[:path.end()] + path.group(1) + image.group(0) + "\n" + game[path.end():]
+    else:
+        i = game.rfind("</game>")
+        game = game[:i] + image.group(0) + game[i:]
+    return text[:block.start()] + game + text[block.end():]
+
+
+def add_entry(gamelist, entry, backup, old_block=None, log=print):
     """Add entry (with old_block's play stats) unless its <path> is listed. True if added."""
     text = read_gamelist(gamelist)
     rel = re.search(r"<path>(.*?)</path>", entry).group(1)
-    if game_block(text, rel):
+    block = game_block(text, rel)
+    if block:
+        with_image = add_image(text, block, entry)
+        if with_image:
+            write_with_backup(gamelist, with_image, backup)
+            log("   added the menu image to the Pygame menu entry")
         return False
     i = text.rfind("</gameList>")
     if i < 0:
@@ -162,7 +184,7 @@ def install(name, entry, roms="/userdata/roms", log=print,
             log(f"   removed the Tools menu entry (backup: gamelist.xml.before-{name}-move)")
 
     if add_entry(os.path.join(pygame_sys, "gamelist.xml"), entry,
-                 os.path.join(pygame_sys, f"gamelist.xml.before-{name}"), old_block):
+                 os.path.join(pygame_sys, f"gamelist.xml.before-{name}"), old_block, log):
         log("   added the Pygame menu entry")
 
     # The launcher: delete it if it's ours, else keep it with the backups.
