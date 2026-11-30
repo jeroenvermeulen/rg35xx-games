@@ -7,7 +7,8 @@ Built for the Anbernic RG35XX-2024 running Knulli, as a game of Knulli's
 
 Browse and search happen on https://www.romspedia.com (its public search and
 game/console pages), https://www.emu-land.net (its English catalogue),
-https://www.romsgames.net or https://www.planetemu.net. The active one is the
+https://www.romsgames.net or https://www.planetemu.net, or the archive.org
+sets themselves (Amiga WHDLoad, A1200, CD32 and CDTV). The active one is the
 "source", shown as a tile on the home screen and picked on the sources screen
 (X, or L1/R1 to switch without leaving the list). The ROM file itself comes from
 the Internet Archive "no-intro" sets: the stores only hand out their own
@@ -54,8 +55,8 @@ Command line:
   --demo                fill the screens with demo data
   --wait SECONDS        keep loading (images, details) before the screenshot
   --roms DIR            ROM root (default /userdata/roms)
-  --source NAME         source: romspedia (default), emuland, romsgames or
-                        planetemu
+  --source NAME         source: romspedia (default), emuland, romsgames,
+                        planetemu or archive
   --offline             never touch the network (demo/testing)
   --frames N            stop after N frames (headless smoke test)
 """
@@ -440,9 +441,18 @@ SOURCES = {
     "pcenginecd": ["nec-pc-engine-cd-turbografx-cd-redump-collection"],
     "neogeocd": ["snk-neo-geo-cd-redump-collection"],
     "cdi": ["philips-cd-i-redump-collection"],
+    # WHDLoad: one .lha or .zip per game, saved as is; Knulli's Amiberry boots
+    # a .lha, or a .zip with the game's .info at its root, straight away.
+    # AGA versions go to amiga1200 (see WHD_SYSTEMS).
+    "amiga500": ["Amiga_WHD_Games"],
+    "amiga1200": ["Amiga_WHD_Games"],
+    # CD systems no store lists; browsed with the archive.org source.
+    # Redump zips (cue + bin tracks); the CHD collection is login-only.
+    "amigacd32": ["REDUMP_Commodore_-_Amiga_CD32"],
+    "amigacdtv": ["cdtv-1g1r-mattb258_202611"],
 }
 # Files in a set that are the ROM itself, saved as they are.
-DIRECT_EXTS = (".chd",)
+DIRECT_EXTS = (".chd", ".lha")
 # A Redump game on several discs: "Final Fantasy VII (USA) (Disc 2).zip".
 DISC_RE = re.compile(r"\s*\(Disc (\d+)\)", re.I)
 # Systems whose emulator will not start without a BIOS the user supplies in
@@ -467,6 +477,22 @@ BIOS_NEEDS = {
     "lynx": [("lynxboot.img", ["lynxboot.img"])],
     "atari5200": [("5200.rom", ["5200.rom"])],
     "intellivision": [("exec.bin", ["exec.bin"]), ("grom.bin", ["grom.bin"])],
+    # Amiberry reads Kickstarts from bios/amiga/ and falls back to AROS without
+    # one, which many games don't run on. Any Kickstart will do for WHDLoad.
+    "amiga500": [("amiga/kick34005.A500", ["amiga/" + f for f in (
+        "kick34005.A500", "kick37175.A500", "kick40063.A600", "kick40068.A1200",
+        "amiga-os-130.rom", "amiga-os-204.rom", "amiga-os-310-a600.rom",
+        "amiga-os-310-a1200.rom")])],
+    "amiga1200": [("amiga/kick40068.A1200", ["amiga/" + f for f in (
+        "kick40068.A1200", "kick39106.A1200", "amiga-os-310-a1200.rom",
+        "amiga-os-300-a1200.rom")])],
+    "amigacd32": [("amiga/kick40060.CD32", ["amiga/kick40060.CD32",
+                                            "amiga/amiga-os-310-cd32.rom"]),
+                  ("amiga/kick40060.CD32.ext", ["amiga/kick40060.CD32.ext",
+                                                "amiga/amiga-ext-310-cd32.rom"])],
+    "amigacdtv": [("amiga/kick34005.A500", ["amiga/kick34005.A500",
+                                            "amiga/amiga-os-130.rom"]),
+                  ("amiga/kick34005.CDTV", ["amiga/kick34005.CDTV"])],
 }
 EUROPE_RE = re.compile(r"\b(europe|uk|germany|france|spain|italy|netherlands|sweden|"
                        r"australia|pal)\b|\(e\)", re.I)
@@ -522,13 +548,17 @@ SYSTEM_EXTS = {
     "intellivision": [".int", ".bin", ".rom", ".itv"],
     "mame": [".zip"],
     "neogeo": [".zip"],
+    "amiga500": [".lha", ".zip"],
+    "amiga1200": [".lha", ".zip"],
+    "amigacd32": [".chd", ".cue", ".iso", ".bin"],
+    "amigacdtv": [".chd", ".cue", ".iso", ".bin"],
     "zxspectrum": [".tzx", ".tap", ".z80", ".scl", ".trd"],
 }
 IGNORED_EXTS = {".txt", ".nfo", ".diz", ".md", ".xml", ".dat", ".sbi", ".jpg",
                 ".jpeg", ".png", ".gif", ".pdf", ".url", ".html", ".htm"}
 # Games made of several files (a cue sheet with its tracks, or several discs).
 MULTI_FILE = {"psx", "saturn", "dreamcast", "segacd", "psp", "mame", "neogeo",
-              "atarist"}
+              "atarist", "amigacd32", "amigacdtv"}
 MIN_ROM_SIZE = 512        # anything smaller is an empty or broken leftover
 
 # ---------------------------------------------------------------- colours ----
@@ -802,11 +832,13 @@ def unbrand(key):
     return key
 
 
-def match_rom(wanted, names, fuzzy=True):
+def match_rom(wanted, names, fuzzy=True, squash=False):
     """The no-intro file that belongs to `wanted`, or None.
 
     names are archive file names ("Super Mario World (USA).zip"), possibly with
     a folder in front ("mnt/user/ROMS/Nintendo/N64/Super Mario 64 (USA).zip").
+    squash also compares titles with the spaces taken out, for sets whose
+    names run words together (WHDLoad's "KingsQuest3" for "King's Quest III").
     """
     key = norm(wanted)
     if not key:
@@ -831,6 +863,21 @@ def match_rom(wanted, names, fuzzy=True):
     branded = [n for n, k in entries if unbrand(k) == bare]
     if branded:
         return _best(wanted, branded)
+    if squash:
+        flat = key.replace(" ", "")
+        same = [n for n, k in entries if k.replace(" ", "") == flat]
+        if same:
+            return _best(wanted, same)
+        # "King's Quest III - To Heir Is Human" -> "KingsQuest3": the file is
+        # the title up to a word break, with the same numbers (no sequels).
+        words = key.split()
+        heads = {"".join(words[:i]) for i in range(1, len(words))}
+        shorts = {}
+        for n, k in entries:
+            if k.replace(" ", "") in heads and numbers(k) == numbers(key):
+                shorts.setdefault(k, []).append(n)
+        if len(shorts) == 1:
+            return _best(wanted, next(iter(shorts.values())))
     want_title = title(wanted)
     want_nums = numbers(key)
     # "Super Mario World" -> "Super Mario World - ..." / "... : ..." subtitle,
@@ -870,6 +917,48 @@ def match_rom(wanted, names, fuzzy=True):
         if close:
             return _best(wanted, by_key[close[0]])
     return None
+
+
+# Systems whose source is a WHDLoad set ("KingsQuest3_v1.1_0521.lha"), and
+# whether they take the AGA (A1200) versions or the rest.
+WHD_SYSTEMS = {"amiga500": False, "amiga1200": True}
+# An Amiga game a store lists with no A500 version may have an AGA one.
+WHD_FALLBACK = {"amiga500": "amiga1200"}
+# Versions for other machines (CD32, CDTV, Arcadia), never used.
+WHD_SKIP = {"cd32", "cdtv", "cd", "arcadia"}
+WHD_LANGS = {"de", "fr", "pl", "cz", "es", "it", "dk", "fi", "gr", "hu", "se",
+             "nl", "no", "pt", "ru", "sv", "cro", "sk"}
+
+
+def whd_title(name):
+    """'Kings Quest 3' for 'KingsQuest3_v1.1_0521.lha'."""
+    head = strip_ext(os.path.basename(name)).split("_")[0]
+    return re.sub(r"(?<=[a-z])(?=[A-Z0-9])|(?<=[A-Z0-9])(?=[A-Z][a-z])", " ", head).strip()
+
+
+def whd_files(names, aga=False):
+    """{'Kings Quest 3.lha': real name}: one file per game, A500 or AGA.
+
+    Of several versions the English one with the fewest extras (NTSC, 512k,
+    NoMusic...) and the highest version number wins, a .lha before a .zip.
+    """
+    best = {}
+    for name in names:
+        if not name.lower().endswith((".lha", ".zip")):
+            continue
+        parts = strip_ext(os.path.basename(name)).split("_")[1:]
+        version = next((p for p in parts if re.match(r"v\d", p, re.I)), "v0")
+        extra = [p.lower() for p in parts
+                 if p != version and not p.isdigit()]
+        if WHD_SKIP & set(extra) or ("aga" in extra) != aga:
+            continue
+        nums = tuple(int(x) for x in re.findall(r"\d+", version))
+        rank = (len(WHD_LANGS & set(extra)), "ntsc" in extra, len(extra),
+                tuple(-x for x in nums), not name.lower().endswith(".lha"))
+        pretty = whd_title(name)
+        if pretty and (pretty not in best or rank < best[pretty][0]):
+            best[pretty] = (rank, name)
+    return {pretty + ".lha": name for pretty, (_rank, name) in best.items()}
 
 
 # ---------------------------------------------------------------- parsing ----
@@ -1709,8 +1798,102 @@ class PlanetEmu(LetterCatalogue):
         return parse_planetemu_cards(page, PLANETEMU_SLUGS[slug])
 
 
+# Systems no store lists (or lists as one "Amiga"), browsed straight from
+# their archive.org set. The slug is the Knulli system itself.
+ARCHIVE_CONSOLES = [
+    ("amiga500", "Amiga (WHDLoad)", "amiga500", "AMI"),
+    ("amiga1200", "Amiga 1200 (AGA)", "amiga1200", "A1200"),
+    ("amigacd32", "Amiga CD32", "amigacd32", "CD32"),
+    ("amigacdtv", "Amiga CDTV", "amigacdtv", "CDTV"),
+]
+ARCHIVE_SLUGS = slug_map(ARCHIVE_CONSOLES)
+add_labels(ARCHIVE_CONSOLES)
+
+
+class ArchiveCatalogue(Catalogue):
+    """The archive.org sets themselves, for systems the stores don't cover.
+
+    A game is one file (or one multi-disc set) of the system's set; the box art
+    is libretro-thumbnails' when it has the file. There are no descriptions or
+    ratings. `source` (the ArchiveSource) is set by the app.
+    """
+
+    key = "archive"
+    label = "archive.org"
+    short = "IA"
+    note = "Amiga 1200, CD32 and CDTV"
+    base = ARCHIVE
+    consoles = ARCHIVE_CONSOLES
+    slugs = ARCHIVE_SLUGS
+    PER_PAGE = 40
+    source = None
+
+    def __init__(self, http):
+        super().__init__(http)
+        self._cards = {}
+
+    def cards(self, system):
+        """Every game of a system's set as cards, A-Z (cached per session)."""
+        if system in self._cards:
+            return self._cards[system]
+        if not self.source:
+            raise HttpError("no archive.org source")
+        try:
+            files = self.source.files(system)
+        except SourceError as e:
+            raise HttpError(str(e))
+        sizes = {f[0]: f[1] for f in files}
+        short = system_short(system)
+        found = {}
+        if system in WHD_SYSTEMS:
+            for pretty, real in whd_files(list(sizes), WHD_SYSTEMS[system]).items():
+                found[strip_ext(pretty)] = (real, sizes[real])
+        else:
+            exts = tuple(SYSTEM_EXTS.get(system, [])) + (".zip", ".7z")
+            for name, size in sizes.items():
+                if not name.lower().endswith(exts):
+                    continue
+                game = strip_ext(DISC_RE.sub("", os.path.basename(name))).strip()
+                first, total = found.get(game, (name, 0))
+                if DISC_RE.search(name) and DISC_RE.search(name).group(1) == "1":
+                    first = name
+                found[game] = (first, total + size)
+        cards = []
+        for game, (real, size) in found.items():
+            art = libretro_boxart_urls(system, real)
+            cards.append({"name": game, "url": "", "image": art[0] if art else "",
+                          "system": system, "console": short, "file": real,
+                          "size": human_size(size) if size else "",
+                          "region": ", ".join(t.title() for t in tags(game))})
+        cards.sort(key=lambda c: norm(c["name"]))
+        self._cards[system] = cards
+        return cards
+
+    def search(self, query):
+        want = norm(query).replace(" ", "")
+        hits = []
+        for system in self.slugs:
+            try:
+                hits.extend(c for c in self.cards(system)
+                            if want in norm(c["name"]).replace(" ", ""))
+            except HttpError:
+                continue
+        return hits[:self.MAX_HITS]
+
+    def console(self, slug, page=1):
+        cards = self.cards(slug)
+        pages = max(1, (len(cards) + self.PER_PAGE - 1) // self.PER_PAGE)
+        page = clamp(int(page), 1, pages)
+        return cards[(page - 1) * self.PER_PAGE:page * self.PER_PAGE], page, pages
+
+    def details(self, card):
+        return dict(card, desc=f"From the archive.org set, file {card.get('file', '')}. "
+                               "No description: this source has only the file list.")
+
+
 # The source picker's order; the first one is the default.
-CATALOGUES = {cls.key: cls for cls in (Romspedia, EmuLand, RomsGames, PlanetEmu)}
+CATALOGUES = {cls.key: cls for cls in (Romspedia, EmuLand, RomsGames, PlanetEmu,
+                                       ArchiveCatalogue)}
 DEFAULT_CATALOGUE = next(iter(CATALOGUES))
 
 
@@ -1810,9 +1993,13 @@ class ArchiveSource:
     def find(self, system, name, refresh=False, alternates=None):
         files = self.files(system, refresh)
         names = [f[0] for f in files]
+        whd = whd_files(names, WHD_SYSTEMS[system]) if system in WHD_SYSTEMS else None
         match = None
         for candidate in [name] + [a for a in (alternates or []) if a]:
-            match = match_rom(candidate, names)
+            if whd is not None:
+                match = whd.get(match_rom(candidate, list(whd), squash=True))
+            else:
+                match = match_rom(candidate, names)
             if match:
                 break
         if not match:
@@ -1921,6 +2108,8 @@ LIBRETRO_REPOS = {
     "virtualboy": ["Nintendo_-_Virtual_Boy"],
     "wswan": ["Bandai_-_WonderSwan", "Bandai_-_WonderSwan_Color"],
     "wswanc": ["Bandai_-_WonderSwan_Color", "Bandai_-_WonderSwan"],
+    "amigacd32": ["Commodore_-_CD32"],
+    "amigacdtv": ["Commodore_-_CDTV"],
 }
 
 
@@ -2012,6 +2201,8 @@ def archive_kind(path):
         return "rar"
     if head[:8] == b"MComprHD":
         return "chd"                       # a disc image, not an archive
+    if head[2:3] == b"-" and head[3:4] == b"l" and head[6:7] == b"-":
+        return "lha"                       # an Amiga WHDLoad game, loaded as is
     return ""
 
 
@@ -2050,8 +2241,8 @@ def extract_archive(path, dest, progress=None):
     """Extract `path` into `dest` (flattened, no traversal). Returns file paths."""
     os.makedirs(dest, exist_ok=True)
     kind = archive_kind(path)
-    if kind == "chd":                      # nothing to unpack: it is the ROM
-        target = os.path.join(dest, "disc.chd")
+    if kind in ("chd", "lha"):             # nothing to unpack: it is the ROM
+        target = os.path.join(dest, "disc.chd" if kind == "chd" else "game.lha")
         shutil.move(path, target)
         if progress:
             progress(1.0)
@@ -2089,8 +2280,14 @@ def extract_archive(path, dest, progress=None):
             return _flatten(dest)
         except zipfile.BadZipFile as e:
             raise InstallError(f"broken zip: {e}")
-    if kind in ("7z", "rar"):
-        tool = archive_tool()
+        except NotImplementedError:
+            # a compression Python lacks (Zstandard in some Redump zips):
+            # libarchive's bsdtar reads those, 7z does not
+            shutil.rmtree(dest, ignore_errors=True)
+            os.makedirs(dest, exist_ok=True)
+            kind = "zip+"
+    if kind in ("7z", "rar", "zip+"):
+        tool = shutil.which("bsdtar") if kind == "zip+" else archive_tool()
         if not tool:
             raise InstallError(f"the archive is {kind.upper()}, but this device has no "
                                "7z/bsdtar to unpack it")
@@ -2268,9 +2465,14 @@ def install_game(roms, system, archive_path, archive_name, name, cover=None,
     base = safe_name(strip_ext(os.path.basename(archive_name)), fallback="game")
     work = _fresh_dir(os.path.join(cache_dir or folder, "tmp"), archive_path)
     try:
-        step("Extracting", 0.0, "Unpacking the archive")
-        paths = extract_archive(archive_path, work,
-                                lambda f: step("Extracting", f, "Unpacking the archive"))
+        if system in WHD_SYSTEMS:
+            # a WHDLoad .lha or .zip is the game itself: Amiberry boots it
+            paths = [os.path.join(work, "game" + file_ext(archive_name))]
+            shutil.move(archive_path, paths[0])
+        else:
+            step("Extracting", 0.0, "Unpacking the archive")
+            paths = extract_archive(archive_path, work,
+                                    lambda f: step("Extracting", f, "Unpacking the archive"))
         keep = pick_rom_files(paths, system)
         exts = SYSTEM_EXTS.get(system) or []
         if exts and file_ext(keep[0]) not in exts:
@@ -2725,6 +2927,8 @@ class App:
         self.catalogue = catalogue if catalogue in self.catalogues else DEFAULT_CATALOGUE
         self.consoles = self.available_consoles()
         self.source = ArchiveSource(self.cache, self.http, self.log)
+        for catalog in self.catalogues.values():
+            catalog.source = self.source   # the archive.org source browses its sets
         self.images = Images(self.http, self.cache, self.log)
         self.input = Input()
         self.snd = Sounds(not headless)
@@ -3147,6 +3351,13 @@ class App:
                                    "Add one in .romshelf/sources.json")
             report("Looking up", 0.02, "Reading the archive.org file list")
             match = self.source.find(system, name, alternates=info.get("alts"))
+            other = WHD_FALLBACK.get(system)
+            if not match and other and self.source.items(other):
+                # e.g. an Amiga game that only exists as an AGA (A1200) version
+                match = self.source.find(other, name, alternates=info.get("alts"))
+                if match:
+                    system, console = other, system_label(other) or other
+                    info = dict(info, system=system, console=system_short(other))
             if not match:
                 raise InstallError(f"'{name}' is not in the {console} set on archive.org, "
                                    "so there is nothing to download")
