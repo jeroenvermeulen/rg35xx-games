@@ -176,6 +176,8 @@ For a while ROM Shelf and Pocket Coder were installed under **Tools**, as `/user
 | Open the source picker | X (home or consoles) |
 | Switch source in place | L1 / R1 (home or consoles) |
 | Refresh the menu & exit (home / done screen) | Y |
+| Remove a game (remove screen) | hold A |
+| Keep / delete its saves (remove screen) | X |
 | Quit immediately | Select + Start (or Knulli's exit hotkey) |
 
 The on-screen keyboard is QWERTY with the number row on top, the same order as Knulli's own keyboard. **A** types the highlighted key, **B** deletes, **X** types a space, **Y** clears the query, **START** searches and **SELECT** closes the keyboard.
@@ -199,6 +201,18 @@ When you browse a console on emu-land or planetemu, **L1/R1** step through its A
 6. Schedules EmulationStation's menu reload for when you leave ROM Shelf. ES blocks its reload while a game is running, so a helper waits for the app to exit and only then refreshes the lists. The done screen tells you what to look for and under which console.
 
 If the ROM is already in the folder, nothing is downloaded again: the file is kept, its box art and menu entry are refreshed, and the app reports **Already on disk** instead of stopping.
+
+### Removing a game
+
+**MY GAMES** on the home screen lists the console folders that have games, with how many and how much space they take. Open one to see its games with their box art, pick a game and press **A**. The confirm screen lists everything that will go, and you **hold A** to remove it. A tap does nothing, so the press that opened the screen can't delete anything. It removes:
+
+- the ROM and every file it names: a `.cue`'s tracks, an `.m3u`'s discs and their tracks. A game in its own folder (a disc game ROM Shelf installed) takes the folder with it.
+- its art, video and manual in `images/`, `videos/` and `manuals/`, both the files its menu entry names and the usual `<rom>-image.png`, `-thumb`, `-marquee`, `-video.mp4` names.
+- its `<game>` entry in `gamelist.xml` (with its play count and favourite), after a `.before-romshelf-<timestamp>` backup.
+- its saves in `/userdata/saves/<system>/`: battery saves, memory cards, save states and their screenshots. Press **X** to keep them.
+- its per-game settings in `/userdata/system/knulli.conf` (lines like `snes["Game.sfc"].core=...`) and its line in any custom collection.
+
+Another game's files are never touched. A game whose name starts the same way (*Super Mario World 2*) keeps its art and saves, and when two ROMs share a name (`Game.sfc` and `Game.smc`), the art and saves both use stay. Menu entries whose ROM is already gone show up as *ROM gone - leftovers only*, so their art, saves and entry can be cleaned up the same way. The Pygame, Ports and Tools folders aren't listed, so the apps themselves can't be removed from here. The menu updates when you leave ROM Shelf.
 
 ### Disc games
 
@@ -242,7 +256,7 @@ python3 romshelf/romshelf.pygame --headless --demo --screen results \
 python3 -m unittest discover -s tests -v                      # tests
 ```
 
-`--screen` accepts `home`, `keyboard`, `results`, `detail`, `consoles`, `sources`, `install`, `done` and `error`; `--source` picks `romspedia`, `emuland`, `romsgames`, `planetemu` or `archive` (default: the one used last); `--offline` keeps every request off the network. Set `ROMSHELF_FONT_DIR` to a folder with `DejaVuSans.ttf` and `DejaVuSans-Bold.ttf` so desktop screenshots use the device's font. The app writes its cache and log under `--roms`, so a desktop run never touches a real device.
+`--screen` accepts `home`, `keyboard`, `results`, `detail`, `consoles`, `sources`, `install`, `done`, `error`, `library`, `games` and `remove` (the last three read the real folders under `--roms` unless `--demo` is given); `--source` picks `romspedia`, `emuland`, `romsgames`, `planetemu` or `archive` (default: the one used last); `--offline` keeps every request off the network. Set `ROMSHELF_FONT_DIR` to a folder with `DejaVuSans.ttf` and `DejaVuSans-Bold.ttf` so desktop screenshots use the device's font. The app writes its cache and log under `--roms`, so a desktop run never touches a real device.
 
 ## Pocket Coder
 

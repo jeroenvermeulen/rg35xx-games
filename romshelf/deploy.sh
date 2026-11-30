@@ -41,7 +41,7 @@ python3 romshelf.pygame --screenshot cover.png --demo --screen results --wait 6 
 ENTRY='<game>
   <path>./romshelf/romshelf.pygame</path>
   <name>ROM Shelf</name>
-  <desc>Browse the romsgames.net catalogue on the handheld and install games without a PC. Search by name or browse by console, look at the box art, then press A: the ROM is downloaded, unpacked into its console folder, the cover is added and EmulationStation reloads its lists. ROM files come from the Internet Archive no-intro sets. D-pad moves, A selects, B goes back, Start opens the search keyboard.</desc>
+  <desc>Browse the romsgames.net catalogue on the handheld and install games without a PC. Search by name or browse by console, look at the box art, then press A: the ROM is downloaded, unpacked into its console folder, the cover is added and EmulationStation reloads its lists. My games lists what is on the handheld and removes a game with its art, saves and menu entry. ROM files come from the Internet Archive no-intro sets. D-pad moves, A selects, B goes back, Start opens the search keyboard.</desc>
   <developer>Claude &amp; you</developer>
   <genre>Utility</genre>
   <players>1</players>
