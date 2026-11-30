@@ -2042,15 +2042,34 @@ class ArchiveCatalogue(Catalogue):
     slugs = ARCHIVE_SLUGS
     PER_PAGE = 40
     source = None
+    # The biggest file lists, loaded last so the rest is searchable sooner.
+    SLOW = ("atari800", "amstradcpc", "zxspectrum")
 
     def __init__(self, http):
         super().__init__(http)
         self._cards = {}
+        self._locks = {}                   # per system: one download of its list
+        self._locks_lock = threading.Lock()
+        self.wanted = list(self.slugs)     # the consoles a search should cover
+        self.failed = set()
+        self.active = False                # is the background loader wanted?
+        self._thread = None
+        self.searched = (0, 0)             # (consoles, of total) of the last search
+
+    def _lock(self, system):
+        with self._locks_lock:
+            return self._locks.setdefault(system, threading.Lock())
 
     def cards(self, system):
         """Every game of a system's set as cards, A-Z (cached per session)."""
         if system in self._cards:
             return self._cards[system]
+        with self._lock(system):           # the loader may be reading it right now
+            if system not in self._cards:
+                self._cards[system] = self._load(system)
+        return self._cards[system]
+
+    def _load(self, system):
         if not self.source:
             raise HttpError("no archive.org source")
         try:
@@ -2082,26 +2101,60 @@ class ArchiveCatalogue(Catalogue):
             cards.append({"name": game, "url": "", "image": art[0] if art else "",
                           "system": system, "console": short, "file": real,
                           "size": human_size(size) if size else "",
-                          "region": ", ".join(t.title() for t in tags(game))})
+                          "region": ", ".join(t.title() for t in tags(game)),
+                          "key": norm(game).replace(" ", "")})   # what search compares
         cards.sort(key=lambda c: norm(c["name"]))
-        self._cards[system] = cards
         return cards
 
+    # Searching needs every console's file list. Fetching ~80 of them takes
+    # minutes on the handheld's Wi-Fi (ZX Spectrum's alone is 17,000 games),
+    # so a loader thread fetches them while the source is active, lists on
+    # disk first, and a search covers whatever is loaded by then.
+    def prefetch(self, systems):
+        """Load the file lists of `systems` in the background."""
+        self.wanted = [s for s in systems if s in self.slugs]
+        self.failed = set()                # retry what failed last time
+        self.active = True
+        if not (self._thread and self._thread.is_alive()):
+            self._thread = threading.Thread(target=self._prefetch, daemon=True)
+            self._thread.start()
+
+    def pause(self):
+        """Stop loading after the list in progress (another source is active)."""
+        self.active = False
+
+    def _prefetch(self):
+        while self.active:
+            todo = [s for s in self.wanted if s not in self._cards and s not in self.failed]
+            if not todo:
+                return
+            todo.sort(key=lambda s: (not (self.source and self.source.has_list(s)),
+                                     s in self.SLOW, self.SLOW.index(s) if s in self.SLOW else 0))
+            try:
+                self.cards(todo[0])
+            except Exception:              # offline, item gone...: skip it this time
+                self.failed.add(todo[0])
+
+    def loaded(self):
+        """(consoles with their list loaded, consoles wanted)."""
+        return sum(1 for s in self.wanted if s in self._cards), len(self.wanted)
+
     def search(self, query):
-        """Titles with the query in them, over the sets whose file list is
-        here already (each console opened once). Reading all ~80 lists on
-        the handheld's Wi-Fi for one search would take minutes."""
+        """Titles with the query in them, over the consoles loaded so far
+        (also those whose list is on disk). `searched` says how many that was."""
         want = norm(query).replace(" ", "")
-        hits = []
-        for system in self.slugs:
+        hits, done = [], 0
+        for system in self.wanted:
             if system not in self._cards and not (self.source and
                                                   self.source.has_list(system)):
                 continue
             try:
-                hits.extend(c for c in self.cards(system)
-                            if want in norm(c["name"]).replace(" ", ""))
+                cards = self.cards(system)
             except HttpError:
                 continue
+            done += 1
+            hits.extend(c for c in cards if want in c["key"])
+        self.searched = (done, len(self.wanted))
         return hits[:self.MAX_HITS]
 
     def console(self, slug, page=1):
@@ -3743,6 +3796,8 @@ class App:
         self.keep_saves = False
         self.hold_since = 0.0              # when A went down on the remove screen
         self.removing = False
+        self.results_note = ""             # e.g. "searched 52 of 84 consoles"
+        self.update_prefetch()
 
     # ---------------------------------------------------------- settings
     def settings(self):
@@ -3800,12 +3855,24 @@ class App:
             key = DEFAULT_CATALOGUE
         self.catalogue = key
         self.consoles = self.available_consoles()
+        self.update_prefetch()
         self.console_sel = self.console_top = 0
         self.source_sel = self.catalogue_keys().index(key)
         self.new_gen()
         if announce:
             self.snd.play("ok")
             self.say(f"Source: {self.catalog.label}", None)
+
+    def update_prefetch(self):
+        """Let the active source load its file lists in the background (the
+        archive.org one does, so search covers every console); pause the rest."""
+        for key, catalog in self.catalogues.items():
+            if not hasattr(catalog, "prefetch"):
+                continue
+            if key == self.catalogue and not self.http.offline:
+                catalog.prefetch([c[0] for c in self.consoles])
+            else:
+                catalog.pause()
 
     def step_source(self, d):
         """Move to the next/previous source (L1/R1 on the home and console lists)."""
@@ -3994,9 +4061,12 @@ class App:
                 continue
             if kind == "results":
                 self.results = payload[0]
+                self.results_note = payload[1] if len(payload) > 1 else ""
                 self.results_loading = False
                 self.sel = self.top = 0
-                if not self.results:
+                if self.results_note:
+                    self.say(f"Game lists still loading: {self.results_note}")
+                elif not self.results:
                     self.say("No games found")
             elif kind == "details":
                 self.detail = payload[0]
@@ -4094,6 +4164,7 @@ class App:
         self.sel = self.top = 0
         self.results_source = source
         self.results_title = title
+        self.results_note = ""
         self.results_page = page
         self.results_pages = max(1, page)
         self.results_loading = True
@@ -4107,7 +4178,10 @@ class App:
         catalog = self.catalog             # the source in use now, even if it changes
 
         def work():
-            return "results", [c for c in catalog.search(q) if self.supports(c.get("system"))]
+            hits = [c for c in catalog.search(q) if self.supports(c.get("system"))]
+            done, total = getattr(catalog, "searched", (0, 0))
+            note = f"searched {done} of {total} consoles" if done < total else ""
+            return "results", hits, note
         self.background(f"search {q!r}", "Search failed - check the Wi-Fi", work)
 
     def browse(self, slug, page=1):
@@ -5083,7 +5157,9 @@ class App:
         if searching:
             title = f'"{self.results_source[1]}"'
             sub = f"{len(self.results)} game{'s' if len(self.results) != 1 else ''}"
-            if pages > 1:
+            if self.results_note:
+                sub += f"  ·  {self.results_note}"
+            elif pages > 1:
                 sub += f"  ·  page {page} of {pages}"
         else:
             title = self.results_title
@@ -5097,8 +5173,10 @@ class App:
         if not items:
             self.icon("search", W // 2, 190, C_DIM2, 1.4)
             self.text("Nothing found", 20, C_TEXT2, (W // 2, 250), "center", bold=True)
-            self.text("Try a shorter name, or browse by console.", 14, C_DIM,
-                      (W // 2, 280), "center")
+            hint = ("The other consoles' game lists are still loading: try again "
+                    "in a minute." if self.results_note else
+                    "Try a shorter name, or browse by console.")
+            self.text(hint, 14, C_DIM, (W // 2, 280), "center")
             self.footer([("B", "back"), ("START", "search")])
             return
         top = 84

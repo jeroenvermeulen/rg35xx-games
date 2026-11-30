@@ -1557,6 +1557,65 @@ class InnerZipSourceTests(unittest.TestCase):
             self.assertEqual([c["name"] for c in catalog.search("mario")],
                              ["Super Mario World (USA)"])
 
+    def test_background_loader_makes_search_cover_every_console(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            meta = {"files": [{"name": "Xenon (USA).zip", "size": "1"}]}
+            http = ListingHttp(meta)
+            catalog = rs.ArchiveCatalogue(http)
+            catalog.source = rs.ArchiveSource(tmp, http, lambda m: None)
+            catalog.search("xenon")
+            self.assertEqual(catalog.searched, (0, len(catalog.slugs)))
+            catalog.prefetch(["snes", "nes", "atarist", "not-a-set"])
+            catalog._thread.join(10)
+            self.assertEqual(catalog.loaded(), (3, 3))
+            hits = catalog.search("xenon")
+            self.assertEqual(sorted(c["system"] for c in hits), ["atarist", "nes", "snes"])
+            self.assertEqual(catalog.searched, (3, 3))
+
+    def test_loader_skips_a_failing_set_and_can_pause(self):
+        class Failing(ListingHttp):
+            def get_json(self, url, timeout=None):
+                raise rs.HttpError("offline")
+        with tempfile.TemporaryDirectory() as tmp:
+            http = Failing()
+            catalog = rs.ArchiveCatalogue(http)
+            catalog.source = rs.ArchiveSource(tmp, http, lambda m: None)
+            catalog.prefetch(["snes", "nes"])
+            catalog._thread.join(10)
+            self.assertFalse(catalog._thread.is_alive())
+            self.assertEqual(catalog.failed, {"snes", "nes"})
+            self.assertEqual(catalog.loaded(), (0, 2))
+            catalog.pause()
+            self.assertFalse(catalog.active)
+
+    def test_app_loads_lists_only_for_the_active_archive_source(self):
+        pygame.font.init()
+        with tempfile.TemporaryDirectory() as tmp:
+            app = rs.App(pygame.Surface((rs.W, rs.H)), headless=True, roms=tmp,
+                         offline=True, catalogue="archive", remember=False)
+            self.assertIsNone(app.catalog._thread)        # offline: nothing to load
+            app.http.offline = False
+            calls = []
+            app.catalog.prefetch = lambda systems: calls.append(systems)
+            app.set_catalogue("archive", announce=False)
+            self.assertEqual(calls, [[c[0] for c in app.consoles]])
+            app.set_catalogue("romspedia", announce=False)
+            self.assertFalse(app.catalogues["archive"].active)
+
+    def test_partial_search_says_so(self):
+        pygame.font.init()
+        with tempfile.TemporaryDirectory() as tmp:
+            app = rs.App(pygame.Surface((rs.W, rs.H)), headless=True, roms=tmp,
+                         offline=True, catalogue="archive", remember=False)
+            app.query = "xenon"
+            app.start_search()
+            deadline = time.time() + 5
+            while app.results_loading and time.time() < deadline:
+                app.drain_events()
+                time.sleep(0.01)
+            self.assertTrue(app.results_note.startswith("searched 0 of "))
+            app.draw()                                     # the hint must fit and not raise
+
 
 class PlanetEmuTests(unittest.TestCase):
     """planetemu.net parsing: the set slug is the console, names are No-Intro."""
