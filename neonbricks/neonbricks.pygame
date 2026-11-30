@@ -958,6 +958,7 @@ class Game:
                 b.stuck = b.caught = True
                 b.stuck_off = b.x - self.px
                 b.stuck_t = 0.0
+                b.trail.clear()  # don't leave a frozen trail behind the held ball
             return True
         # side hit: deflect once and push the ball clear of the paddle
         side = math.copysign(1.0, b.x - self.px)
