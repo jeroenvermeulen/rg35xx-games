@@ -126,6 +126,12 @@ class InstallInPygameTest(unittest.TestCase):
         self.assertEqual(script.read_text(), "#!/bin/bash\necho changed\n")
         self.assertTrue(any("demo.pygame" in line for line in self.log))
 
+    def test_launcher_without_comment_is_deleted(self):
+        self.tools_install(launcher='#!/bin/bash\ncd "$(dirname "$0")/demo" && exec pygame demo.pygame\n')
+        self.install()
+        self.assertFalse((self.roms / "tools" / "demo.sh").exists())
+        self.assertFalse((self.roms / "backups").exists())
+
     def test_second_run_changes_nothing(self):
         self.tools_install()
         self.install()

@@ -23,10 +23,12 @@ device copy. Deploying without checking first throws away the on-device edits.
    | `pockettracker/pockettracker.pygame` | `/userdata/roms/pygame/pockettracker/pockettracker.pygame` |
    | `retrotrivia/*` | `/userdata/roms/pygame/retrotrivia/*` (no deploy script yet) |
    | `amber/amber.pygame` | `/userdata/roms/pygame/amber/amber.pygame` (no deploy script yet) |
+   | `teletekst/teletekst.pygame` | `/userdata/roms/pygame/teletekst/teletekst.pygame` |
 
    For a while ROM Shelf and Pocket Coder were installed under Tools, and
-   Pocket Coder could change that folder too. If `/userdata/roms/tools/romshelf`
-   or `/userdata/roms/tools/pocketcoder` still exists, diff that copy too:
+   Pocket Coder could change that folder too (it made Teletekst there). If
+   `/userdata/roms/tools/romshelf`, `/userdata/roms/tools/pocketcoder` or
+   `/userdata/roms/tools/teletekst` still exists, diff that copy too:
    the next deploy takes it away (into `/userdata/system/backups` when it
    differs from what's deployed).
 

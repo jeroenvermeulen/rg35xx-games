@@ -1,12 +1,13 @@
 #!/bin/bash
-# Install ROM Shelf on a Knulli / Batocera handheld over SSH, as a game of the
-# "Pygame" system (/userdata/roms/pygame).
+# Install ROM Shelf on a Knulli / Batocera handheld, as a game of the "Pygame"
+# system (/userdata/roms/pygame).
 #
-#   ./romshelf/deploy.sh                 # installs to root@knulli.local
+#   ./romshelf/deploy.sh                 # over SSH to root@knulli.local
+#   ./romshelf/deploy.sh --adb           # over USB with adb instead
 #   KNULLI_HOST=root@192.168.0.192 ./romshelf/deploy.sh
 #
-# Uses your SSH key if the device has it; otherwise, if sshpass is installed
-# and SSHPASS is exported, uses the password from SSHPASS; otherwise ssh asks.
+# SSH uses your key if the device has it; otherwise, if sshpass is installed and
+# SSHPASS is exported, the password from SSHPASS; otherwise ssh asks.
 #
 # For a while ROM Shelf was installed under Tools. This moves it back: the Tools
 # menu entry and launcher go (its play stats come along) and so does the old
@@ -18,6 +19,8 @@ NAME=romshelf
 DEST="/userdata/roms/pygame/$NAME"
 SRC="$(cd "$(dirname "$0")" && pwd)"
 HELPER="$SRC/../tools/install_in_pygame.py"
+USE_ADB=0
+[[ "${1:-}" == "--adb" ]] && USE_ADB=1
 
 SSH=(ssh -o LogLevel=ERROR)
 SCP=(scp -q -o LogLevel=ERROR)
@@ -26,13 +29,8 @@ if [[ -n "${SSHPASS:-}" ]] && command -v sshpass >/dev/null; then
   SCP=(sshpass -e "${SCP[@]}" -o PubkeyAuthentication=no)
 fi
 
-echo "==> Copying ROM Shelf to $HOST:$DEST"
-"${SSH[@]}" "$HOST" "mkdir -p '$DEST'" || { echo "ERROR connecting over SSH"; exit 1; }
-"${SCP[@]}" "$SRC/romshelf.pygame" "$HOST:$DEST/" || { echo "ERROR copying using SCP"; exit 1; }
-"${SCP[@]}" "$HELPER" "$HOST:/tmp/install_in_pygame.py" || { echo "ERROR copying using SCP"; exit 1; }
-
-echo "==> Rendering a cover image and adding ROM Shelf to the Pygame menu"
-"${SSH[@]}" "$HOST" bash -s <<'REMOTE' || { echo "ERROR setting up the app over SSH"; exit 1; }
+# what runs on the device once the files are there
+REMOTE=$(cat <<'REMOTE'
 set -e
 cd /userdata/roms/pygame/romshelf
 # Cover: the demo results screen with real box art when the device is online.
@@ -53,5 +51,27 @@ python3 /tmp/install_in_pygame.py romshelf "$ENTRY"
 rm -f /tmp/install_in_pygame.py
 curl -s -m 5 http://localhost:1234/reloadgames >/dev/null || echo "   (could not ask EmulationStation to reload; use Main Menu > Game Settings > Update Gamelists)"
 REMOTE
+)
+
+if [[ $USE_ADB == 1 ]]; then
+  echo "==> Copying ROM Shelf over adb to $DEST"
+  adb get-state >/dev/null || { echo "ERROR: no device on adb"; exit 1; }
+  adb shell "mkdir -p '$DEST'"
+  adb push "$SRC/romshelf.pygame" "$DEST/" >/dev/null
+  adb push "$HELPER" /tmp/install_in_pygame.py >/dev/null
+  echo "==> Rendering a cover image and adding ROM Shelf to the Pygame menu"
+  TMP=$(mktemp)
+  printf '%s\n' "$REMOTE" > "$TMP"
+  adb push "$TMP" /tmp/romshelf-setup.sh >/dev/null
+  rm -f "$TMP"
+  adb shell "bash /tmp/romshelf-setup.sh; rm -f /tmp/romshelf-setup.sh"
+else
+  echo "==> Copying ROM Shelf to $HOST:$DEST"
+  "${SSH[@]}" "$HOST" "mkdir -p '$DEST'" || { echo "ERROR connecting over SSH"; exit 1; }
+  "${SCP[@]}" "$SRC/romshelf.pygame" "$HOST:$DEST/" || { echo "ERROR copying using SCP"; exit 1; }
+  "${SCP[@]}" "$HELPER" "$HOST:/tmp/install_in_pygame.py" || { echo "ERROR copying using SCP"; exit 1; }
+  echo "==> Rendering a cover image and adding ROM Shelf to the Pygame menu"
+  printf '%s\n' "$REMOTE" | "${SSH[@]}" "$HOST" bash -s || { echo "ERROR setting up the app over SSH"; exit 1; }
+fi
 
 echo "==> Done. Find 'ROM Shelf' under Pygame."

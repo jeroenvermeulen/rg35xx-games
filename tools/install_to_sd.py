@@ -14,8 +14,9 @@ For each app it does what the app's deploy.sh does over SSH:
   - renders cover.png with this computer's pygame (run it with .venv's Python;
     the fonts differ a little from the device's);
   - adds the menu entry to roms/pygame/gamelist.xml (backed up first), through
-    install_in_pygame.py. A card that still has ROM Shelf or Pocket Coder under
-    Tools, where they were for a while, gets them moved back as on the device.
+    install_in_pygame.py. A card that still has ROM Shelf, Pocket Coder or
+    Teletekst under Tools, where they were for a while, gets them moved to
+    Pygame as on the device.
 
 A file on the card that differs from the repo copy (Pocket Coder may have
 changed it on the device) is moved to system/backups/sd-install-<time>/ before
@@ -102,6 +103,10 @@ APPS = {
         cover=[["pocketcoder.pygame", "--screenshot", "cover.png", "--demo", "--screen",
                 "chat", "--config", "{tmp}"]],
         entry=lambda: deploy_entry("pocketcoder/deploy.sh")),
+    "teletekst": dict(
+        files=["teletekst.pygame"],
+        cover=[],                # no screenshot mode yet
+        entry=lambda: deploy_entry("teletekst/deploy.sh")),
 }
 
 

@@ -10,18 +10,19 @@ ENTRY is its <game> element for pygame/gamelist.xml, with
 1. Adds ENTRY to pygame/gamelist.xml, unless the app is in it already. The
    gamelist is backed up first, as gamelist.xml.before-NAME.
 2. For a while ROM Shelf and Pocket Coder were installed under Tools, as the
-   folder tools/NAME started by the launcher tools/NAME.sh. When that install
-   is still there, it is taken away, or EmulationStation would list the app
-   twice:
+   folder tools/NAME started by the launcher tools/NAME.sh, and Pocket Coder
+   made Teletekst there the same way. When that install is still there, it is
+   taken away, or EmulationStation would list the app twice:
    - its Tools menu entry goes (backup: tools/gamelist.xml.before-NAME-move),
      and its play count, play time and favourite flag come along to the
      Pygame entry;
-   - the launcher goes;
+   - the launcher goes (one that does more than start the app is kept with
+     the backups);
    - the old folder is deleted when every file in it is also in the new one,
      unchanged (cover.png and __pycache__ aside). Otherwise (Pocket Coder may
      have changed it, or the new copy is simply newer) it is moved to
      /userdata/system/backups/tools-NAME-<time>, and the files that differ
-     are named. A launcher that isn't the one we wrote is moved there too.
+     are named.
 
 Doesn't reload EmulationStation; the deploy script does that afterwards.
 """
@@ -43,6 +44,15 @@ def tools_launcher(name):
     return ("#!/bin/bash\n"
             f"# Starts {name}/{name}.pygame. Written by install_as_tool.py on every deploy.\n"
             f'cd "$(dirname "$0")/{name}" && exec pygame {name}.pygame\n')
+
+
+def is_plain_launcher(text, name):
+    """True if text only starts the app: tools_launcher(name), comments aside.
+    (Pocket Coder wrote Teletekst's launcher without the comment.)"""
+    def code(s):
+        return [ln.strip() for ln in s.splitlines()
+                if ln.strip() and not ln.lstrip().startswith("#")]
+    return code(text) == code(tools_launcher(name))
 
 
 def game_block(text, rel_path):
@@ -159,7 +169,7 @@ def install(name, entry, roms="/userdata/roms", log=print,
     script = os.path.join(tools, f"{name}.sh")
     if os.path.isfile(script):
         with open(script, encoding="utf-8", errors="replace") as f:
-            ours = f.read() == tools_launcher(name)
+            ours = is_plain_launcher(f.read(), name)
         if ours:
             os.remove(script)
             log(f"   deleted the launcher {script}")

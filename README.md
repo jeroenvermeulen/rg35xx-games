@@ -8,8 +8,9 @@ Small games and tools for the Anbernic RG35XX-2024 running [Knulli](https://knul
 - **Pocket Tracker** - a MOD / S3M / XM / IT player with a tracker-style pattern view and scopes; plays songs from Modland.
 - **Retrotrivia** - a retrogaming quiz by lbrpdx that comes with Batocera / Knulli, copied from the device.
 - **Amber's Quest** - a platform game that Pocket Coder made on the handheld.
+- **Teletekst** - a viewer for NOS Teletekst that Pocket Coder made on the handheld.
 
-Everything installs under Knulli's **Pygame** system, ROM Shelf and Pocket Coder included.
+Everything installs under Knulli's **Pygame** system, ROM Shelf, Pocket Coder and Teletekst included.
 
 ## Setting up a computer
 
@@ -33,7 +34,7 @@ Each app's `deploy.sh` installs it over SSH (or adb). To set up a card without t
 diskutil eject /Volumes/SHARE
 ```
 
-It does what the deploy scripts do: it copies each app to `roms/pygame/<name>`, renders `cover.png` with the computer's pygame, and adds the menu entries to the `gamelist.xml` files, backing each one up as `gamelist.xml.before-<name>` first. Retrotrivia ships with Knulli, so it's only copied when the card lacks it. A card that still has ROM Shelf or Pocket Coder under **Tools** gets them moved back, as `deploy.sh` does on the device. Running the script again only renders the covers again: it doesn't add menu entries twice or copy unchanged files.
+It does what the deploy scripts do: it copies each app to `roms/pygame/<name>`, renders `cover.png` with the computer's pygame, and adds the menu entries to the `gamelist.xml` files, backing each one up as `gamelist.xml.before-<name>` first. Retrotrivia ships with Knulli, so it's only copied when the card lacks it. A card that still has ROM Shelf, Pocket Coder or Teletekst under **Tools** gets them moved to Pygame, as `deploy.sh` does on the device. Running the script again only renders the covers again: it doesn't add menu entries twice or copy unchanged files.
 
 - **Files changed on the device.** A file on the card that differs from the repo copy (Pocket Coder may have changed it) is moved to `system/backups/sd-install-<time>/` before it's replaced, and the script names it. Copy such changes into the repo first (see `AGENTS.md`).
 - **macOS `._` files.** macOS writes `._name` metadata files next to files on exFAT, and EmulationStation would list `._game.pygame` as a game. The script deletes them in `roms/pygame` and `roms/tools`. If you copy anything onto the card with Finder, run it again (or `dot_clean -m /Volumes/SHARE/roms`) before ejecting.
@@ -149,6 +150,7 @@ A `chd` set holds one compressed disc image per game, which the emulators load a
 
 ```sh
 ./romshelf/deploy.sh                                  # root@knulli.local
+./romshelf/deploy.sh --adb                            # over USB instead
 KNULLI_HOST=root@192.168.0.192 ./romshelf/deploy.sh   # or use a specific host
 ```
 
@@ -250,6 +252,7 @@ It's a small agent written for the device, not Claude Code. Claude Code is a ter
 export ANTHROPIC_API_KEY=sk-ant-...           # your key, from platform.claude.com
 ./pocketcoder/deploy.sh --install-key         # copies the app and the key
 ./pocketcoder/deploy.sh                       # later updates: the key stays
+./pocketcoder/deploy.sh --adb                 # over USB instead (works with --install-key too)
 ```
 
 The script copies the app to `/userdata/roms/pygame/pocketcoder/` and adds it to the Pygame `gamelist.xml`, as for ROM Shelf. Look for **Pocket Coder** under **Pygame**. An install under **Tools** from a while ago is moved back, as described for ROM Shelf.
@@ -378,6 +381,20 @@ There's no deploy script yet. On the device it lives in `/userdata/roms/pygame/a
 .venv/bin/python amber/amber.pygame --windowed
 .venv/bin/python amber/amber.pygame --screenshot cover.png --title   # the menu image
 ```
+
+## Teletekst
+
+A viewer for NOS Teletekst that Pocket Coder wrote on the handheld. It loads pages live from `teletekst-data.nos.nl` over Wi-Fi and draws them in the teletext colours and block graphics, 40x25 cells on the 640x480 screen. A page stays cached for a minute and the page on screen reloads itself every minute.
+
+D-pad left/right flips pages, up/down shows subpages, L1/R1 picks a link or colour key and A opens it, B goes back, X types a page number (up/down changes a digit), Y reloads, Start goes to page 100, Menu shows help, Select+Start quits. On a computer, digit keys type a page number and Escape quits.
+
+```sh
+./teletekst/deploy.sh          # over SSH
+./teletekst/deploy.sh --adb    # over USB
+.venv/bin/python teletekst/teletekst.pygame   # on a computer (opens fullscreen)
+```
+
+Pocket Coder made it under **Tools**, as `tools/teletekst` with the launcher `tools/teletekst.sh`. The deploy script moves it to Pygame the way it moved ROM Shelf and Pocket Coder back: the Tools entry and launcher go, and the old folder is deleted (or kept in `/userdata/system/backups` if it differs). It has no `--screenshot` mode yet, so its menu entry has no image.
 
 ## Menu images for your ROMs
 
