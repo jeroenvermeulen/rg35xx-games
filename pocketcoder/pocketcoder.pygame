@@ -2,9 +2,9 @@
 """
 Pocket Coder - a coding agent that lives on the handheld, powered by Claude.
 
-Built for the Anbernic RG35XX-2024 running Knulli, where it is an entry of the
-"Tools" system (/userdata/roms/tools) and works on the games of the "Pygame"
-system (/userdata/roms/pygame). Runs anywhere pygame 2 is available.
+Built for the Anbernic RG35XX-2024 running Knulli, as a game of Knulli's
+"Pygame" system (/userdata/roms/pygame), where it works on the other games,
+ROM Shelf and itself. Runs anywhere pygame 2 is available.
 
 You ask for something ("make Neon Bricks harder", "why did ROM Shelf crash?")
 with the on-screen keyboard or a quick prompt. Claude reads the games in the
@@ -59,9 +59,6 @@ Command line:
   --demo                fill the screens with demo data
   --workspace DIR       folder Claude may change, where commands run (default
                         /userdata/roms/pygame)
-  --tools-dir DIR       second folder Claude may change: Knulli's Tools, which
-                        holds ROM Shelf and Pocket Coder itself (default
-                        /userdata/roms/tools; "" for none)
   --read-root DIR       folder Claude may read (default /userdata)
   --config DIR          key, saved chat and backups (default
                         /userdata/system/.pocketcoder)
@@ -93,7 +90,6 @@ import pygame
 W, H = 640, 480
 FPS = 30
 DEFAULT_WORKSPACE = "/userdata/roms/pygame"
-DEFAULT_TOOLS_DIR = "/userdata/roms/tools"
 # This program. Edits to it must still compile, or Pocket Coder would not start again.
 SELF_PATH = os.path.realpath(os.path.abspath(__file__))
 DEFAULT_READ_ROOT = "/userdata"
@@ -129,14 +125,17 @@ their messages are short and typing is slow, and they read your replies on the s
 
 Workspace: {workspace} is Knulli's Pygame system. Each game is a folder holding one \
 <name>.pygame file, a Python 3 script using pygame 2, which EmulationStation launches. \
-gamelist.xml in the workspace holds the menu entries. System logs are in /userdata/system/logs.
-{tools_section}
+gamelist.xml in the workspace holds the menu entries. System logs are in /userdata/system/logs. \
+ROM Shelf is romshelf/ there. Pocket Coder, the program you are running in, is {self_path}: \
+an edit to it that doesn't compile is refused, but any other mistake can still stop it from \
+starting, so change it with care. Edits to it take effect when the user restarts Pocket Coder.
+
 Tools: str_replace_based_edit_tool can read files under {read_root} and write only inside \
-{writable}. bash runs each command in a fresh /bin/sh started in the workspace, with a \
+the workspace. bash runs each command in a fresh /bin/sh started in the workspace, with a \
 {timeout} second limit and no stdin. Commands have no screen: this SDL build has no headless \
 video driver, so pygame.display.init() fails in bash and a game cannot be run or played from \
 there. Test logic that doesn't need the display (fonts, Surfaces and pygame.image work without \
-it). To run a whole game without a screen, use `python3 /userdata/roms/tools/pocketcoder/headless.py \
+it). To run a whole game without a screen, use `python3 {headless} \
 GAME.pygame -s SECONDS -i 1:START,2:A,3:DOWN:0.5 --shot 2,4`: it fakes display, input and a \
 virtual clock, prints crashes with tracebacks and saves PNG screenshots in \
 /userdata/system/headless (run with -h for details). Then tell the user to quit Pocket Coder and start the game from the menu to try it. The \
@@ -153,21 +152,6 @@ How to work: files can be thousands of lines, so search with grep and view line 
 instead of whole files. Prefer small str_replace edits over rewriting files. Check that \
 what you changed compiles. Keep replies short: a few plain sentences, no tables and no \
 headings, a short list only when it really helps. Ask before large or risky changes."""
-
-TOOLS_SECTION = """\
-{tools_dir} is Knulli's Tools system, and you may change it too. EmulationStation lists only \
-the .sh scripts there: each app is a folder <name>/ holding <name>.pygame, started by <name>.sh \
-(`cd "$(dirname "$0")/<name>" && exec pygame <name>.pygame`), with its menu entry in \
-{tools_dir}/gamelist.xml. ROM Shelf is romshelf/ there. Pocket Coder, the program you are \
-running in, is {self_path}: an edit to it that doesn't compile is refused, but any other \
-mistake can still stop it from starting, so change it with care. Edits to it take effect \
-when the user restarts Pocket Coder.
-"""
-NO_TOOLS_SECTION = """\
-ROM Shelf and Pocket Coder itself are in /userdata/roms/tools, outside the workspace: you can \
-read them but not change them.
-"""
-
 
 TOOLS = [
     {"type": "bash_20250124", "name": "bash"},
@@ -320,13 +304,13 @@ def shell_syntax(cmd):
     return quote is not None
 
 
-def is_safe_command(cmd, workspace, config_dir, also=()):
+def is_safe_command(cmd, workspace, config_dir):
     """A read-only command that may run without asking the user.
 
     It must be one plain command from SAFE_COMMANDS (no shell syntax at all),
     may not touch Pocket Coder's own folder (the API key lives there), and a
     recursive grep, the one listed command that reads whole trees of files,
-    must stay inside the workspace or one of the folders in also."""
+    must stay inside the workspace."""
     if not cmd.strip() or shell_syntax(cmd):
         return False
     try:
@@ -339,7 +323,6 @@ def is_safe_command(cmd, workspace, config_dir, also=()):
         return False
     workspace = os.path.realpath(workspace)
     config_dir = os.path.realpath(config_dir)
-    roots = [workspace] + [os.path.realpath(d) for d in also]
     operands = [a for a in args[1:] if not a.startswith("-")]
     for a in operands:
         if ".pocketcoder" in a or inside(os.path.realpath(os.path.join(workspace, a)),
@@ -352,7 +335,7 @@ def is_safe_command(cmd, workspace, config_dir, also=()):
         if recursive:
             for a in operands[1:]:            # the first operand is the pattern
                 real = os.path.realpath(os.path.join(workspace, a))
-                if not any(inside(real, root) for root in roots):
+                if not inside(real, workspace):
                     return False
     return True
 
@@ -702,10 +685,8 @@ class Tools:
     """Runs Claude's tool calls on the device, inside the allowed folders."""
 
     def __init__(self, workspace, read_root, config_dir, ask, transcript, cancel,
-                 tools_dir=None, self_path=SELF_PATH):
+                 self_path=SELF_PATH):
         self.workspace = os.path.realpath(workspace)
-        # Folders files may be written in: the workspace, then Tools (when given).
-        self.writable = [self.workspace] + ([os.path.realpath(tools_dir)] if tools_dir else [])
         self.self_path = os.path.realpath(self_path) if self_path else None
         self.read_root = os.path.realpath(read_root)
         self.config_dir = os.path.realpath(config_dir)
@@ -731,11 +712,10 @@ class Tools:
         full = path if os.path.isabs(path) else os.path.join(self.workspace, path)
         real = os.path.realpath(full)        # symlinks and .. resolved before the check
         if write:
-            if not any(inside(real, root) for root in self.writable):
+            if not inside(real, self.workspace):
                 raise ValueError(f"{path} is outside the workspace; files can only be "
-                                 f"written inside {' and '.join(self.writable)}.")
-        elif not (inside(real, self.read_root)
-                  or any(inside(real, root) for root in self.writable)):
+                                 f"written inside {self.workspace}.")
+        elif not (inside(real, self.read_root) or inside(real, self.workspace)):
             raise ValueError(f"{path} is outside the allowed folder; files can only be "
                              f"read under {self.read_root}.")
         if inside(real, self.config_dir):
@@ -781,7 +761,7 @@ class Tools:
             raise ValueError("No command given.")
         item = self.transcript.add("tool", "$ " + cmd.strip().split("\n")[0], status="run",
                                    detail=cmd.strip().split("\n")[1:4])
-        if not is_safe_command(cmd, self.workspace, self.config_dir, self.writable[1:]):
+        if not is_safe_command(cmd, self.workspace, self.config_dir):
             answer = self.ask("command", "Run this command?", cmd.strip().split("\n"))
             if answer == "no":
                 self.transcript.update(item, status="denied")
@@ -1016,13 +996,12 @@ class Agent:
     """The conversation and the tool loop; runs in a worker thread."""
 
     def __init__(self, api, transcript, workspace, read_root, config_dir,
-                 effort=DEFAULT_EFFORT, tools_dir=None):
+                 effort=DEFAULT_EFFORT):
         self.api = api
         self.transcript = transcript
         self.workspace = workspace
         self.read_root = read_root
         self.config_dir = config_dir
-        self.tools_dir = tools_dir
         self.effort = effort
         self.messages = []
         self.cost = 0.0
@@ -1038,13 +1017,11 @@ class Agent:
         self.optional = {"fallbacks": True, "cache_control": True, "display": True}
         self.retry_scale = 1.0            # tests set 0 to skip the waits
         self.tools = Tools(workspace, read_root, config_dir, self.ask, transcript,
-                           self.cancel, tools_dir=tools_dir)
-        section = (TOOLS_SECTION.format(tools_dir=tools_dir, self_path=SELF_PATH)
-                   if tools_dir else NO_TOOLS_SECTION)
+                           self.cancel)
         self.system = SYSTEM_PROMPT.format(
             workspace=workspace, read_root=read_root, timeout=CMD_TIMEOUT,
-            tools_section=section,
-            writable=f"the workspace and {tools_dir}" if tools_dir else "the workspace")
+            self_path=SELF_PATH,
+            headless=os.path.join(os.path.dirname(SELF_PATH), "headless.py"))
         self.chat_path = os.path.join(config_dir, "chat.json")
 
     # ---------------------------------------------------------- state
@@ -1095,10 +1072,9 @@ class Agent:
             pass
         return True
 
-    def inventory(self, root=None):
-        """A short list of the games in the workspace (or the apps in root), for the
-        first message."""
-        root = root or self.workspace
+    def inventory(self):
+        """A short list of the games in the workspace, for the first message."""
+        root = self.workspace
         games = []
         try:
             for name in sorted(os.listdir(root)):
@@ -1124,9 +1100,6 @@ class Agent:
             games = self.inventory()
             context = ("Games in the workspace: " + ", ".join(games)) if games else \
                 "The workspace has no games yet."
-            apps = self.inventory(self.tools_dir) if self.tools_dir else []
-            if apps:
-                context += f"\nApps in {self.tools_dir}: " + ", ".join(apps)
             self.messages.append({"role": "user", "content": [
                 {"type": "text", "text": f"<context>{context}</context>"}, block]})
         elif self.messages[-1]["role"] == "user":
@@ -2804,12 +2777,10 @@ DEMO_ITEMS = [
 
 class App:
     def __init__(self, screen, headless=False, workspace=DEFAULT_WORKSPACE,
-                 read_root=DEFAULT_READ_ROOT, config_dir=DEFAULT_CONFIG, api_url=API_URL,
-                 tools_dir=None):
+                 read_root=DEFAULT_READ_ROOT, config_dir=DEFAULT_CONFIG, api_url=API_URL):
         self.screen = screen
         self.headless = headless
         self.workspace = os.path.abspath(workspace)
-        self.tools_dir = os.path.abspath(tools_dir) if tools_dir else None
         self.read_root = os.path.abspath(read_root)
         self.config_dir = os.path.abspath(config_dir)
         self.api_url = api_url
@@ -2859,7 +2830,7 @@ class App:
             self.state = "setup"
             return False
         self.agent = Agent(Api(self.key, self.api_url), self.transcript, self.workspace,
-                           self.read_root, self.config_dir, tools_dir=self.tools_dir)
+                           self.read_root, self.config_dir)
         self.agent.load()
         self.agent.auto_edits = self.settings["auto_edits"]
         self.agent.auto_commands = self.settings["auto_commands"]
@@ -3835,7 +3806,6 @@ def main(argv):
 
     app = App(screen, headless=headless,
               workspace=opt("--workspace", DEFAULT_WORKSPACE),
-              tools_dir=opt("--tools-dir", DEFAULT_TOOLS_DIR),
               read_root=opt("--read-root", DEFAULT_READ_ROOT),
               config_dir=opt("--config", DEFAULT_CONFIG),
               api_url=opt("--api-url", API_URL))

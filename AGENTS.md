@@ -3,9 +3,9 @@
 ## The device may have newer code than this repo
 
 Pocket Coder (`pocketcoder/`) is a coding agent that runs on the handheld. It can
-edit any file under `/userdata/roms/pygame` and `/userdata/roms/tools` on the
-device (so ROM Shelf and Pocket Coder itself too), and create new games and
-tools there. Those edits exist only on the device until someone copies them back.
+edit any file under `/userdata/roms/pygame` on the device (so ROM Shelf and
+Pocket Coder itself too), and create new games there. Those edits exist only on
+the device until someone copies them back.
 
 So the copy in this repo may be out of date, and every `deploy.sh` overwrites the
 device copy. Deploying without checking first throws away the on-device edits.
@@ -17,16 +17,18 @@ device copy. Deploying without checking first throws away the on-device edits.
    | Repo | Device |
    |---|---|
    | `neonbricks/neonbricks.pygame` | `/userdata/roms/pygame/neonbricks/neonbricks.pygame` |
-   | `romshelf/romshelf.pygame` | `/userdata/roms/tools/romshelf/romshelf.pygame` |
-   | `pocketcoder/pocketcoder.pygame` | `/userdata/roms/tools/pocketcoder/pocketcoder.pygame` |
-   | `pocketcoder/words.txt` | `/userdata/roms/tools/pocketcoder/words.txt` |
+   | `romshelf/romshelf.pygame` | `/userdata/roms/pygame/romshelf/romshelf.pygame` |
+   | `pocketcoder/pocketcoder.pygame` | `/userdata/roms/pygame/pocketcoder/pocketcoder.pygame` |
+   | `pocketcoder/words.txt` | `/userdata/roms/pygame/pocketcoder/words.txt` |
    | `pockettracker/pockettracker.pygame` | `/userdata/roms/pygame/pockettracker/pockettracker.pygame` |
    | `retrotrivia/*` | `/userdata/roms/pygame/retrotrivia/*` (no deploy script yet) |
    | `amber/amber.pygame` | `/userdata/roms/pygame/amber/amber.pygame` (no deploy script yet) |
 
-   ROM Shelf and Pocket Coder live under Tools. Older installs had them under
-   Pygame: if `/userdata/roms/pygame/romshelf` or
-   `/userdata/roms/pygame/pocketcoder` still exists, diff that copy too.
+   For a while ROM Shelf and Pocket Coder were installed under Tools, and
+   Pocket Coder could change that folder too. If `/userdata/roms/tools/romshelf`
+   or `/userdata/roms/tools/pocketcoder` still exists, diff that copy too:
+   the next deploy takes it away (into `/userdata/system/backups` when it
+   differs from what's deployed).
 
    Over USB (adb):
 
@@ -50,9 +52,10 @@ device copy. Deploying without checking first throws away the on-device edits.
    repo also has changes the device lacks (an older deploy), merge the two
    rather than picking one side.
 
-3. Look for games and tools Pocket Coder created: list `/userdata/roms/pygame`
-   and `/userdata/roms/tools` and compare with the folders here. A new game or
-   tool the user wants to keep belongs in the repo as its own folder.
+3. Look for games Pocket Coder created: list `/userdata/roms/pygame` (and
+   `/userdata/roms/tools`, from when it could write there) and compare with the
+   folders here. A new game or tool the user wants to keep belongs in the repo
+   as its own folder.
 
 4. Then make your edits, run the tests in `tests/`, and deploy. The system
    `python3` has no pygame: use `.venv/bin/python -m unittest discover -s tests`

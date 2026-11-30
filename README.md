@@ -9,7 +9,7 @@ Small games and tools for the Anbernic RG35XX-2024 running [Knulli](https://knul
 - **Retrotrivia** - a retrogaming quiz by lbrpdx that comes with Batocera / Knulli, copied from the device.
 - **Amber's Quest** - a platform game that Pocket Coder made on the handheld.
 
-The games install under Knulli's **Pygame** system. ROM Shelf and Pocket Coder are tools, so they go under **Tools** instead.
+Everything installs under Knulli's **Pygame** system, ROM Shelf and Pocket Coder included.
 
 ## Setting up a computer
 
@@ -33,7 +33,7 @@ Each app's `deploy.sh` installs it over SSH (or adb). To set up a card without t
 diskutil eject /Volumes/SHARE
 ```
 
-It does what the deploy scripts do: it copies each app to `roms/pygame/<name>` (ROM Shelf and Pocket Coder to `roms/tools/<name>`, with their `.sh` launchers), renders `cover.png` with the computer's pygame, and adds the menu entries to the `gamelist.xml` files, backing each one up as `gamelist.xml.before-<name>` first. Retrotrivia ships with Knulli, so it's only copied when the card lacks it. Running the script again only renders the covers again: it doesn't add menu entries twice or copy unchanged files.
+It does what the deploy scripts do: it copies each app to `roms/pygame/<name>`, renders `cover.png` with the computer's pygame, and adds the menu entries to the `gamelist.xml` files, backing each one up as `gamelist.xml.before-<name>` first. Retrotrivia ships with Knulli, so it's only copied when the card lacks it. A card that still has ROM Shelf or Pocket Coder under **Tools** gets them moved back, as `deploy.sh` does on the device. Running the script again only renders the covers again: it doesn't add menu entries twice or copy unchanged files.
 
 - **Files changed on the device.** A file on the card that differs from the repo copy (Pocket Coder may have changed it) is moved to `system/backups/sd-install-<time>/` before it's replaced, and the script names it. Copy such changes into the repo first (see `AGENTS.md`).
 - **macOS `._` files.** macOS writes `._name` metadata files next to files on exFAT, and EmulationStation would list `._game.pygame` as a game. The script deletes them in `roms/pygame` and `roms/tools`. If you copy anything onto the card with Finder, run it again (or `dot_clean -m /Volumes/SHARE/roms`) before ejecting.
@@ -151,9 +151,9 @@ A `chd` set holds one compressed disc image per game, which the emulators load a
 KNULLI_HOST=root@192.168.0.192 ./romshelf/deploy.sh   # or use a specific host
 ```
 
-The script copies the app to `/userdata/roms/tools/romshelf/romshelf.pygame` and renders `cover.png`. The Tools system only lists `.sh` scripts, so it also writes the launcher `/userdata/roms/tools/romshelf.sh`, adds that to the Tools `gamelist.xml` (backing it up to `gamelist.xml.before-romshelf`) and asks EmulationStation to reload. Look for **ROM Shelf** under **Tools**. `tools/install_as_tool.py` does the menu part, for Pocket Coder too.
+The script copies the app to `/userdata/roms/pygame/romshelf/romshelf.pygame`, renders `cover.png`, adds the app to the Pygame `gamelist.xml` (backing it up to `gamelist.xml.before-romshelf`) and asks EmulationStation to reload. Look for **ROM Shelf** under **Pygame**. `tools/install_in_pygame.py` does the menu part, for Pocket Coder too.
 
-Older versions installed it under **Pygame**; deploying again moves it. The Pygame menu entry goes away and its play count and play time come along. The old folder goes too: it's deleted when it matches the new copy, and otherwise moved to `/userdata/system/backups/pygame-<name>-<time>/`, with the files that differ named.
+For a while ROM Shelf and Pocket Coder were installed under **Tools**, as `/userdata/roms/tools/<name>/` with a launcher `<name>.sh`. Deploying again moves them back. The Tools menu entry and the launcher go away, and the play count and play time come along. The old folder goes too: it's deleted when it matches the new copy, and otherwise moved to `/userdata/system/backups/tools-<name>-<time>/`, with the files that differ named.
 
 ### Controls
 
@@ -251,7 +251,7 @@ export ANTHROPIC_API_KEY=sk-ant-...           # your key, from platform.claude.c
 ./pocketcoder/deploy.sh                       # later updates: the key stays
 ```
 
-The script copies the app to `/userdata/roms/tools/pocketcoder/`, with the launcher `/userdata/roms/tools/pocketcoder.sh` and an entry in the Tools `gamelist.xml`, as for ROM Shelf. Look for **Pocket Coder** under **Tools**. Older versions installed it under **Pygame**; deploying again moves it. The Pygame menu entry goes away and its play count and play time come along. The old folder goes too: it's deleted when it matches the new copy, and otherwise moved to `/userdata/system/backups/pygame-<name>-<time>/`, with the files that differ named.
+The script copies the app to `/userdata/roms/pygame/pocketcoder/` and adds it to the Pygame `gamelist.xml`, as for ROM Shelf. Look for **Pocket Coder** under **Pygame**. An install under **Tools** from a while ago is moved back, as described for ROM Shelf.
 
 The script checks that the device can reach `api.anthropic.com` over verified HTTPS. Without the script, put the key in `/userdata/system/.pocketcoder/api_key` (one line). The app's setup screen shows how.
 
@@ -284,7 +284,7 @@ The big word list is `pocketcoder/words.txt` (English words, most frequent first
 ### What Claude can and can't do
 
 - **Read** files under `/userdata`, with one exception: Pocket Coder's own folder, `/userdata/system/.pocketcoder`, which holds the key.
-- **Write** only inside `/userdata/roms/pygame` (the games) and `/userdata/roms/tools` (ROM Shelf, Pocket Coder itself, and any new tool: a folder with `<name>.pygame` plus a `<name>.sh` launcher). `--tools-dir ""` takes Tools away again. An edit to Pocket Coder's own code that wouldn't compile is refused before you're asked, so a typo can't stop it from starting; other mistakes can, and then `./pocketcoder/deploy.sh` or the backup below puts it right. Changes to Pocket Coder take effect the next time you start it. Paths are resolved (including `..` and symlinks) before that check. Every edit asks first. The original file is copied to `/userdata/system/.pocketcoder/backups/<time>/` before the first change in a chat.
+- **Write** only inside `/userdata/roms/pygame`: the games, ROM Shelf and Pocket Coder itself. An edit to Pocket Coder's own code that wouldn't compile is refused before you're asked, so a typo can't stop it from starting; other mistakes can, and then `./pocketcoder/deploy.sh` or the backup below puts it right. Changes to Pocket Coder take effect the next time you start it. Paths are resolved (including `..` and symlinks) before that check. Every edit asks first. The original file is copied to `/userdata/system/.pocketcoder/backups/<time>/` before the first change in a chat.
 - **Run commands** in the Pygame folder with a 60 second limit. A short list of read-only commands runs without asking: `ls`, `cat`, `grep`, `find`, `head`, `tail`, `wc` and a few more. They must be plain words, with no pipes, redirects, `$`, unquoted globs or paths into the key folder, and a recursive `grep` must stay inside the workspace. Any other command asks first. Commands get no screen (SDL's dummy video and audio drivers), so a game started from a command can't take over the display. The API key is removed from their environment.
 
 The model is Claude Opus 5.5 with adaptive thinking. The menu sets the effort (`low` to `xhigh`, default `medium`). The chat is saved after every turn in `/userdata/system/.pocketcoder/chat.json` and comes back the next time you start the app. "New chat" clears it. Errors go to `pocketcoder.log` in the same folder.

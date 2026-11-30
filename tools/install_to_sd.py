@@ -10,12 +10,12 @@ the computer. Knulli's data partition shows up as SHARE (exFAT); it holds what
 the device sees as /userdata, so roms/ here is /userdata/roms there.
 
 For each app it does what the app's deploy.sh does over SSH:
-  - copies the app's files (no __pycache__) to roms/pygame/<name> or, for ROM
-    Shelf and Pocket Coder, roms/tools/<name>;
+  - copies the app's files (no __pycache__) to roms/pygame/<name>;
   - renders cover.png with this computer's pygame (run it with .venv's Python;
     the fonts differ a little from the device's);
-  - adds the menu entry to the system's gamelist.xml (backed up first), for the
-    tools with the launcher script, through install_as_tool.py.
+  - adds the menu entry to roms/pygame/gamelist.xml (backed up first), through
+    install_in_pygame.py. A card that still has ROM Shelf or Pocket Coder under
+    Tools, where they were for a while, gets them moved back as on the device.
 
 A file on the card that differs from the repo copy (Pocket Coder may have
 changed it on the device) is moved to system/backups/sd-install-<time>/ before
@@ -41,7 +41,7 @@ import time
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO, "tools"))
-import install_as_tool  # noqa: E402
+import install_in_pygame  # noqa: E402
 
 AMBER_ENTRY = """<game>
   <path>./amber/amber.pygame</path>
@@ -63,34 +63,34 @@ def deploy_entry(script):
     return m.group(1)
 
 
-# name: system, files/folders to copy, cover commands (tried in turn, run in the
+# name: files/folders to copy, cover commands (tried in turn, run in the
 # app's folder on the card unless cover_in_repo; {tmp} is a scratch folder and
 # {cover} the cover.png on the card), menu entry
 APPS = {
     "neonbricks": dict(
-        system="pygame", files=["neonbricks.pygame", "midnight_drive.ogg"],
+        files=["neonbricks.pygame", "midnight_drive.ogg"],
         cover=[["neonbricks.pygame", "--screenshot", "cover.png"]],
         entry=lambda: deploy_entry("deploy.sh")),
     "pockettracker": dict(
-        system="pygame", files=["pockettracker.pygame", "samples"],
+        files=["pockettracker.pygame", "samples"],
         # run from the repo, where it finds the libxmp that setup_venv.sh built
         cover_in_repo=True,
         cover=[["pockettracker.pygame", "--screenshot", "{cover}", "--play",
                 "samples/pocket_overture.mod", "--at", "41.5", "--data", "{tmp}"]],
         entry=lambda: deploy_entry("pockettracker/deploy.sh")),
     "amber": dict(
-        system="pygame", files=["amber.pygame"],
+        files=["amber.pygame"],
         cover=[["amber.pygame", "--screenshot", "cover.png", "--title"]],
         entry=lambda: AMBER_ENTRY),
     "retrotrivia": dict(
-        system="pygame", only_if_missing=True,
+        only_if_missing=True,
         files=["retrotrivia.pygame", "questions.py", "gamelists.py", "videoplayer.py",
                "README.md", "assets"],
         extra={"media/retrotrivia.png": "../images/retrotrivia.png",
                "media/retrotrivia-manual.pdf": "../manuals/retrotrivia-manual.pdf"},
         cover=[], entry=None),   # the card's stock gamelist already lists it
     "romshelf": dict(
-        system="tools", files=["romshelf.pygame"],
+        files=["romshelf.pygame"],
         # real box art when this computer is online, else the offline demo
         cover=[["romshelf.pygame", "--screenshot", "cover.png", "--demo", "--screen",
                 "results", "--wait", "6", "--roms", "{tmp}"],
@@ -98,7 +98,7 @@ APPS = {
                 "results", "--offline", "--roms", "{tmp}"]],
         entry=lambda: deploy_entry("romshelf/deploy.sh")),
     "pocketcoder": dict(
-        system="tools", files=["pocketcoder.pygame", "headless.py", "words.txt"],
+        files=["pocketcoder.pygame", "headless.py", "words.txt"],
         cover=[["pocketcoder.pygame", "--screenshot", "cover.png", "--demo", "--screen",
                 "chat", "--config", "{tmp}"]],
         entry=lambda: deploy_entry("pocketcoder/deploy.sh")),
@@ -163,23 +163,10 @@ class Installer:
         self.log("   (cover image failed, continuing)")
         return False
 
-    def add_pygame_entry(self, name, entry):
-        gl = os.path.join(self.roms, "pygame", "gamelist.xml")
-        text = install_as_tool.read_gamelist(gl)
-        rel = re.search(r"<path>(.*?)</path>", entry).group(1)
-        if install_as_tool.game_block(text, rel):
-            return
-        i = text.rfind("</gameList>")
-        if i < 0:
-            raise SystemExit(f"{gl} has no </gameList>")
-        install_as_tool.write_with_backup(gl, text[:i] + entry + "\n" + text[i:],
-                                          f"{gl}.before-{name}")
-        self.log("   added the Pygame menu entry")
-
     def install(self, name):
         app = APPS[name]
         src = os.path.join(REPO, name)
-        dest = os.path.join(self.roms, app["system"], name)
+        dest = os.path.join(self.roms, "pygame", name)
         if app.get("only_if_missing") and os.path.isdir(dest):
             self.log(f"==> {name}: already on the card (comes with Knulli), left alone")
             return
@@ -195,11 +182,8 @@ class Installer:
         if app["cover"]:
             self.render_cover(dest, app["cover"], src if app.get("cover_in_repo") else dest)
         if app["entry"]:
-            if app["system"] == "tools":
-                install_as_tool.install(name, app["entry"](), self.roms, log=self.log,
-                                        backups=self.backups)
-            else:
-                self.add_pygame_entry(name, app["entry"]())
+            install_in_pygame.install(name, app["entry"](), self.roms, log=self.log,
+                                      backups=self.backups)
 
     def install_key(self, key):
         conf = os.path.join(self.card, "system", ".pocketcoder")

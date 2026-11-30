@@ -1,6 +1,6 @@
 #!/bin/bash
-# Install Pocket Coder on a Knulli / Batocera handheld over SSH, as an entry of
-# the "Tools" system (/userdata/roms/tools).
+# Install Pocket Coder on a Knulli / Batocera handheld over SSH, as a game of
+# the "Pygame" system (/userdata/roms/pygame).
 #
 #   ./pocketcoder/deploy.sh                  # installs to root@knulli.local
 #   ./pocketcoder/deploy.sh --install-key    # ...and copies $ANTHROPIC_API_KEY over
@@ -10,17 +10,17 @@
 # and SSHPASS is exported, uses the password from SSHPASS; otherwise ssh asks.
 # The API key travels over the SSH connection's stdin, never on a command line.
 #
-# Older versions installed Pocket Coder under Pygame. This moves it: the Pygame
-# menu entry goes (its play stats come along) and so does the old folder:
-# deleted if it matches the new copy, else moved to /userdata/system/backups.
+# For a while Pocket Coder was installed under Tools. This moves it back: the Tools
+# menu entry and launcher go (its play stats come along) and so does the old
+# folder: deleted if it matches the new copy, else moved to /userdata/system/backups.
 set -euo pipefail
 
 HOST="${KNULLI_HOST:-root@knulli.local}"
 NAME=pocketcoder
-DEST="/userdata/roms/tools/$NAME"
+DEST="/userdata/roms/pygame/$NAME"
 CONF=/userdata/system/.pocketcoder
 SRC="$(cd "$(dirname "$0")" && pwd)"
-HELPER="$SRC/../tools/install_as_tool.py"
+HELPER="$SRC/../tools/install_in_pygame.py"
 INSTALL_KEY=0
 [[ "${1:-}" == "--install-key" ]] && INSTALL_KEY=1
 
@@ -37,7 +37,7 @@ echo "==> Copying Pocket Coder to $HOST:$DEST"
 if [[ -f "$SRC/words.txt" ]]; then      # the word list for suggestions (optional)
   "${SCP[@]}" "$SRC/words.txt" "$HOST:$DEST/" || { echo "ERROR copying using SCP"; exit 1; }
 fi
-"${SCP[@]}" "$HELPER" "$HOST:/tmp/install_as_tool.py" || { echo "ERROR copying using SCP"; exit 1; }
+"${SCP[@]}" "$HELPER" "$HOST:/tmp/install_in_pygame.py" || { echo "ERROR copying using SCP"; exit 1; }
 
 if [[ $INSTALL_KEY == 1 ]]; then
   if [[ -z "${ANTHROPIC_API_KEY:-}" ]]; then
@@ -48,10 +48,10 @@ if [[ $INSTALL_KEY == 1 ]]; then
     "umask 077; cat > '$CONF/api_key'; chmod 600 '$CONF/api_key' 2>/dev/null || true"
 fi
 
-echo "==> Checking the device, rendering a cover image and adding Pocket Coder to the Tools menu"
+echo "==> Checking the device, rendering a cover image and adding Pocket Coder to the Pygame menu"
 "${SSH[@]}" "$HOST" bash -s <<'REMOTE' || { echo "ERROR setting up the app over SSH"; exit 1; }
 set -e
-cd /userdata/roms/tools/pocketcoder
+cd /userdata/roms/pygame/pocketcoder
 
 # Can Python reach the Claude API over verified HTTPS? (Any HTTP answer is fine.)
 python3 - <<'PY' || true
@@ -76,7 +76,7 @@ python3 pocketcoder.pygame --screenshot cover.png --demo --screen chat \
 rm -rf "$SCRATCH"
 
 ENTRY='<game>
-  <path>./pocketcoder.sh</path>
+  <path>./pocketcoder/pocketcoder.pygame</path>
   <name>Pocket Coder</name>
   <desc>A coding agent on the handheld, powered by Claude. Ask it to explain, fix or change the games in the Pygame folder, or to make a new one, with the on-screen keyboard or a ready-made prompt. You approve every file change and command with A. Needs Wi-Fi and a Claude API key in /userdata/system/.pocketcoder/api_key. A writes a message, B stops Claude, Select opens the menu.</desc>
   <developer>Claude &amp; you</developer>
@@ -84,9 +84,9 @@ ENTRY='<game>
   <players>1</players>
   <image>./pocketcoder/cover.png</image>
 </game>'
-python3 /tmp/install_as_tool.py pocketcoder "$ENTRY"
-rm -f /tmp/install_as_tool.py
+python3 /tmp/install_in_pygame.py pocketcoder "$ENTRY"
+rm -f /tmp/install_in_pygame.py
 curl -s -m 5 http://localhost:1234/reloadgames >/dev/null || echo "   (could not ask EmulationStation to reload; use Main Menu > Game Settings > Update Gamelists)"
 REMOTE
 
-echo "==> Done. Find 'Pocket Coder' under Tools."
+echo "==> Done. Find 'Pocket Coder' under Pygame."

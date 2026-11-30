@@ -2,8 +2,8 @@
 """
 ROM Shelf - browse a ROM catalogue on the handheld, then install the game.
 
-Built for the Anbernic RG35XX-2024 running Knulli, as an entry of Knulli's
-"Tools" system (/userdata/roms/tools). Runs anywhere pygame 2 is available.
+Built for the Anbernic RG35XX-2024 running Knulli, as a game of Knulli's
+"Pygame" system (/userdata/roms/pygame). Runs anywhere pygame 2 is available.
 
 Browse and search happen on https://www.romspedia.com (its public search and
 game/console pages), https://www.emu-land.net (its English catalogue),

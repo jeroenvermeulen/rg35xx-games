@@ -1,24 +1,27 @@
 #!/usr/bin/env python3
-"""Put a pygame app in Knulli's Tools menu. Runs on the handheld (stdlib only).
+"""Put a pygame app in Knulli's Pygame menu. Runs on the handheld (stdlib only).
 
-    python3 install_as_tool.py NAME ENTRY [--roms /userdata/roms]
+    python3 install_in_pygame.py NAME ENTRY [--roms /userdata/roms]
 
-NAME is the app's folder in /userdata/roms/tools, which holds NAME.pygame.
-ENTRY is its <game> element for tools/gamelist.xml, with <path>./NAME.sh</path>.
+NAME is the app's folder in /userdata/roms/pygame, which holds NAME.pygame.
+ENTRY is its <game> element for pygame/gamelist.xml, with
+<path>./NAME/NAME.pygame</path>.
 
-1. Writes the launcher tools/NAME.sh. The Tools system lists .sh scripts and
-   runs them with bash; the app's folder next to it holds no .sh, so it stays
-   out of the menu.
-2. Moves the app's entry from pygame/gamelist.xml to tools/gamelist.xml (from
-   older installs, when the app was a Pygame "game"), keeping its play count,
-   play time and favourite flag. Adds ENTRY when there is nothing to move. Each
-   gamelist is backed up before it changes.
-3. Takes the old copy in pygame/NAME away, or EmulationStation would still list
-   it under Pygame. When every file in it is also in the new folder, unchanged
-   (cover.png and __pycache__ aside), it is deleted. Otherwise (Pocket Coder may
-   have changed it, or the new copy is simply newer) it is moved to
-   /userdata/system/backups/pygame-NAME-<time>, and the files that differ are
-   named.
+1. Adds ENTRY to pygame/gamelist.xml, unless the app is in it already. The
+   gamelist is backed up first, as gamelist.xml.before-NAME.
+2. For a while ROM Shelf and Pocket Coder were installed under Tools, as the
+   folder tools/NAME started by the launcher tools/NAME.sh. When that install
+   is still there, it is taken away, or EmulationStation would list the app
+   twice:
+   - its Tools menu entry goes (backup: tools/gamelist.xml.before-NAME-move),
+     and its play count, play time and favourite flag come along to the
+     Pygame entry;
+   - the launcher goes;
+   - the old folder is deleted when every file in it is also in the new one,
+     unchanged (cover.png and __pycache__ aside). Otherwise (Pocket Coder may
+     have changed it, or the new copy is simply newer) it is moved to
+     /userdata/system/backups/tools-NAME-<time>, and the files that differ
+     are named. A launcher that isn't the one we wrote is moved there too.
 
 Doesn't reload EmulationStation; the deploy script does that afterwards.
 """
@@ -35,7 +38,8 @@ KEPT_FIELDS = ("playcount", "lastplayed", "gametime", "favorite", "rating")
 SKIPPED = ("cover.png", "__pycache__")
 
 
-def launcher(name):
+def tools_launcher(name):
+    """The launcher the Tools installs wrote, word for word."""
     return ("#!/bin/bash\n"
             f"# Starts {name}/{name}.pygame. Written by install_as_tool.py on every deploy.\n"
             f'cd "$(dirname "$0")/{name}" && exec pygame {name}.pygame\n')
@@ -87,6 +91,20 @@ def write_with_backup(path, text, backup):
         f.write(text)
 
 
+def add_entry(gamelist, entry, backup, old_block=None):
+    """Add entry (with old_block's play stats) unless its <path> is listed. True if added."""
+    text = read_gamelist(gamelist)
+    rel = re.search(r"<path>(.*?)</path>", entry).group(1)
+    if game_block(text, rel):
+        return False
+    i = text.rfind("</gameList>")
+    if i < 0:
+        raise SystemExit(f"{gamelist} has no </gameList>")
+    merged = merge_entry(entry.strip("\n"), old_block)
+    write_with_backup(gamelist, text[:i] + merged + "\n" + text[i:], backup)
+    return True
+
+
 def same_file(a, b):
     try:
         if os.path.getsize(a) != os.path.getsize(b):
@@ -114,50 +132,50 @@ def old_copy_differences(old, new):
 
 def install(name, entry, roms="/userdata/roms", log=print,
             backups="/userdata/system/backups"):
-    tools = os.path.join(roms, "tools")
     pygame_sys = os.path.join(roms, "pygame")
-    new_dir = os.path.join(tools, name)
+    tools = os.path.join(roms, "tools")
+    new_dir = os.path.join(pygame_sys, name)
     if not os.path.isfile(os.path.join(new_dir, f"{name}.pygame")):
         raise SystemExit(f"{new_dir}/{name}.pygame is missing: copy the app first")
+    backup_base = os.path.join(backups, f"tools-{name}-{time.strftime('%Y%m%d-%H%M%S')}")
 
-    script = os.path.join(tools, f"{name}.sh")
-    with open(script, "w") as f:
-        f.write(launcher(name))
-    os.chmod(script, 0o755)
-
-    # Take the old menu entry out of the Pygame list.
+    # Take the Tools menu entry out, keeping it for its play stats.
     old_block = None
-    pygame_gl = os.path.join(pygame_sys, "gamelist.xml")
-    if os.path.exists(pygame_gl):
-        text = read_gamelist(pygame_gl)
-        m = game_block(text, f"./{name}/{name}.pygame")
+    tools_gl = os.path.join(tools, "gamelist.xml")
+    if os.path.exists(tools_gl):
+        text = read_gamelist(tools_gl)
+        m = game_block(text, f"./{name}.sh")
         if m:
             old_block = m.group(0)
-            write_with_backup(pygame_gl, text[:m.start()] + text[m.end():],
-                              f"{pygame_gl}.before-{name}-move")
-            log(f"   removed the Pygame menu entry (backup: gamelist.xml.before-{name}-move)")
+            write_with_backup(tools_gl, text[:m.start()] + text[m.end():],
+                              f"{tools_gl}.before-{name}-move")
+            log(f"   removed the Tools menu entry (backup: gamelist.xml.before-{name}-move)")
 
-    # Add it to the Tools list.
-    tools_gl = os.path.join(tools, "gamelist.xml")
-    text = read_gamelist(tools_gl)
-    if not game_block(text, f"./{name}.sh"):
-        i = text.rfind("</gameList>")
-        if i < 0:
-            raise SystemExit(f"{tools_gl} has no </gameList>")
-        merged = merge_entry(entry.strip("\n"), old_block)
-        write_with_backup(tools_gl, text[:i] + merged + "\n" + text[i:],
-                          f"{tools_gl}.before-{name}")
-        log("   added the Tools menu entry")
+    if add_entry(os.path.join(pygame_sys, "gamelist.xml"), entry,
+                 os.path.join(pygame_sys, f"gamelist.xml.before-{name}"), old_block):
+        log("   added the Pygame menu entry")
 
-    # Take the old copy away: delete it if nothing in it would be lost.
-    old_dir = os.path.join(pygame_sys, name)
+    # The launcher: delete it if it's ours, else keep it with the backups.
+    script = os.path.join(tools, f"{name}.sh")
+    if os.path.isfile(script):
+        with open(script, encoding="utf-8", errors="replace") as f:
+            ours = f.read() == tools_launcher(name)
+        if ours:
+            os.remove(script)
+            log(f"   deleted the launcher {script}")
+        else:
+            os.makedirs(backups, exist_ok=True)
+            shutil.move(script, backup_base + ".sh")
+            log(f"   moved the changed launcher {script} to {backup_base}.sh")
+
+    # The old copy: delete it if nothing in it would be lost.
+    old_dir = os.path.join(tools, name)
     if os.path.isdir(old_dir):
         diffs = old_copy_differences(old_dir, new_dir)
         if diffs:
             os.makedirs(backups, exist_ok=True)
-            backup = os.path.join(backups, f"pygame-{name}-{time.strftime('%Y%m%d-%H%M%S')}")
-            shutil.move(old_dir, backup)
-            log(f"   moved the old copy to {backup}; these files differ from the new "
+            shutil.move(old_dir, backup_base)
+            log(f"   moved the old copy to {backup_base}; these files differ from the new "
                 f"copy or aren't in it: {', '.join(diffs)}")
         else:
             shutil.rmtree(old_dir)
