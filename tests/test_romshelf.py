@@ -458,6 +458,58 @@ class SystemFilterTests(unittest.TestCase):
             rs.supported_systems = original
 
 
+class SettingsTests(unittest.TestCase):
+    """The source and the search text survive a restart."""
+
+    def setUp(self):
+        pygame.font.init()
+        self.tmp = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def app(self, **kw):
+        return rs.App(pygame.Surface((rs.W, rs.H)), headless=True, roms=self.tmp.name,
+                      offline=True, **kw)
+
+    def test_source_and_query_are_kept(self):
+        app = self.app()
+        self.assertEqual(app.catalogue, rs.DEFAULT_CATALOGUE)
+        self.assertEqual(app.query, "")
+        app.set_catalogue("archive", announce=False)
+        app.type_text("zelda")
+        app.run(frames=1)
+        again = self.app()
+        self.assertEqual(again.catalogue, "archive")
+        self.assertEqual(again.query, "zelda")
+        self.assertEqual({c[2] for c in again.consoles},
+                         {c[2] for c in again.available_consoles()})
+
+    def test_command_line_source_wins(self):
+        app = self.app()
+        app.set_catalogue("archive", announce=False)
+        app.save_settings()
+        self.assertEqual(self.app(catalogue="emuland").catalogue, "emuland")
+
+    def test_broken_or_unknown_settings_fall_back(self):
+        os.makedirs(os.path.join(self.tmp.name, rs.APP_DIR), exist_ok=True)
+        path = os.path.join(self.tmp.name, rs.APP_DIR, "settings.json")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("{not json")
+        self.assertEqual(self.app().catalogue, rs.DEFAULT_CATALOGUE)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"source": "gone-site", "query": "x" * 500}, f)
+        app = self.app()
+        self.assertEqual(app.catalogue, rs.DEFAULT_CATALOGUE)
+        self.assertEqual(len(app.query), rs.MAX_QUERY)
+
+    def test_demo_runs_leave_settings_alone(self):
+        app = self.app(remember=False)
+        app.set_catalogue("archive", announce=False)
+        app.save_settings()
+        self.assertFalse(os.path.exists(app.settings_path))
+
+
 class NavigationTests(unittest.TestCase):
     def setUp(self):
         pygame.font.init()
@@ -1362,9 +1414,9 @@ class SourceTests(unittest.TestCase):
     def test_unknown_system(self):
         with tempfile.TemporaryDirectory() as tmp:
             src = rs.ArchiveSource(tmp, FakeHttp({"files": []}), lambda m: None)
-            self.assertEqual(src.items("zxspectrum"), [])
+            self.assertEqual(src.items("dos"), [])
             with self.assertRaises(rs.SourceError):
-                src.find("zxspectrum", "Manic Miner")
+                src.find("dos", "Commander Keen")
 
     def test_discs_of_a_multi_disc_game(self):
         files = {"files": [{"name": n, "size": 100} for n in (
@@ -1402,6 +1454,108 @@ class SourceTests(unittest.TestCase):
             self.assertIsNone(src.find("gb", "A-mazing Tater"))
             found = src.find("gb", "A-mazing Tater", alternates=["Puzzle Boy II"])
             self.assertEqual(found["name"], "Puzzle Boy II (Japan).zip")
+
+
+# archive.org's listing of a zip's contents, as served (trimmed).
+ZIP_LISTING_HTML = """
+<table class="archext">
+<caption>listing of set.zip</caption>
+<tr><th>file<th>as jpg<th>timestamp<th>size</tr>
+<tr><td>sv/<td><td>2026-04-24 14:52<td id="size"></tr>
+<tr><td><a href="//archive.org/download/set/set.zip/sv%2FAlien%20%28USA%2C%20Europe%29.zip">sv/Alien (USA, Europe).zip</a><td><td>2022-12-15 03:19<td id="size">17057</tr>
+<tr><td><a href="//archive.org/download/set/set.zip/sv%2FTom%20%26%20Jerry.zip">sv/Tom &amp; Jerry.zip</a><td><td>2022-12-15 03:19<td id="size">2048</tr>
+<tr><td><a href="//archive.org/download/set/set.zip/sv%2Fimages%2FAlien.png">sv/images/Alien.png</a><td><a href="x">jpg</a><td>2022-12-15 03:19<td id="size">9000</tr>
+<tr><td><a href="//archive.org/download/set/set.zip/__MACOSX%2Fsv%2F._Alien.zip">__MACOSX/sv/._Alien.zip</a><td><td>2022-12-15 03:19<td id="size">120</tr>
+<tr><td><a href="//archive.org/download/set/set.zip/other%2FBoot.zip">other/Boot.zip</a><td><td>2022-12-15 03:19<td id="size">10</tr>
+</table>
+"""
+
+
+class ListingHttp:
+    """Http stand-in for archive.org: item metadata, or a zip's listing."""
+
+    def __init__(self, meta=None, listing=""):
+        self.meta, self.listing, self.urls = meta or {"files": []}, listing, []
+
+    def get_json(self, url, timeout=None):
+        self.urls.append(url)
+        return self.meta
+
+    def get_text(self, url, timeout=None):
+        self.urls.append(url)
+        return self.listing
+
+
+class InnerZipSourceTests(unittest.TestCase):
+    """Sets that are one big zip: the games are read from inside it."""
+
+    def test_split_source(self):
+        self.assertEqual(rs.split_source("No-Intro_NES"), ("No-Intro_NES", "", ""))
+        self.assertEqual(rs.split_source("set/Games/"), ("set", "", "Games/"))
+        self.assertEqual(rs.split_source("set/all.zip"), ("set", "all.zip", ""))
+        self.assertEqual(rs.split_source("set/A b,c.zip/x y/"), ("set", "A b,c.zip", "x y/"))
+
+    def test_zip_listing(self):
+        self.assertEqual(rs.zip_listing(ZIP_LISTING_HTML), [
+            ("sv/Alien (USA, Europe).zip", 17057), ("sv/Tom & Jerry.zip", 2048),
+            ("sv/images/Alien.png", 9000), ("other/Boot.zip", 10)])
+
+    def test_find_inside_a_zip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            http = ListingHttp(listing=ZIP_LISTING_HTML)
+            src = rs.ArchiveSource(tmp, http, lambda m: None)
+            src.sources["supervision"] = ["set/set.zip/sv/"]
+            self.assertFalse(src.has_list("supervision"))
+            names = [f[0] for f in src.files("supervision")]
+            self.assertEqual(names, ["set.zip/sv/Alien (USA, Europe).zip",
+                                     "set.zip/sv/Tom & Jerry.zip", "set.zip/sv/images/Alien.png"])
+            self.assertEqual(http.urls, ["https://archive.org/download/set/set.zip/"])
+            self.assertTrue(src.has_list("supervision"))
+            found = src.find("supervision", "Alien")
+            self.assertEqual(found["item"], "set")
+            self.assertEqual(found["size"], 17057)
+            self.assertEqual(found["url"], "https://archive.org/download/set/set.zip/sv/"
+                                           "Alien%20%28USA%2C%20Europe%29.zip")
+            src.files("supervision")
+            self.assertEqual(len(http.urls), 1)           # the list is cached
+
+    def test_bare_rom_files_are_matched(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            meta = {"files": [{"name": "cpc/Gryzor (Europe).dsk", "size": "190000"},
+                              {"name": "cpc/images/Gryzor (Europe).png", "size": "9000"}]}
+            src = rs.ArchiveSource(tmp, ListingHttp(meta), lambda m: None)
+            src.sources["amstradcpc"] = ["set"]
+            self.assertEqual(src.find("amstradcpc", "Gryzor")["name"], "cpc/Gryzor (Europe).dsk")
+
+    def test_install_a_bare_rom(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            roms = os.path.join(tmp, "roms")
+            download = os.path.join(tmp, "x.dsk")
+            with open(download, "wb") as f:
+                f.write(b"MV - CPCEMU Disk-File\r\n" + b"\0" * 4096)
+            summary = rs.install_game(roms, "amstradcpc", download, "cpc/Gryzor (Europe).dsk",
+                                      "Gryzor", None, "", None, os.path.join(tmp, "cache"),
+                                      None, lambda m: None)
+            self.assertEqual(summary["relpath"], "Gryzor (Europe).dsk")
+            self.assertTrue(os.path.exists(os.path.join(roms, "amstradcpc", "Gryzor (Europe).dsk")))
+
+    def test_every_set_is_a_console_of_the_archive_source(self):
+        self.assertEqual({c[2] for c in rs.ARCHIVE_CONSOLES}, set(rs.SOURCES))
+        for system in rs.SOURCES:
+            self.assertTrue(rs.system_label(system), system)
+            self.assertTrue(rs.system_short(system), system)
+
+    def test_search_reads_only_lists_already_here(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            meta = {"files": [{"name": "Super Mario World (USA).zip", "size": "1"}]}
+            http = ListingHttp(meta)
+            catalog = rs.ArchiveCatalogue(http)
+            catalog.source = rs.ArchiveSource(tmp, http, lambda m: None)
+            self.assertEqual(catalog.search("mario"), [])
+            self.assertEqual(http.urls, [])                 # nothing fetched for a search
+            catalog.console("snes")
+            self.assertEqual([c["name"] for c in catalog.search("mario")],
+                             ["Super Mario World (USA)"])
 
 
 class PlanetEmuTests(unittest.TestCase):
@@ -1515,7 +1669,7 @@ class SourcePickerTests(unittest.TestCase):
 
     def test_switch_wraps_around(self):
         self.app.step_source(-1)
-        self.assertEqual(self.app.catalogue, "planetemu")
+        self.assertEqual(self.app.catalogue, self.app.catalogue_keys()[-1])
         self.app.step_source(1)
         self.assertEqual(self.app.catalogue, "romspedia")
 
@@ -1820,7 +1974,7 @@ class CommandLineTests(unittest.TestCase):
 
     def test_defaults_and_unknown_arguments(self):
         args = rs.parse_args(["--from-the-launcher"])
-        self.assertEqual(args.source, rs.DEFAULT_CATALOGUE)
+        self.assertIsNone(args.source)                 # the one used last time
         self.assertEqual(args.roms, rs.DEFAULT_ROMS)
         self.assertFalse(args.headless)
 

@@ -95,6 +95,10 @@ Only consoles this RG35XX has an emulator for are shown. ROM Shelf reads Knulli'
 
 The catalogue you browse is the **source**. It is a first-class part of the app: the home screen has a **SOURCE** tile that names the active one, and **A** on it opens the **sources** screen, where every catalogue is listed with a short description and the active one is marked. From the home or consoles screen, **X** opens the same picker and **L1/R1** switches source in place. The choice applies to search, the console list and the details, and the detail screen names the source the box art and description came from.
 
+ROM Shelf remembers the source and the text in the search bar between runs (in `/userdata/roms/.romshelf/settings.json`); `--source` on the command line overrides the saved source.
+
+The **archive.org** source browses the Internet Archive sets themselves, so it lists every system ROM Shelf has a set for: about 80, including many no store covers (Famicom Disk System, Satellaview, Pokémon Mini, Neo Geo Pocket, Vectrex, Odyssey 2, Channel F, Supervision, Mega Duck, Atari 800, ZX Spectrum, Amstrad CPC, Apple II and more). Its file names are the games' titles, and box art comes from libretro-thumbnails. Its search only covers the consoles you have opened once (each set's file list is fetched on first use; ZX Spectrum's 17,000 games take about half a minute). Arcade systems (MAME, FBNeo, Neo Geo) aren't included: their ROM sets must match the emulator version exactly. Many of the smaller systems need a BIOS in `/userdata/bios` (for MAME-run ones, the machine's own `.zip`); ROM Shelf names the missing file when you install.
+
 ### Which part comes from where
 
 - **Titles, covers, descriptions, regions, sizes and ratings** come from the source's public catalogue pages (the same ones their own search boxes read). emu-land and planetemu show a screenshot where the others have box art, and emu-land serves its pages behind an [Anubis](https://github.com/TecharoHQ/anubis) browser check; the app's non-browser user agent is allowed through, and the app says so in its log if that ever changes. When a store renames a game, the no-intro match still works: emu-land's alternate titles are tried as well, and titles that use the same words in another order (e.g. *Adventures of Captain Comic, The* vs the no-intro *Captain Comic - The Adventure*) are accepted.
@@ -214,7 +218,7 @@ Archive.org items come and go, and no-intro sets do not always contain every tit
 }
 ```
 
-Any item works as long as it has **one archive per game** (`.zip`, `.7z` or `.rar`) and the usual no-intro names. The app reads the item's file list once per launch and caches it for 14 days in `/userdata/roms/.romshelf/meta/`.
+Any item works as long as it has **one archive per game** (`.zip`, `.7z` or `.rar`, or the bare ROM file) and the usual no-intro names. An entry can also name a folder in the item (`"item/Games/"`) or the files inside one big zip in it (`"item/set.zip/folder/"`): archive.org lists a zip's contents and serves single files out of it, so one game is still one small download. The app reads the item's file list once per launch and caches it for 14 days in `/userdata/roms/.romshelf/meta/`.
 
 ### Notes and troubleshooting
 
@@ -238,7 +242,7 @@ python3 romshelf/romshelf.pygame --headless --demo --screen results \
 python3 -m unittest discover -s tests -v                      # tests
 ```
 
-`--screen` accepts `home`, `keyboard`, `results`, `detail`, `consoles`, `sources`, `install`, `done` and `error`; `--source` picks `romspedia` (default), `emuland`, `romsgames` or `planetemu`; `--offline` keeps every request off the network. Set `ROMSHELF_FONT_DIR` to a folder with `DejaVuSans.ttf` and `DejaVuSans-Bold.ttf` so desktop screenshots use the device's font. The app writes its cache and log under `--roms`, so a desktop run never touches a real device.
+`--screen` accepts `home`, `keyboard`, `results`, `detail`, `consoles`, `sources`, `install`, `done` and `error`; `--source` picks `romspedia`, `emuland`, `romsgames`, `planetemu` or `archive` (default: the one used last); `--offline` keeps every request off the network. Set `ROMSHELF_FONT_DIR` to a folder with `DejaVuSans.ttf` and `DejaVuSans-Bold.ttf` so desktop screenshots use the device's font. The app writes its cache and log under `--roms`, so a desktop run never touches a real device.
 
 ## Pocket Coder
 

@@ -8,9 +8,11 @@ Built for the Anbernic RG35XX-2024 running Knulli, as a game of Knulli's
 Browse and search happen on https://www.romspedia.com (its public search and
 game/console pages), https://www.emu-land.net (its English catalogue),
 https://www.romsgames.net or https://www.planetemu.net, or the archive.org
-sets themselves (Amiga WHDLoad, A1200, CD32 and CDTV). The active one is the
+sets themselves (every system ROM Shelf has a set for, ~80 of them, including
+the many no store lists). The active one is the
 "source", shown as a tile on the home screen and picked on the sources screen
-(X, or L1/R1 to switch without leaving the list). The ROM file itself comes from
+(X, or L1/R1 to switch without leaving the list). The source and the search
+text are kept in .romshelf/settings.json for next time. The ROM file itself comes from
 the Internet Archive "no-intro" sets: the stores only hand out their own
 download links after an invisible reCAPTCHA, which an app on a handheld can
 neither solve nor should work around. Box art, description, region, size and
@@ -55,8 +57,8 @@ Command line:
   --demo                fill the screens with demo data
   --wait SECONDS        keep loading (images, details) before the screenshot
   --roms DIR            ROM root (default /userdata/roms)
-  --source NAME         source: romspedia (default), emuland, romsgames,
-                        planetemu or archive
+  --source NAME         source: romspedia, emuland, romsgames, planetemu or
+                        archive (default: the one used last time)
   --offline             never touch the network (demo/testing)
   --frames N            stop after N frames (headless smoke test)
 """
@@ -450,7 +452,62 @@ SOURCES = {
     # Redump zips (cue + bin tracks); the CHD collection is login-only.
     "amigacd32": ["REDUMP_Commodore_-_Amiga_CD32"],
     "amigacdtv": ["cdtv-1g1r-mattb258_202611"],
+    # More No-Intro sets, one .zip or .7z per game.
+    "fds": ["ef_nintendo_fds_no-intro_2024-03-02"],
+    "satellaview": ["ni-n-sat"],
+    "sufami": ["ni-n-st"],
+    "pokemini": ["NoIntro_PokemonMini"],
+    "sg1000": ["ni-se-sg1000"],
+    "pico": ["ni-se-pico"],
+    "supergrafx": ["nointro.sg"],
+    "ngp": ["1g1rngp"],
+    "ngpc": ["1g1rngpc"],
+    "vectrex": ["No-Intro_GCE-V"],
+    "o2em": ["No-Intro_M-O2"],
+    "videopacplus": ["trans-american-rally-europe"],      # Myrient's Videopac+ folder
+    "channelf": ["No-Intro_F-CF"],
+    "arcadia": ["No-Intro_EA-2001"],
+    "vc4000": ["No-Intro_I-VC4000"],
+    "scv": ["No-Intro_E-SCV"],
+    "pv1000": ["No-Intro_C-PV-1000"],
+    "advision": ["No-Intro_E-AV"],
+    "astrocde": ["No-Intro_BA"],
+    "apfm1000": ["No-Intro_AM1"],
+    "gamate": ["No-Intro_BCG"],
+    "gmaster": ["No-Intro_H-GM"],
+    "gamepock": ["No-Intro_E-GPC"],
+    "gamecom": ["Tiger-Electronics-Game.com"],
+    "supracan": ["No-Intro_F-SA"],
+    "gp32": ["No-Intro_G-GP32"],
+    "arduboy": ["No-Intro_AIA"],
+    "vsmile": ["vtech-v.smile-no-intro-rom-collection"],
+    "c20": ["No-Intro_C-VIC-20"],
+    # Sets that are one big zip per system: "item/set.zip/folder/" reads the
+    # files inside it (archive.org lists a zip's contents and serves single
+    # files out of it), so a game is still one small download. The folder
+    # keeps the set's images and videos out.
+    "supervision": ["supervision_202604/supervision.zip/supervision/"],
+    "megaduck": ["mega-duck-cougar-boy-dual-format-worldwide-romset/"
+                 "Mega Duck:Cougar Boy Worldwide Romset.zip/"
+                 "Mega Duck:Cougar Boy Worldwide Romset/"],
+    "atari800": ["atari800_202307/atari800.zip/atari800/"],
+    "xegs": ["xegs_20260424/xegs.zip/xegs/"],
+    "msx2+": ["msx-1-2-and-plus-romset/MSX 1,2, and plus romset.zip/msx2+/"],
+    "zxspectrum": ["zx-spectrum-1g1r-pardubak-v-2-public/"
+                   "ZX_Spectrum_1G1R_Pardubak_v2_Public.zip/Games/"],
+    "amstradcpc": ["amstradcpc_202307/amstradcpc.zip/amstradcpc/"],
+    "gx4000": ["gx4000_202307/gx4000.zip/gx4000/"],
+    "crvision": ["crvision_202601/crvision.zip/crvision/"],
+    "electron": ["electron_202601/electron.zip/electron/"],
+    "coco": ["coco_20260208/coco.zip/coco/"],
+    "camplynx": ["camplynx/camplynx.zip/camplynx/"],
+    "apple2": ["apple2_202307/apple2.zip/apple2/"],
+    "thomson": ["thomson_202605/thomson.zip/thomson/"],
+    "spectravideo": ["spectravideo_202605/spectravideo.zip/spectravideo/"],
+    "uzebox": ["uzebox_202605/uzebox.zip/uzebox/"],
 }
+# An entry with a .zip in its path is read from inside that zip.
+INNER_ZIP_RE = re.compile(r"^(.+?\.zip)(?:/(.*))?$", re.I)
 # Files in a set that are the ROM itself, saved as they are.
 DIRECT_EXTS = (".chd", ".lha")
 # A Redump game on several discs: "Final Fantasy VII (USA) (Disc 2).zip".
@@ -493,6 +550,23 @@ BIOS_NEEDS = {
     "amigacdtv": [("amiga/kick34005.A500", ["amiga/kick34005.A500",
                                             "amiga/amiga-os-130.rom"]),
                   ("amiga/kick34005.CDTV", ["amiga/kick34005.CDTV"])],
+    # From knulli-systems: the ones the emulator can't start without.
+    "fds": [("disksys.rom", ["disksys.rom"])],
+    "satellaview": [("BS-X.bin", ["BS-X.bin"])],
+    "sufami": [("STBIOS.bin", ["STBIOS.bin"])],
+    "o2em": [("o2rom.bin", ["o2rom.bin"])],
+    "videopacplus": [("g7400.bin", ["g7400.bin"])],
+    "channelf": [("sl31254.bin", ["sl31254.bin"]),
+                 ("sl31253.bin", ["sl31253.bin", "sl90025.bin"])],
+    "scv": [("upd7801g.s01", ["upd7801g.s01"])],
+    # Systems MAME runs: the machine's own ROM set.
+    **{system: [(f"{rom}.zip", [f"{rom}.zip"])] for system, rom in (
+        ("advision", "advision"), ("astrocde", "astrocde"), ("apfm1000", "apfm1000"),
+        ("gamate", "gamate"), ("gmaster", "gmaster"), ("gamepock", "gamepock"),
+        ("gamecom", "gamecom"), ("supracan", "supracan"), ("gp32", "gp32"),
+        ("vsmile", "vsmile"), ("crvision", "crvision"), ("xegs", "xegs"),
+        ("electron", "electron"), ("coco", "coco"), ("camplynx", "lynx48k"),
+        ("apple2", "apple2e"))},
 }
 EUROPE_RE = re.compile(r"\b(europe|uk|germany|france|spain|italy|netherlands|sweden|"
                        r"australia|pal)\b|\(e\)", re.I)
@@ -502,7 +576,10 @@ JAPAN_RE = re.compile(r"\b(japan|jp)\b|\(j\)", re.I)
 SEVEN_Z_SYSTEMS = {
     "gbc", "gba", "sega32x", "atari5200", "atari7800", "lynx",
     "jaguar", "atarist", "c64", "msx1", "msx2", "pcengine", "wswan", "wswanc",
-    "intellivision",
+    "intellivision", "satellaview", "sufami", "sg1000", "pico", "supergrafx",
+    "vectrex", "o2em", "channelf", "arcadia", "vc4000", "scv", "pv1000",
+    "advision", "astrocde", "apfm1000", "gamate", "gmaster", "gamepock",
+    "supracan", "gp32", "arduboy", "c20",
 }
 
 SYSTEM_EXTS = {
@@ -543,7 +620,7 @@ SYSTEM_EXTS = {
     "wonderswan": [".ws"],
     "wonderswanc": [".wsc"],
     "ngp": [".ngp"],
-    "ngpc": [".ngpc"],
+    "ngpc": [".ngc", ".ngpc"],
     "colecovision": [".col", ".bin", ".rom"],
     "intellivision": [".int", ".bin", ".rom", ".itv"],
     "mame": [".zip"],
@@ -553,6 +630,48 @@ SYSTEM_EXTS = {
     "amigacd32": [".chd", ".cue", ".iso", ".bin"],
     "amigacdtv": [".chd", ".cue", ".iso", ".bin"],
     "zxspectrum": [".tzx", ".tap", ".z80", ".scl", ".trd"],
+    # Knulli's own extensions (es_systems.cfg) for the archive.org-only systems.
+    "satellaview": [".bs", ".sfc", ".smc"],
+    "sufami": [".st", ".sfc", ".smc"],
+    "pokemini": [".min"],
+    "sg1000": [".sg", ".bin"],
+    "pico": [".md", ".bin"],
+    "supergrafx": [".sgx", ".pce"],
+    "vectrex": [".vec", ".gam", ".bin"],
+    "o2em": [".bin"],
+    "videopacplus": [".bin"],
+    "channelf": [".bin", ".chf", ".rom"],
+    "arcadia": [".bin"],
+    "vc4000": [".bin", ".rom", ".pgm", ".tvc"],
+    "scv": [".bin", ".0"],
+    "pv1000": [".bin"],
+    "advision": [".bin"],
+    "astrocde": [".bin"],
+    "apfm1000": [".bin"],
+    "gamate": [".bin"],
+    "gmaster": [".bin"],
+    "gamepock": [".bin"],
+    "gamecom": [".tgc", ".bin"],
+    "supracan": [".bin"],
+    "gp32": [".smc"],
+    "arduboy": [".hex"],
+    "vsmile": [".bin", ".u1", ".u3"],
+    "c20": [".a0", ".20", ".40", ".60", ".b0", ".crt", ".prg", ".d64", ".tap", ".t64"],
+    "supervision": [".sv", ".bin"],
+    "megaduck": [".bin"],
+    "atari800": [".atr", ".xex", ".car", ".rom", ".bin", ".xfd", ".atx", ".cas"],
+    "xegs": [".atr", ".xex", ".car", ".rom", ".bin", ".xfd", ".dsk"],
+    "msx2+": [".rom", ".mx2", ".dsk", ".cas"],
+    "amstradcpc": [".dsk", ".cdt", ".sna", ".tap", ".voc"],
+    "gx4000": [".cpr", ".dsk"],
+    "crvision": [".rom", ".bin"],
+    "electron": [".uef", ".ssd", ".dsd", ".csw", ".adf", ".adm", ".bin", ".rom", ".wav"],
+    "coco": [".ccc", ".cas", ".dsk", ".rom", ".wav"],
+    "camplynx": [".tap", ".ldf", ".wav"],
+    "apple2": [".dsk", ".nib", ".do", ".po", ".woz", ".2mg"],
+    "thomson": [".k7", ".fd", ".sap", ".m7", ".m5", ".rom"],
+    "spectravideo": [".cas"],
+    "uzebox": [".uze"],
 }
 IGNORED_EXTS = {".txt", ".nfo", ".diz", ".md", ".xml", ".dat", ".sbi", ".jpg",
                 ".jpeg", ".png", ".gif", ".pdf", ".url", ".html", ".htm"}
@@ -832,20 +951,22 @@ def unbrand(key):
     return key
 
 
-def match_rom(wanted, names, fuzzy=True, squash=False):
+def match_rom(wanted, names, fuzzy=True, squash=False, exts=()):
     """The no-intro file that belongs to `wanted`, or None.
 
     names are archive file names ("Super Mario World (USA).zip"), possibly with
     a folder in front ("mnt/user/ROMS/Nintendo/N64/Super Mario 64 (USA).zip").
     squash also compares titles with the spaces taken out, for sets whose
     names run words together (WHDLoad's "KingsQuest3" for "King's Quest III").
+    exts are ROM extensions that count too, for sets of bare ROM files.
     """
     key = norm(wanted)
     if not key:
         return None
     entries = []
+    wanted_exts = (".zip", ".7z", ".rar") + DIRECT_EXTS + tuple(exts)
     for n in names:
-        if not n.lower().endswith((".zip", ".7z", ".rar") + DIRECT_EXTS):
+        if not n.lower().endswith(wanted_exts):
             continue
         base = os.path.basename(n)
         entries.append((n, norm(base)))
@@ -1798,20 +1919,104 @@ class PlanetEmu(LetterCatalogue):
         return parse_planetemu_cards(page, PLANETEMU_SLUGS[slug])
 
 
-# Systems no store lists (or lists as one "Amiga"), browsed straight from
-# their archive.org set. The slug is the Knulli system itself.
-ARCHIVE_CONSOLES = [
-    ("amiga500", "Amiga (WHDLoad)", "amiga500", "AMI"),
-    ("amiga1200", "Amiga 1200 (AGA)", "amiga1200", "A1200"),
-    ("amigacd32", "Amiga CD32", "amigacd32", "CD32"),
-    ("amigacdtv", "Amiga CDTV", "amigacdtv", "CDTV"),
+# Every system with an archive.org set, browsed straight from that set (the
+# slug is the Knulli system itself). Grouped by maker, handhelds after the
+# consoles, computers last; the labels also name systems no store lists.
+ARCHIVE_NAMES = [
+    ("nes", "Nintendo (NES)", "NES"),
+    ("fds", "Famicom Disk System", "FDS"),
+    ("snes", "Super Nintendo", "SNES"),
+    ("satellaview", "Satellaview", "BS-X"),
+    ("sufami", "Sufami Turbo", "ST"),
+    ("n64", "Nintendo 64", "N64"),
+    ("gb", "Game Boy", "GB"),
+    ("gbc", "Game Boy Color", "GBC"),
+    ("gba", "Game Boy Advance", "GBA"),
+    ("nds", "Nintendo DS", "NDS"),
+    ("virtualboy", "Virtual Boy", "VB"),
+    ("pokemini", "Pokemon Mini", "PMINI"),
+    ("sg1000", "Sega SG-1000", "SG"),
+    ("mastersystem", "Master System", "SMS"),
+    ("megadrive", "Genesis / Mega Drive", "MD"),
+    ("segacd", "Sega CD", "SCD"),
+    ("sega32x", "Sega 32X", "32X"),
+    ("pico", "Sega Pico", "PICO"),
+    ("saturn", "Sega Saturn", "SAT"),
+    ("dreamcast", "Dreamcast", "DC"),
+    ("gamegear", "Game Gear", "GG"),
+    ("psx", "PlayStation", "PS1"),
+    ("psp", "PSP", "PSP"),
+    ("pcengine", "PC Engine", "PCE"),
+    ("pcenginecd", "PC Engine CD", "PCECD"),
+    ("supergrafx", "SuperGrafx", "SGX"),
+    ("neogeocd", "Neo Geo CD", "NGCD"),
+    ("ngp", "Neo Geo Pocket", "NGP"),
+    ("ngpc", "Neo Geo Pocket Color", "NGPC"),
+    ("atari2600", "Atari 2600", "2600"),
+    ("atari5200", "Atari 5200", "5200"),
+    ("atari7800", "Atari 7800", "7800"),
+    ("jaguar", "Atari Jaguar", "JAG"),
+    ("lynx", "Atari Lynx", "LYNX"),
+    ("3do", "3DO", "3DO"),
+    ("cdi", "Philips CD-i", "CDI"),
+    ("amigacd32", "Amiga CD32", "CD32"),
+    ("amigacdtv", "Amiga CDTV", "CDTV"),
+    ("colecovision", "ColecoVision", "COL"),
+    ("intellivision", "Intellivision", "INTV"),
+    ("vectrex", "Vectrex", "VEC"),
+    ("o2em", "Odyssey 2 / Videopac", "O2"),
+    ("videopacplus", "Videopac+ G7400", "VP+"),
+    ("channelf", "Channel F", "CHF"),
+    ("astrocde", "Bally Astrocade", "ASTRO"),
+    ("arcadia", "Arcadia 2001", "ARC"),
+    ("vc4000", "VC 4000", "VC4K"),
+    ("apfm1000", "APF M-1000", "APF"),
+    ("advision", "Adventure Vision", "ADV"),
+    ("scv", "Super Cassette Vision", "SCV"),
+    ("pv1000", "Casio PV-1000", "PV1K"),
+    ("crvision", "CreatiVision", "CRV"),
+    ("supracan", "Super A'Can", "ACAN"),
+    ("vsmile", "V.Smile", "VSM"),
+    ("wswan", "WonderSwan", "WS"),
+    ("wswanc", "WonderSwan Color", "WSC"),
+    ("supervision", "Watara Supervision", "SV"),
+    ("megaduck", "Mega Duck", "DUCK"),
+    ("gamate", "Gamate", "GAM"),
+    ("gmaster", "Game Master", "GMST"),
+    ("gamepock", "Game Pocket Computer", "GPC"),
+    ("gamecom", "Game.com", "GCOM"),
+    ("gp32", "GP32", "GP32"),
+    ("arduboy", "Arduboy", "ARDU"),
+    ("uzebox", "Uzebox", "UZE"),
+    ("amiga500", "Amiga (WHDLoad)", "AMI"),
+    ("amiga1200", "Amiga 1200 (AGA)", "A1200"),
+    ("c64", "Commodore 64", "C64"),
+    ("c20", "Commodore VIC-20", "VIC20"),
+    ("atari800", "Atari 800", "800"),
+    ("xegs", "Atari XE Game System", "XEGS"),
+    ("atarist", "Atari ST", "ST"),
+    ("zxspectrum", "ZX Spectrum", "ZX"),
+    ("amstradcpc", "Amstrad CPC", "CPC"),
+    ("gx4000", "Amstrad GX4000", "GX4K"),
+    ("msx1", "MSX", "MSX"),
+    ("msx2", "MSX2", "MSX2"),
+    ("msx2+", "MSX2+", "MSX2+"),
+    ("spectravideo", "Spectravideo", "SVI"),
+    ("electron", "Acorn Electron", "ELK"),
+    ("apple2", "Apple II", "APL2"),
+    ("coco", "Color Computer", "COCO"),
+    ("camplynx", "Camputers Lynx", "CLYNX"),
+    ("thomson", "Thomson MO/TO", "TO7"),
 ]
+ARCHIVE_CONSOLES = [(system, label, system, short)
+                    for system, label, short in ARCHIVE_NAMES if system in SOURCES]
 ARCHIVE_SLUGS = slug_map(ARCHIVE_CONSOLES)
 add_labels(ARCHIVE_CONSOLES)
 
 
 class ArchiveCatalogue(Catalogue):
-    """The archive.org sets themselves, for systems the stores don't cover.
+    """The archive.org sets themselves: every system ROM Shelf has a set for,
+    including the many no store lists.
 
     A game is one file (or one multi-disc set) of the system's set; the box art
     is libretro-thumbnails' when it has the file. There are no descriptions or
@@ -1821,7 +2026,7 @@ class ArchiveCatalogue(Catalogue):
     key = "archive"
     label = "archive.org"
     short = "IA"
-    note = "Amiga 1200, CD32 and CDTV"
+    note = "Every console with a set"
     base = ARCHIVE
     consoles = ARCHIVE_CONSOLES
     slugs = ARCHIVE_SLUGS
@@ -1851,11 +2056,14 @@ class ArchiveCatalogue(Catalogue):
         else:
             exts = tuple(SYSTEM_EXTS.get(system, [])) + (".zip", ".7z")
             for name, size in sizes.items():
-                if not name.lower().endswith(exts):
-                    continue
+                if not name.lower().endswith(exts) or os.path.basename(name).startswith("[BIOS]"):
+                    continue                   # BIOS dumps are no game to install
                 game = strip_ext(DISC_RE.sub("", os.path.basename(name))).strip()
+                disc = DISC_RE.search(name)
+                if game in found and not disc:
+                    continue                   # the same game twice: keep one
                 first, total = found.get(game, (name, 0))
-                if DISC_RE.search(name) and DISC_RE.search(name).group(1) == "1":
+                if disc and disc.group(1) == "1":
                     first = name
                 found[game] = (first, total + size)
         cards = []
@@ -1870,9 +2078,15 @@ class ArchiveCatalogue(Catalogue):
         return cards
 
     def search(self, query):
+        """Titles with the query in them, over the sets whose file list is
+        here already (each console opened once). Reading all ~80 lists on
+        the handheld's Wi-Fi for one search would take minutes."""
         want = norm(query).replace(" ", "")
         hits = []
         for system in self.slugs:
+            if system not in self._cards and not (self.source and
+                                                  self.source.has_list(system)):
+                continue
             try:
                 hits.extend(c for c in self.cards(system)
                             if want in norm(c["name"]).replace(" ", ""))
@@ -1900,6 +2114,36 @@ DEFAULT_CATALOGUE = next(iter(CATALOGUES))
 # ---------------------------------------------------------------- rom files --
 class SourceError(Exception):
     pass
+
+
+def split_source(entry):
+    """(item, zip in it, folder) for a SOURCES entry.
+
+    "No-Intro_NES" -> ("No-Intro_NES", "", ""); "set/Games/" -> ("set", "",
+    "Games/"); "set/all.zip/Games/" -> ("set", "all.zip", "Games/").
+    """
+    item, _, rest = entry.partition("/")
+    m = INNER_ZIP_RE.match(rest)
+    if m:
+        return item, m.group(1), m.group(2) or ""
+    return item, "", rest
+
+
+ZIP_ROW_RE = re.compile(r'<tr><td><a href="[^"]*">([^<]+)</a><td>.*?<td id="size">(\d*)</tr>')
+
+
+def zip_listing(page):
+    """[(name, size), ...] from archive.org's listing of a zip's contents.
+
+    Mac leftovers (__MACOSX/, ._ files) are left out.
+    """
+    out = []
+    for name, size in ZIP_ROW_RE.findall(page):
+        name = htmllib.unescape(name)
+        if name.startswith("__MACOSX/") or os.path.basename(name).startswith("._"):
+            continue
+        out.append((name, int(size or 0)))
+    return out
 
 
 class ArchiveSource:
@@ -1933,9 +2177,49 @@ class ArchiveSource:
     def items(self, system):
         return self.sources.get(system) or []
 
-    def _item_files(self, item, refresh=False):
-        """[[name, size], ...] for one archive item (disk-cached)."""
-        path = os.path.join(self.cache_dir, "meta", item + ".json")
+    def has_list(self, system):
+        """Is every file list of this system on disk already (no network needed)?"""
+        items = self.items(system)
+        return bool(items) and all(os.path.exists(self._cache_path(e)) for e in items)
+
+    def _cache_path(self, entry):
+        item, inner, _folder = split_source(entry)
+        key = item if not inner else item + "__" + re.sub(r"[^\w.-]+", "_", inner)
+        return os.path.join(self.cache_dir, "meta", key + ".json")
+
+    def _item_files(self, entry, refresh=False):
+        """[[name, size], ...] for one source entry: an archive item, a folder
+        of one, or the files inside one of its zips ("set.zip/Game.zip")."""
+        _item, inner, folder = split_source(entry)
+        files = self._listing(entry, refresh)
+        prefix = (inner + "/" if inner else "") + folder
+        return [f for f in files if f[0].startswith(prefix)] if prefix else files
+
+    def _fetch(self, entry):
+        """[[name, size], ...] from archive.org for one entry (no cache)."""
+        item, inner, _folder = split_source(entry)
+        if inner:
+            # archive.org's listing of a zip: one table row per file
+            page = self.http.get_text(f"{ARCHIVE}/download/{urllib.parse.quote(item)}/"
+                                      f"{urllib.parse.quote(inner)}/", timeout=120)
+            return [[f"{inner}/{name}", size] for name, size in zip_listing(page)]
+        meta = self.http.get_json(f"{ARCHIVE}/metadata/{urllib.parse.quote(item)}",
+                                  timeout=90)
+        files = []
+        for f in meta.get("files", []):
+            name = f.get("name") or ""
+            if not name or name.endswith("/"):
+                continue
+            try:
+                size = int(f.get("size") or 0)
+            except ValueError:
+                size = 0
+            files.append([name, size])
+        return files
+
+    def _listing(self, entry, refresh=False):
+        """[[name, size], ...] for one item or zip in it (disk-cached)."""
+        path = self._cache_path(entry)
         cached = None
         if os.path.exists(path):
             try:
@@ -1947,29 +2231,18 @@ class ArchiveSource:
         if cached and fresh and not refresh:
             return cached["files"]
         try:
-            meta = self.http.get_json(f"{ARCHIVE}/metadata/{urllib.parse.quote(item)}",
-                                      timeout=90)
-            files = []
-            for f in meta.get("files", []):
-                name = f.get("name") or ""
-                if not name or name.endswith("/"):
-                    continue
-                try:
-                    size = int(f.get("size") or 0)
-                except ValueError:
-                    size = 0
-                files.append([name, size])
+            files = self._fetch(entry)
             if not files:
                 raise SourceError("archive.org item is empty")
             os.makedirs(os.path.dirname(path), exist_ok=True)
             tmp = path + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
-                json.dump({"fetched": time.time(), "item": item, "files": files}, f)
+                json.dump({"fetched": time.time(), "item": entry, "files": files}, f)
             os.replace(tmp, path)
             return files
         except HttpError as e:
             if cached:
-                self.log(f"using stale file list for {item}: {e}")
+                self.log(f"using stale file list for {entry}: {e}")
                 return cached["files"]
             raise SourceError(f"Could not read the archive.org item: {e}")
 
@@ -1979,13 +2252,14 @@ class ArchiveSource:
         if not items:
             raise SourceError(f"No ROM source for {system}")
         out, errors = [], []
-        for item in items:
+        for entry in items:
+            item = split_source(entry)[0]          # the download URL's item
             try:
                 out.extend([name, size, item]
-                           for name, size in self._item_files(item, refresh))
+                           for name, size in self._item_files(entry, refresh))
             except SourceError as e:
                 errors.append(e)
-                self.log(f"{system}: skipping {item}: {e}")
+                self.log(f"{system}: skipping {entry}: {e}")
         if not out and errors:
             raise errors[0]
         return out
@@ -1999,7 +2273,7 @@ class ArchiveSource:
             if whd is not None:
                 match = whd.get(match_rom(candidate, list(whd), squash=True))
             else:
-                match = match_rom(candidate, names)
+                match = match_rom(candidate, names, exts=SYSTEM_EXTS.get(system, ()))
             if match:
                 break
         if not match:
@@ -2076,40 +2350,77 @@ def image_ext(data):
 LIBRETRO_BOXART = ("https://raw.githubusercontent.com/libretro-thumbnails/"
                    "{repo}/master/Named_Boxarts/{name}.png")
 LIBRETRO_REPOS = {
+    "3do": ["The_3DO_Company_-_3DO"],
+    "advision": ["Entex_-_Adventure_Vision"],
+    "amigacd32": ["Commodore_-_CD32"],
+    "amigacdtv": ["Commodore_-_CDTV"],
+    "amstradcpc": ["Amstrad_-_CPC"],
+    "arcadia": ["Emerson_-_Arcadia_2001"],
+    "arduboy": ["Arduboy_Inc_-_Arduboy"],
     "atari2600": ["Atari_-_2600"],
     "atari5200": ["Atari_-_5200"],
     "atari7800": ["Atari_-_7800"],
+    "atari800": ["Atari_-_8-bit_Family"],
+    "atarist": ["Atari_-_ST"],
+    "c20": ["Commodore_-_VIC-20"],
     "c64": ["Commodore_-_64"],
+    "cdi": ["Philips_-_CD-i"],
+    "channelf": ["Fairchild_-_Channel_F"],
     "colecovision": ["Coleco_-_ColecoVision"],
+    "crvision": ["VTech_-_CreatiVision"],
     "dreamcast": ["Sega_-_Dreamcast"],
+    "fds": ["Nintendo_-_Family_Computer_Disk_System"],
+    "gamecom": ["Tiger_-_Game.com"],
     "gamegear": ["Sega_-_Game_Gear"],
     "gb": ["Nintendo_-_Game_Boy"],
     "gba": ["Nintendo_-_Game_Boy_Advance"],
     "gbc": ["Nintendo_-_Game_Boy_Color", "Nintendo_-_Game_Boy"],
+    "gmaster": ["Hartung_-_Game_Master"],
+    "gp32": ["GamePark_-_GP32"],
+    "gx4000": ["Amstrad_-_GX4000"],
+    "intellivision": ["Mattel_-_Intellivision"],
+    "jaguar": ["Atari_-_Jaguar"],
     "lynx": ["Atari_-_Lynx"],
     "mastersystem": ["Sega_-_Master_System_-_Mark_III"],
     "megadrive": ["Sega_-_Mega_Drive_-_Genesis"],
     "msx1": ["Microsoft_-_MSX", "Microsoft_-_MSX2"],
     "msx2": ["Microsoft_-_MSX2", "Microsoft_-_MSX"],
+    "msx2+": ["Microsoft_-_MSX2", "Microsoft_-_MSX"],
     "n64": ["Nintendo_-_Nintendo_64"],
     "nds": ["Nintendo_-_Nintendo_DS"],
+    "neogeocd": ["SNK_-_Neo_Geo_CD"],
     "nes": ["Nintendo_-_Nintendo_Entertainment_System"],
     "ngp": ["SNK_-_Neo_Geo_Pocket"],
     "ngpc": ["SNK_-_Neo_Geo_Pocket_Color"],
+    "o2em": ["Magnavox_-_Odyssey2"],
     "pcengine": ["NEC_-_PC_Engine_-_TurboGrafx_16", "NEC_-_PC_Engine_SuperGrafx"],
     "pcenginecd": ["NEC_-_PC_Engine_CD_-_TurboGrafx-CD"],
+    "pico": ["Sega_-_PICO"],
+    "pokemini": ["Nintendo_-_Pokemon_Mini"],
     "psp": ["Sony_-_PlayStation_Portable"],
     "psx": ["Sony_-_PlayStation"],
+    "pv1000": ["Casio_-_PV-1000"],
+    "satellaview": ["Nintendo_-_Satellaview"],
     "saturn": ["Sega_-_Saturn"],
+    "scv": ["Epoch_-_Super_Cassette_Vision"],
     "sega32x": ["Sega_-_32X"],
     "segacd": ["Sega_-_Mega-CD_-_Sega_CD"],
     "sg1000": ["Sega_-_SG-1000"],
     "snes": ["Nintendo_-_Super_Nintendo_Entertainment_System"],
+    "spectravideo": ["Spectravideo_-_SVI-318_-_SVI-328"],
+    "sufami": ["Nintendo_-_Sufami_Turbo"],
+    "supergrafx": ["NEC_-_PC_Engine_SuperGrafx", "NEC_-_PC_Engine_-_TurboGrafx_16"],
+    "supervision": ["Watara_-_Supervision"],
+    "supracan": ["Funtech_-_Super_Acan"],
+    "thomson": ["Thomson_-_MOTO"],
+    "vectrex": ["GCE_-_Vectrex"],
+    "videopacplus": ["Philips_-_Videopac", "Magnavox_-_Odyssey2"],
     "virtualboy": ["Nintendo_-_Virtual_Boy"],
+    "vsmile": ["VTech_-_V.Smile"],
     "wswan": ["Bandai_-_WonderSwan", "Bandai_-_WonderSwan_Color"],
     "wswanc": ["Bandai_-_WonderSwan_Color", "Bandai_-_WonderSwan"],
-    "amigacd32": ["Commodore_-_CD32"],
-    "amigacdtv": ["Commodore_-_CDTV"],
+    "xegs": ["Atari_-_8-bit_Family"],
+    "zxspectrum": ["Sinclair_-_ZX_Spectrum"],
 }
 
 
@@ -2465,8 +2776,11 @@ def install_game(roms, system, archive_path, archive_name, name, cover=None,
     base = safe_name(strip_ext(os.path.basename(archive_name)), fallback="game")
     work = _fresh_dir(os.path.join(cache_dir or folder, "tmp"), archive_path)
     try:
-        if system in WHD_SYSTEMS:
-            # a WHDLoad .lha or .zip is the game itself: Amiberry boots it
+        bare = (not archive_kind(archive_path)
+                and file_ext(archive_name) in (SYSTEM_EXTS.get(system) or []))
+        if system in WHD_SYSTEMS or bare:
+            # the download is the game itself: a WHDLoad .lha or .zip, which
+            # Amiberry boots, or a bare ROM from a set of them (a .dsk, .tap...)
             paths = [os.path.join(work, "game" + file_ext(archive_name))]
             shutil.move(archive_path, paths[0])
         else:
@@ -2912,7 +3226,7 @@ class App:
     """
 
     def __init__(self, screen, headless=False, roms=DEFAULT_ROMS, offline=False,
-                 catalogue=DEFAULT_CATALOGUE):
+                 catalogue=None, remember=True):
         self.screen = screen
         self.headless = headless
         self.roms = os.path.abspath(roms)
@@ -2924,6 +3238,11 @@ class App:
         self.systems = supported_systems()
         self.playlists = playlist_systems()
         self.catalogues = {key: cls(self.http) for key, cls in CATALOGUES.items()}
+        # The source and search text of last time, unless --source names one.
+        self.remember = remember
+        self.settings_path = os.path.join(self.cache, "settings.json")
+        saved = self.load_settings() if remember else {}
+        catalogue = catalogue or saved.get("source")
         self.catalogue = catalogue if catalogue in self.catalogues else DEFAULT_CATALOGUE
         self.consoles = self.available_consoles()
         self.source = ArchiveSource(self.cache, self.http, self.log)
@@ -2944,7 +3263,8 @@ class App:
 
         self.state = "home"
         self.home_sel = 0
-        self.query = ""
+        self.query = str(saved.get("query") or "")[:MAX_QUERY]
+        self.saved = self.settings()       # what settings.json holds now
         self.kb_index = 0
         self.kb_from = "home"
         self.search_from = "home"          # where this search session started
@@ -2966,6 +3286,33 @@ class App:
         self.job = None
         self.reload_scheduled = False
         self.exit_at = 0.0
+
+    # ---------------------------------------------------------- settings
+    def settings(self):
+        return {"source": self.catalogue, "query": self.query}
+
+    def load_settings(self):
+        """settings.json as a dict ({} when missing or unreadable)."""
+        try:
+            with open(self.settings_path, encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def save_settings(self):
+        """Write the source and search text when they changed (called every frame)."""
+        now = self.settings()
+        if not self.remember or now == self.saved:
+            return
+        self.saved = now
+        try:
+            tmp = self.settings_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(now, f)
+            os.replace(tmp, self.settings_path)
+        except OSError as e:
+            self.log(f"could not save settings: {e}")
 
     # ---------------------------------------------------------- basics
     @property
@@ -3157,6 +3504,7 @@ class App:
             try:
                 self.handle_input()
                 self.drain_events()
+                self.save_settings()
                 self.draw()
             except Exception as e:                          # never die to a black screen
                 self.log("UI error:\n" + traceback.format_exc())
@@ -4472,8 +4820,8 @@ def parse_args(argv):
     ap.add_argument("--wait", type=float, default=0, metavar="SECONDS",
                     help="keep loading (images, details) before the screenshot")
     ap.add_argument("--roms", default=DEFAULT_ROMS, metavar="DIR", help="ROM root")
-    ap.add_argument("--source", choices=list(CATALOGUES), default=DEFAULT_CATALOGUE,
-                    help="the catalogue to start with")
+    ap.add_argument("--source", choices=list(CATALOGUES), default=None,
+                    help="the catalogue to start with (default: the one used last)")
     ap.add_argument("--offline", action="store_true", help="never touch the network")
     ap.add_argument("--frames", type=int, default=0, metavar="N",
                     help="stop after N frames (headless smoke test)")
@@ -4509,7 +4857,7 @@ def main(argv):
         pygame.mouse.set_visible(False)
 
     app = App(screen, headless=headless, roms=args.roms, offline=args.offline,
-              catalogue=args.source)
+              catalogue=args.source, remember=not (args.demo or args.screenshot))
     if args.demo:
         app.setup_demo(args.screen or "results")
     elif args.screen in ("install", "done", "error"):
