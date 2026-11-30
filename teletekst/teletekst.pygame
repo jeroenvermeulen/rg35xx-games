@@ -1,0 +1,460 @@
+#!/usr/bin/env python3
+"""Teletekst: a viewer for NOS Teletekst on the RG35XX (640x480)."""
+import json
+import os
+import queue
+import re
+import threading
+import time
+import urllib.error
+import urllib.request
+from html.parser import HTMLParser
+
+import pygame
+
+W, H = 640, 480
+COLS, ROWS = 40, 25
+CW, CH = 16, 19                 # one teletext cell (40x25 fills 640x475)
+PAGE_H = ROWS * CH
+URL = "https://teletekst-data.nos.nl/json/"
+UA = "Mozilla/5.0 (Teletekst viewer for handheld)"
+CACHE_TTL = 60                  # seconds a fetched page stays fresh
+REFRESH = 60                    # auto-reload the current page
+
+COLORS = {
+    "black": (0, 0, 0), "red": (255, 40, 40), "green": (0, 230, 0),
+    "yellow": (255, 255, 0), "blue": (50, 90, 255), "magenta": (255, 0, 255),
+    "cyan": (0, 255, 255), "white": (255, 255, 255),
+}
+FAST_COLORS = ["red", "green", "yellow", "cyan"]
+
+# Gamepad buttons on this device
+BTN = {3: "A", 4: "B", 5: "Y", 6: "X", 7: "L1", 8: "R1",
+       9: "SELECT", 10: "START", 11: "MENU", 13: "L1", 14: "R1"}
+
+FONT_PATHS = ["/usr/share/fonts/dejavu/DejaVuSansMono-Bold.ttf",
+              "/usr/share/fonts/dejavu/DejaVuSansMono.ttf"]
+FONT_PATH = next((p for p in FONT_PATHS if os.path.exists(p)), None)
+
+HELP = [
+    "D-pad left/right  previous/next page",
+    "D-pad up/down     subpages",
+    "L1/R1             select link or colour key",
+    "A                 open selected link",
+    "B                 back",
+    "X                 type a page number",
+    "Y                 reload",
+    "Start             page 100",
+    "Select+Start      quit",
+    "Menu              show/hide this help",
+]
+
+
+# ---------------------------------------------------------------- parsing
+class PageParser(HTMLParser):
+    """Turns the NOS page HTML into rows of (char, fg, bg) plus links."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.rows = [[]]
+        self.stack = []
+        self.fg, self.bg, self.link = "white", "black", -1
+        self.links = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag not in ("span", "a"):
+            return
+        self.stack.append((self.fg, self.bg, self.link))
+        a = dict(attrs)
+        for c in (a.get("class") or "").split():
+            if c in COLORS:
+                self.fg = c
+            elif c.startswith("bg-") and c[3:] in COLORS:
+                self.bg = c[3:]
+        if tag == "a":
+            m = re.search(r"\d{3}(-\d+)?", a.get("href") or "")
+            if m:
+                self.links.append({"page": m.group(0), "cells": []})
+                self.link = len(self.links) - 1
+
+    def handle_endtag(self, tag):
+        if tag in ("span", "a") and self.stack:
+            self.fg, self.bg, self.link = self.stack.pop()
+
+    def handle_data(self, data):
+        for ch in data:
+            if ch == "\n":
+                self.rows.append([])
+                continue
+            if ch == "\r":
+                continue
+            row = self.rows[-1]
+            if self.link >= 0:
+                self.links[self.link]["cells"].append((len(row), len(self.rows) - 1))
+            row.append((ch, self.fg, self.bg))
+
+
+def parse_page(content):
+    p = PageParser()
+    p.feed(content or "")
+    p.close()
+    rows = [r[:COLS] for r in p.rows[:ROWS]]
+    links = []
+    for ln in p.links:
+        cells = [(c, r) for c, r in ln["cells"] if c < COLS and r < ROWS]
+        if cells:
+            links.append({"page": ln["page"], "cells": cells})
+    return rows, links
+
+
+def fetch(page, req, q):
+    try:
+        r = urllib.request.Request(URL + page, headers={"User-Agent": UA})
+        with urllib.request.urlopen(r, timeout=10) as f:
+            body = f.read().decode("utf-8", "replace")
+        if not body.strip():
+            raise ValueError("empty")
+        q.put((req, page, json.loads(body), None))
+    except urllib.error.HTTPError as e:
+        msg = "Page %s not found" % page if e.code == 404 else "Server error %d" % e.code
+        q.put((req, page, None, msg))
+    except ValueError:
+        q.put((req, page, None, "Page %s not found" % page))
+    except Exception:
+        q.put((req, page, None, "No connection"))
+
+
+# ---------------------------------------------------------------- drawing
+class Painter:
+    def __init__(self):
+        self.font = pygame.font.Font(FONT_PATH, 17)
+        self.cache = {}
+
+    def glyph(self, ch, fg):
+        g = self.cache.get((ch, fg))
+        if g is None:
+            s = self.font.render(ch, True, COLORS[fg])
+            # widen the narrow mono glyph to a chunky teletext cell
+            top = max(0, (s.get_height() - CH - 1) // 2)
+            s = s.subsurface((0, top, s.get_width(), min(CH + 1, s.get_height() - top)))
+            g = pygame.transform.smoothscale(s, (CW - 2, CH))
+            self.cache[(ch, fg)] = g
+        return g
+
+    def cell(self, surf, col, row, ch, fg, bg):
+        x, y = col * CW, row * CH
+        surf.fill(COLORS[bg], (x, y, CW, CH))
+        o = ord(ch)
+        if 0xF000 <= o <= 0xF0FF:
+            c = o - 0xF000
+            if 0x20 <= c <= 0x3F or 0x60 <= c <= 0x7F:
+                bits = (c & 0x1F) | ((c & 0x40) >> 1)
+                col_ = COLORS[fg]
+                xs, ys = (0, CW // 2, CW), (0, CH // 3, 2 * CH // 3, CH)
+                for i in range(6):
+                    if bits & (1 << i):
+                        cx, cy = i % 2, i // 2
+                        surf.fill(col_, (x + xs[cx], y + ys[cy],
+                                         xs[cx + 1] - xs[cx], ys[cy + 1] - ys[cy]))
+                return
+            ch = chr(c) if c < 0x80 else " "
+        if ch.strip():
+            surf.blit(self.glyph(ch, fg), (x + 1, y))
+
+    def text(self, surf, col, row, s, fg="white", bg="black"):
+        for i, ch in enumerate(s):
+            if col + i < COLS:
+                self.cell(surf, col + i, row, ch, fg, bg)
+
+
+# ---------------------------------------------------------------- app
+class App:
+    def __init__(self):
+        pygame.init()
+        self.screen = pygame.display.set_mode((W, H), pygame.FULLSCREEN)
+        pygame.mouse.set_visible(False)
+        pygame.joystick.init()
+        self.joys = [pygame.joystick.Joystick(i) for i in range(pygame.joystick.get_count())]
+        self.p = Painter()
+        self.small = pygame.font.Font(FONT_PATH, 15)
+        self.page_surf = pygame.Surface((W, PAGE_H))
+        self.page = ""
+        self.rows, self.links, self.fast, self.info = [], [], [], {}
+        self.sel = -1
+        self.history = []
+        self.cache = {}
+        self.q = queue.Queue()
+        self.req = 0
+        self.pending = None          # (page, push, silent)
+        self.loading = False
+        self.status, self.status_err, self.status_until = "", False, 0
+        self.entry = None            # [digits, cursor] while typing a number
+        self.typed = ""              # keyboard digits
+        self.help = False
+        self.held = set()
+        self.last_load = time.time()
+        self.running = True
+        self.set_status("Menu: help", until=3)
+        self.go("100", push=False)
+
+    # ---- state
+    def set_status(self, msg, err=False, until=2.5):
+        self.status, self.status_err = msg, err
+        self.status_until = time.time() + until
+
+    def go(self, page, push=True, silent=False):
+        self.entry = None
+        hit = self.cache.get(page)
+        if hit and not silent and time.time() - hit[0] < CACHE_TTL:
+            self.apply(page, hit[1], push)
+            return
+        self.req += 1
+        self.pending = (page, push, silent)
+        self.loading = not silent
+        threading.Thread(target=fetch, args=(page, self.req, self.q), daemon=True).start()
+
+    def apply(self, page, data, push, silent=False):
+        if push and self.page and page != self.page:
+            self.history.append(self.page)
+            del self.history[:-50]
+        keep = silent and page == self.page
+        self.page = page
+        self.info = data
+        self.rows, self.links = parse_page(data.get("content"))
+        self.links = [ln for ln in self.links if ln["page"] != page.split("-")[0]]
+        self.fast = self.find_fast(data.get("fastTextLinks") or [])
+        # the colour labels are also page links: keep them only once, as colour keys
+        fast_cells = {cell for f in self.fast for cell in f["cells"]}
+        self.links = [ln for ln in self.links if not fast_cells.intersection(ln["cells"])]
+        if not keep or self.sel >= len(self.links) + len(self.fast):
+            self.sel = -1
+        self.last_load = time.time()
+        self.page_surf.fill((0, 0, 0))
+        for r, row in enumerate(self.rows):
+            for c, (ch, fg, bg) in enumerate(row):
+                self.p.cell(self.page_surf, c, r, ch, fg, bg)
+
+    def find_fast(self, items):
+        """Locate the colour-key labels in the page's own bottom row."""
+        row = self.rows[-1] if self.rows else []
+        text = "".join(ch for ch, _, _ in row).lower()
+        out, pos = [], 0
+        for f in items[:4]:
+            title = (f.get("title") or "").lower()
+            i = text.find(title, pos) if title else -1
+            if not f.get("page") or i < 0:
+                continue
+            pos = i + len(title)
+            out.append({"page": f["page"],
+                        "cells": [(c, len(self.rows) - 1) for c in range(i, pos)]})
+        return out
+
+    def poll(self):
+        while True:
+            try:
+                req, page, data, err = self.q.get_nowait()
+            except queue.Empty:
+                return
+            if data is not None:
+                self.cache[page] = (time.time(), data)
+            if req != self.req or not self.pending:
+                continue
+            _, push, silent = self.pending
+            self.pending, self.loading = None, False
+            if data is not None:
+                self.apply(page, data, push, silent)
+            elif not silent:
+                self.set_status(err, err=True)
+
+    def step_page(self, d):
+        key = "nextPage" if d > 0 else "prevPage"
+        nxt = self.info.get(key) if self.info else ""
+        if not nxt:
+            try:
+                n = int(self.page[:3]) + d
+            except ValueError:
+                n = 100
+            if not 100 <= n <= 899:
+                return
+            nxt = str(n)
+        self.go(nxt)
+
+    def step_sub(self, d):
+        key = "nextSubPage" if d > 0 else "prevSubPage"
+        nxt = self.info.get(key) if self.info else ""
+        if nxt:
+            self.go(nxt, push=False)
+        else:
+            self.set_status("No more subpages")
+
+    # ---- input
+    def action(self, a):
+        if a == "MENU":
+            self.help = not self.help
+            return
+        if self.help:
+            if a in ("A", "B"):
+                self.help = False
+            return
+        if self.entry is not None:
+            self.entry_action(a)
+            return
+        total = len(self.links) + len(self.fast)
+        if a == "LEFT":
+            self.step_page(-1)
+        elif a == "RIGHT":
+            self.step_page(1)
+        elif a == "UP":
+            self.step_sub(-1)
+        elif a == "DOWN":
+            self.step_sub(1)
+        elif a in ("L1", "R1") and total:
+            d = 1 if a == "R1" else -1
+            if self.sel < 0:
+                self.sel = 0 if d > 0 else total - 1
+            else:
+                self.sel = (self.sel + d) % total
+        elif a == "A":
+            if 0 <= self.sel < len(self.links):
+                self.go(self.links[self.sel]["page"])
+            elif self.sel >= len(self.links) and self.sel - len(self.links) < len(self.fast):
+                self.go(self.fast[self.sel - len(self.links)]["page"])
+            else:
+                self.set_status("L1/R1 picks a link")
+        elif a == "B":
+            if self.history:
+                self.go(self.history.pop(), push=False)
+            else:
+                self.set_status("No earlier page")
+        elif a == "X":
+            self.entry = [list(self.page[:3] or "100"), 0]
+        elif a == "Y":
+            self.reload()
+        elif a == "START":
+            self.go("100")
+
+    def reload(self):
+        self.cache.pop(self.page, None)
+        self.go(self.page or "100", push=False)
+
+    def entry_action(self, a):
+        digits, cur = self.entry
+        if a in ("UP", "DOWN"):
+            lo, hi = (1, 8) if cur == 0 else (0, 9)
+            v = int(digits[cur]) + (1 if a == "UP" else -1)
+            if v > hi:
+                v = lo
+            if v < lo:
+                v = hi
+            digits[cur] = str(v)
+        elif a == "LEFT":
+            self.entry[1] = max(0, cur - 1)
+        elif a == "RIGHT":
+            self.entry[1] = min(2, cur + 1)
+        elif a in ("A", "START"):
+            self.go("".join(digits))
+        elif a in ("B", "X"):
+            self.entry = None
+
+    def type_digit(self, d):
+        if not self.typed and d in "09":
+            return
+        self.typed += d
+        self.entry = [list(self.typed.ljust(3, "-")), len(self.typed) - 1]
+        if len(self.typed) == 3:
+            page, self.typed = self.typed, ""
+            self.go(page)
+
+    def handle(self, e):
+        if e.type == pygame.QUIT:
+            self.running = False
+        elif e.type == pygame.JOYDEVICEADDED:
+            self.joys.append(pygame.joystick.Joystick(e.device_index))
+        elif e.type == pygame.JOYBUTTONDOWN:
+            b = BTN.get(e.button)
+            if b:
+                self.held.add(b)
+                if {"SELECT", "START"} <= self.held:
+                    self.running = False
+                elif b != "SELECT":
+                    self.action(b)
+        elif e.type == pygame.JOYBUTTONUP:
+            self.held.discard(BTN.get(e.button))
+        elif e.type == pygame.JOYHATMOTION:
+            x, y = e.value
+            if x:
+                self.action("RIGHT" if x > 0 else "LEFT")
+            elif y:
+                self.action("UP" if y > 0 else "DOWN")
+        elif e.type == pygame.KEYDOWN:
+            k = e.key
+            if k == pygame.K_ESCAPE:
+                self.running = False
+            elif pygame.K_0 <= k <= pygame.K_9 and not self.help:
+                self.type_digit(chr(k))
+            else:
+                m = {pygame.K_LEFT: "LEFT", pygame.K_RIGHT: "RIGHT", pygame.K_UP: "UP",
+                     pygame.K_DOWN: "DOWN", pygame.K_RETURN: "A", pygame.K_BACKSPACE: "B",
+                     pygame.K_x: "X", pygame.K_y: "Y", pygame.K_TAB: "R1", pygame.K_q: "L1",
+                     pygame.K_h: "MENU", pygame.K_HOME: "START"}.get(k)
+                if m:
+                    self.typed = ""
+                    self.action(m)
+
+    # ---- render
+    def draw(self):
+        s = self.screen
+        s.fill((0, 0, 0))
+        s.blit(self.page_surf, (0, 0))
+        # selected link or colour key drawn inverted
+        items = self.links + self.fast
+        if 0 <= self.sel < len(items):
+            for c, r in items[self.sel]["cells"]:
+                ch, fg, bg = self.rows[r][c]
+                if fg == bg:
+                    fg, bg = "white", "black"
+                self.p.cell(s, c, r, ch, bg, fg)
+        # header: page number / entry and clock in the empty top-left corner
+        self.p.text(s, 0, 0, " " * 21)
+        if self.entry is not None:
+            digits, cur = self.entry
+            self.p.text(s, 1, 0, "P")
+            for i, d in enumerate(digits):
+                on = i == cur
+                self.p.text(s, 2 + i, 0, d, "black" if on else "yellow", "yellow" if on else "black")
+        else:
+            self.p.text(s, 1, 0, "P" + (self.page or "---"), "white")
+        msg = None
+        if self.loading:
+            msg, err = "Loading %s..." % self.pending[0], False
+        elif self.status and time.time() < self.status_until:
+            msg, err = self.status, self.status_err
+        if msg and self.entry is None:
+            self.p.text(s, 1, 0, msg[:20], "red" if err else "white")
+        else:
+            self.p.text(s, 12, 0, time.strftime("%H:%M:%S"), "yellow")
+        if self.help:
+            box = pygame.Rect(40, 80, W - 80, 30 + 24 * len(HELP))
+            s.fill((0, 0, 60), box)
+            pygame.draw.rect(s, COLORS["yellow"], box, 2)
+            for i, line in enumerate(HELP):
+                s.blit(self.small.render(line, True, COLORS["white"]), (box.x + 18, box.y + 15 + 24 * i))
+        pygame.display.flip()
+
+    def run(self):
+        clock = pygame.time.Clock()
+        while self.running:
+            for e in pygame.event.get():
+                self.handle(e)
+            self.poll()
+            if (self.page and not self.pending and self.entry is None
+                    and time.time() - self.last_load > REFRESH):
+                self.last_load = time.time()
+                self.go(self.page, push=False, silent=True)
+            self.draw()
+            clock.tick(30)
+        pygame.quit()
+
+
+if __name__ == "__main__":
+    App().run()
