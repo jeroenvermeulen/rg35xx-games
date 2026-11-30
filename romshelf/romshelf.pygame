@@ -1946,6 +1946,40 @@ def libretro_boxart_urls(system, archive_name):
             for repo in LIBRETRO_REPOS.get(system, []) for n in names]
 
 
+# Box shape (width / height) per console, measured on libretro-thumbnails art,
+# for store covers libretro has no match for. romspedia.com stretches every
+# cover to 500x710; on these consoles that is the wrong shape.
+BOX_SHAPES = {"snes": 1.43, "n64": 1.43, "psx": 1.0, "dreamcast": 1.0, "gba": 1.0,
+              "psp": 0.58}
+STRETCHED_SHAPE = 500 / 710
+BOX_LONG_SIDE = 512                    # libretro's size; plenty for a 640x480 screen
+
+
+def reshape_cover(data, system):
+    """A cover stretched to romspedia's 500x710, put back in the console's box
+    shape (PNG bytes). Any other cover comes back unchanged. Uses pygame, so
+    call it on the main thread."""
+    shape = BOX_SHAPES.get(system)
+    if not shape or not image_ext(data):
+        return data
+    try:
+        surf = pygame.image.load(io.BytesIO(data))
+        w, h = surf.get_size()
+        if not h or abs(w / h - STRETCHED_SHAPE) > 0.02 or abs(shape - STRETCHED_SHAPE) < 0.05:
+            return data
+        size = ((BOX_LONG_SIDE, round(BOX_LONG_SIDE / shape)) if shape >= 1
+                else (round(BOX_LONG_SIDE * shape), BOX_LONG_SIDE))
+        try:
+            surf = pygame.transform.smoothscale(surf, size)
+        except (pygame.error, ValueError):
+            surf = pygame.transform.scale(surf, size)
+        buf = io.BytesIO()
+        pygame.image.save(surf, buf, "cover.png")
+        return buf.getvalue()
+    except Exception:                    # a cover is optional; keep what we have
+        return data
+
+
 def libretro_link(url, data):
     """Where a symlinked box art points, or None.
 
@@ -2943,6 +2977,10 @@ class App:
                 gen, kind, *payload = self.events.get_nowait()
             except queue.Empty:
                 return
+            if kind == "reshape":                 # an install worker waits for this
+                data, system, reply = payload
+                reply.put(reshape_cover(data, system))
+                continue
             if gen != self.gen:
                 continue
             if kind == "results":
@@ -3216,10 +3254,24 @@ class App:
         if not url:
             return b""
         try:
-            return self.http.get_bytes(url, timeout=25)
+            data = self.http.get_bytes(url, timeout=25)
         except Exception as e:
             self.log(f"box art {url}: {e}")
             return b""
+        return self._reshape_cover(data, system)
+
+    def _reshape_cover(self, data, system):
+        """reshape_cover() run by the game loop: pygame stays out of worker threads."""
+        if not data or system not in BOX_SHAPES:
+            return data
+        if threading.current_thread() is threading.main_thread():
+            return reshape_cover(data, system)
+        reply = queue.Queue()
+        self.events.put((None, "reshape", data, system, reply))
+        try:
+            return reply.get(timeout=10)
+        except queue.Empty:
+            return data
 
     def _register_existing(self, system, path, title, info):
         """Menu entry (and art) for a ROM that is already in the console folder."""

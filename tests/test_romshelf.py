@@ -1612,6 +1612,34 @@ class FakeDownloads:
         raise rs.HttpError("no network in tests")
 
 
+def png_bytes(w, h):
+    import io
+    buf = io.BytesIO()
+    pygame.image.save(pygame.Surface((w, h)), buf, "x.png")
+    return buf.getvalue()
+
+
+class ReshapeCoverTests(unittest.TestCase):
+    def size(self, data):
+        import io
+        return pygame.image.load(io.BytesIO(data)).get_size()
+
+    def test_stretched_covers_get_the_box_shape(self):
+        stretched = png_bytes(500, 710)
+        self.assertEqual(self.size(rs.reshape_cover(stretched, "snes")), (512, 358))
+        self.assertEqual(self.size(rs.reshape_cover(stretched, "psx")), (512, 512))
+        self.assertEqual(self.size(rs.reshape_cover(stretched, "psp")), (297, 512))
+
+    def test_other_covers_are_left_alone(self):
+        wide = png_bytes(256, 187)
+        self.assertIs(rs.reshape_cover(wide, "snes"), wide)          # not stretched
+        stretched = png_bytes(500, 710)
+        self.assertIs(rs.reshape_cover(stretched, "megadrive"), stretched)  # portrait box
+        self.assertEqual(rs.reshape_cover(b"\xff\xd8\xff broken", "snes"),
+                         b"\xff\xd8\xff broken")
+        self.assertEqual(rs.reshape_cover(b"", "snes"), b"")
+
+
 class InstallWorkerTests(unittest.TestCase):
     """The whole install, as the install screen runs it (in its thread)."""
 
@@ -1698,6 +1726,19 @@ class InstallWorkerTests(unittest.TestCase):
         self.assertEqual(job["state"], "done", job.get("error"))
         with open(os.path.join(self.tmp.name, "snes", job["result"]["image"]), "rb") as f:
             self.assertEqual(f.read(), b"\x89PNG europe")
+
+    def test_stretched_store_cover_is_put_back_in_shape(self):
+        class Covers(FakeDownloads):
+            def get_bytes(self, url, timeout=None):
+                if "libretro-thumbnails" in url:
+                    raise rs.HttpError("HTTP 404 from raw.githubusercontent.com")
+                return png_bytes(500, 710)
+
+        self.app.http = Covers()
+        job = self.run_install()
+        self.assertEqual(job["state"], "done", job.get("error"))
+        path = os.path.join(self.tmp.name, "snes", job["result"]["image"])
+        self.assertEqual(pygame.image.load(path).get_size(), (512, 358))
 
     def test_store_cover_when_libretro_has_none(self):
         class Covers(FakeDownloads):
