@@ -738,6 +738,36 @@ class TitleTests(unittest.TestCase):
         self.assertEqual(rs.safe_name("   "), "game")
         self.assertEqual(rs.safe_name("x" * 300), "x" * 120)
 
+    def test_libretro_boxart_urls(self):
+        base = ("https://raw.githubusercontent.com/libretro-thumbnails/"
+                "Nintendo_-_Super_Nintendo_Entertainment_System/master/Named_Boxarts/")
+        self.assertEqual(rs.libretro_boxart_urls("snes", "Super Mario Kart (USA).zip"),
+                         [base + "Super%20Mario%20Kart%20%28USA%29.png"])
+        self.assertEqual(rs.libretro_boxart_urls("snes", "Tom & Jerry (USA).zip"),
+                         [base + "Tom%20_%20Jerry%20%28USA%29.png"])
+        psx = rs.libretro_boxart_urls("psx", "Final Fantasy VII (USA) (Disc 1).chd")
+        self.assertEqual(len(psx), 2)
+        self.assertTrue(psx[0].endswith("/Final%20Fantasy%20VII%20%28USA%29%20%28Disc%201%29.png"))
+        self.assertTrue(psx[1].endswith("/Final%20Fantasy%20VII%20%28USA%29.png"))
+        self.assertEqual(rs.libretro_boxart_urls("gbc", "Tetris DX (World).zip")[1].split("/")[4],
+                         "Nintendo_-_Game_Boy")       # second choice repo
+        self.assertEqual(rs.libretro_boxart_urls("mame", "005.zip"), [])
+        self.assertEqual(rs.libretro_boxart_urls("snes", ""), [])
+
+    def test_libretro_repos_match_fetch_images(self):
+        """Same repositories as tools/fetch_images.py, minus the arcade sets."""
+        import ast
+        tree = ast.parse((Path(__file__).parent.parent / "tools" / "fetch_images.py").read_text())
+        found = {}
+        for node in tree.body:
+            if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", "") in (
+                    "SYSTEMS", "ARCADE"):
+                found[node.targets[0].id] = ast.literal_eval(node.value)
+        tool = {k: v for k, v in found["SYSTEMS"].items()
+                if k not in found["ARCADE"] and k not in ("cavestory", "quake", "tic80",
+                                                          "xrick", "gameandwatch")}
+        self.assertEqual(rs.LIBRETRO_REPOS, tool)
+
     def test_image_ext(self):
         self.assertEqual(rs.image_ext(b"\xff\xd8\xff\xe0rest"), ".jpg")
         self.assertEqual(rs.image_ext(b"\x89PNG\r\n"), ".png")
@@ -1622,6 +1652,38 @@ class InstallWorkerTests(unittest.TestCase):
         job = self.run_install()
         self.assertEqual(job["state"], "error")
         self.assertIn("not in the SNES set", job["error"])
+
+    def test_libretro_box_art_beats_the_store_cover(self):
+        class Covers(FakeDownloads):
+            def __init__(self):
+                super().__init__()
+                self.asked = []
+
+            def get_bytes(self, url, timeout=None):
+                self.asked.append(url)
+                if "libretro-thumbnails" in url:
+                    return b"\x89PNG libretro"
+                return b"\xff\xd8\xff store"
+
+        self.app.http = Covers()
+        job = self.run_install()
+        self.assertEqual(job["state"], "done", job.get("error"))
+        self.assertEqual(job["result"]["image"], "images/Super Mario World (USA)-image.png")
+        with open(os.path.join(self.tmp.name, "snes", job["result"]["image"]), "rb") as f:
+            self.assertEqual(f.read(), b"\x89PNG libretro")
+        self.assertEqual(len(self.app.http.asked), 1)      # the store was not needed
+
+    def test_store_cover_when_libretro_has_none(self):
+        class Covers(FakeDownloads):
+            def get_bytes(self, url, timeout=None):
+                if "libretro-thumbnails" in url:
+                    raise rs.HttpError("HTTP 404 from raw.githubusercontent.com")
+                return b"\xff\xd8\xff store"
+
+        self.app.http = Covers()
+        job = self.run_install()
+        self.assertEqual(job["state"], "done", job.get("error"))
+        self.assertEqual(job["result"]["image"], "images/Super Mario World (USA)-image.jpg")
 
     def test_every_install_has_its_own_cancel_flag(self):
         self.app.http = FakeDownloads()

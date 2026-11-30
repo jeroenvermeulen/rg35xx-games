@@ -22,7 +22,8 @@ so a system appears exactly when Knulli has an emulator for it.
 Installing a game:
   * the matching no-intro zip/7z is downloaded to a temp folder,
   * the ROM is extracted into /userdata/roms/<system>/,
-  * the box art goes to /userdata/roms/<system>/images/,
+  * the box art goes to /userdata/roms/<system>/images/ (libretro-thumbnails
+    art when it has the file, else the store's cover),
   * an entry is added to that system's gamelist.xml (backed up first),
   * EmulationStation is asked to reload its menu when you exit ROM Shelf
     (Y on the home or done screen does that immediately).
@@ -1878,6 +1879,73 @@ def image_ext(data):
     return None
 
 
+# ------------------------------------------------------------ libretro box art
+# A store's cover is not always the box's real shape: romspedia.com stretches
+# every cover to 500x710, so a landscape SNES or N64 box comes out squashed.
+# libretro-thumbnails names its box art after the No-Intro / Redump file, and
+# that is the archive.org file ROM Shelf just downloaded, so one exact lookup
+# finds it. Same repositories as tools/fetch_images.py (arcade sets left out:
+# their ROMs are named by MAME short name, which the box art is not).
+LIBRETRO_BOXART = ("https://raw.githubusercontent.com/libretro-thumbnails/"
+                   "{repo}/master/Named_Boxarts/{name}.png")
+LIBRETRO_REPOS = {
+    "atari2600": ["Atari_-_2600"],
+    "atari5200": ["Atari_-_5200"],
+    "atari7800": ["Atari_-_7800"],
+    "c64": ["Commodore_-_64"],
+    "colecovision": ["Coleco_-_ColecoVision"],
+    "dreamcast": ["Sega_-_Dreamcast"],
+    "gamegear": ["Sega_-_Game_Gear"],
+    "gb": ["Nintendo_-_Game_Boy"],
+    "gba": ["Nintendo_-_Game_Boy_Advance"],
+    "gbc": ["Nintendo_-_Game_Boy_Color", "Nintendo_-_Game_Boy"],
+    "lynx": ["Atari_-_Lynx"],
+    "mastersystem": ["Sega_-_Master_System_-_Mark_III"],
+    "megadrive": ["Sega_-_Mega_Drive_-_Genesis"],
+    "msx1": ["Microsoft_-_MSX", "Microsoft_-_MSX2"],
+    "msx2": ["Microsoft_-_MSX2", "Microsoft_-_MSX"],
+    "n64": ["Nintendo_-_Nintendo_64"],
+    "nds": ["Nintendo_-_Nintendo_DS"],
+    "nes": ["Nintendo_-_Nintendo_Entertainment_System"],
+    "ngp": ["SNK_-_Neo_Geo_Pocket"],
+    "ngpc": ["SNK_-_Neo_Geo_Pocket_Color"],
+    "pcengine": ["NEC_-_PC_Engine_-_TurboGrafx_16", "NEC_-_PC_Engine_SuperGrafx"],
+    "pcenginecd": ["NEC_-_PC_Engine_CD_-_TurboGrafx-CD"],
+    "psp": ["Sony_-_PlayStation_Portable"],
+    "psx": ["Sony_-_PlayStation"],
+    "saturn": ["Sega_-_Saturn"],
+    "sega32x": ["Sega_-_32X"],
+    "segacd": ["Sega_-_Mega-CD_-_Sega_CD"],
+    "sg1000": ["Sega_-_SG-1000"],
+    "snes": ["Nintendo_-_Super_Nintendo_Entertainment_System"],
+    "virtualboy": ["Nintendo_-_Virtual_Boy"],
+    "wswan": ["Bandai_-_WonderSwan", "Bandai_-_WonderSwan_Color"],
+    "wswanc": ["Bandai_-_WonderSwan_Color", "Bandai_-_WonderSwan"],
+}
+
+
+def libretro_safe(name):
+    """libretro writes & * / : ` < > ? \\ | " in file names as _."""
+    return "".join("_" if c in '&*/:`<>?\\|"' else c for c in name)
+
+
+def libretro_boxart_urls(system, archive_name):
+    """Box art URLs to try for a downloaded file, best first.
+
+    'Super Mario Kart (USA).zip' -> .../Named_Boxarts/Super%20Mario%20Kart%20(USA).png.
+    A disc of a multi-disc game is also tried without its (Disc N) tag.
+    """
+    stem = strip_ext(os.path.basename(archive_name or "")).strip()
+    if not stem:
+        return []
+    names = [stem]
+    whole = re.sub(r"\s*\((?:Disc|CD|Disk)\s*\d+[^)]*\)", "", stem, flags=re.I).strip()
+    if whole and whole != stem:
+        names.append(whole)
+    return [LIBRETRO_BOXART.format(repo=repo, name=urllib.parse.quote(libretro_safe(n)))
+            for repo in LIBRETRO_REPOS.get(system, []) for n in names]
+
+
 def archive_kind(path):
     try:
         with open(path, "rb") as f:
@@ -3034,7 +3102,7 @@ class App:
                 summary = self._register_existing(system, existing, title, info)
             else:
                 fetched = self._download(system, match, report, cancel, archives)
-                cover = self._fetch_cover(info, report)
+                cover = self._fetch_cover(info, report, system, match["name"])
 
                 def on_step(stage, frac, text):
                     report(stage, 0.82 + 0.16 * (frac or 0), text)
@@ -3105,13 +3173,27 @@ class App:
             fetched.append((path, disc["name"]))
         return fetched
 
-    def _fetch_cover(self, info, report=None):
-        """The box art's bytes, or b"" (the art is optional)."""
+    def _fetch_cover(self, info, report=None, system=None, archive_name=None):
+        """The box art's bytes, or b"" (the art is optional).
+
+        libretro-thumbnails comes first: its art keeps the box's own shape,
+        where a store's cover may be stretched (see LIBRETRO_BOXART). The
+        store's cover is the fallback.
+        """
+        urls = libretro_boxart_urls(system, archive_name)
+        if report and (urls or info.get("image")):
+            report("Box art", 0.8, "Downloading the cover")
+        for url in urls:
+            try:
+                data = self.http.get_bytes(url, timeout=15)
+            except Exception as e:
+                self.log(f"box art {url}: {e}")
+                continue
+            if image_ext(data):
+                return data
         url = info.get("image")
         if not url:
             return b""
-        if report:
-            report("Box art", 0.8, "Downloading the cover")
         try:
             return self.http.get_bytes(url, timeout=25)
         except Exception as e:
@@ -3122,7 +3204,9 @@ class App:
         """Menu entry (and art) for a ROM that is already in the console folder."""
         folder = os.path.join(self.roms, system)
         rel = os.path.relpath(path, folder)
-        image_rel, added = menu_entry(folder, system, rel, title, self._fetch_cover(info),
+        image_rel, added = menu_entry(folder, system, rel, title,
+                                      self._fetch_cover(info, None, system,
+                                                        os.path.basename(path)),
                                       info.get("desc", ""), info.get("rating"))
         return {"relpath": rel.replace(os.sep, "/"), "size": os.path.getsize(path),
                 "image": image_rel, "gamelist": added, "already": True, "folder": folder}
