@@ -3688,9 +3688,11 @@ class App:
         shade.fill((3, 4, 10, 170))
         s.blit(shade, (0, 0))
         items = self.menu_items()
-        pitch = 48
+        room = H - FOOT_H - TOP_H - 16     # space between top bar and footer
+        pitch = max(36, min(48, (room - 40) // len(items)))
         height = 40 + len(items) * pitch
-        rect = pygame.Rect(110, max(TOP_H + 8, (H - FOOT_H - height) // 2), W - 220, height)
+        top = TOP_H + 8 + max(0, (room - height) // 2)
+        rect = pygame.Rect(110, top, W - 220, height)
         pygame.draw.rect(s, C_PANEL, rect, border_radius=14)
         pygame.draw.rect(s, C_LINE, rect, 1, border_radius=14)
         self.text("MENU", 12, C_DIM, (rect.x + 20, rect.y + 14), bold=True)
@@ -3699,9 +3701,9 @@ class App:
             if n == self.menu_sel:
                 pygame.draw.rect(s, C_SEL, r, border_radius=10)
                 pygame.draw.rect(s, C_ACCENT, r, 2, border_radius=10)
-            self.text(label, 15, C_TEXT, (r.x + 14, r.y + 6), bold=True)
+            self.text(label, 15, C_TEXT, (r.x + 14, r.y + 4), bold=True)
             if sub:
-                self.text(sub, 12, C_DIM, (r.x + 14, r.y + 26))
+                self.text(sub, 12, C_DIM, (r.x + 14, r.y + pitch // 2 + 1))
         self.footer([("A", "choose"), ("B", "back")])
 
     # ---------------------------------------------------------- setup
