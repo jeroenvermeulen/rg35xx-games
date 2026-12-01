@@ -341,6 +341,16 @@ class Input:
 # Music: "Midnight Drive" by congusbongus, CC0 (public domain)
 # https://opengameart.org/content/midnight-drive
 MUSIC_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "midnight_drive.ogg")
+# One track per level for levels 1-8, then the list starts over. All CC0 from opengameart.org:
+# 2 "Space City" by mintodog, 3 "Slampe" by fupi, 4 "Cyber Runner" by ansimuz,
+# 5 "Lost in the Snow Wave" by hatmix, 6 "Ganymede" by congusbongus,
+# 7 "All the Fight Left" by holizna, 8 "Boss Fight 2" by ansimuz
+_MUSIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "music")
+MUSIC_FILES = [MUSIC_FILE] + [os.path.join(_MUSIC_DIR, f) for f in (
+    "2_space_city.ogg", "3_slampe.ogg", "4_cyber_runner.ogg", "5_lost_in_the_snow_wave.ogg",
+    "6_ganymede.ogg", "7_all_the_fight_left.ogg", "8_boss_fight_2.ogg")]
+# Title screen: "80s Mysterywave" by desertdev, CC0, opengameart.org/content/80s-mysterywave-music
+TITLE_MUSIC = os.path.join(_MUSIC_DIR, "0_title_80s_mysterywave.ogg")
 
 def _tone(rate, f0, f1, n, wave, vol, decay):
     """One note as a list of floats: frequency sweeps f0 -> f1, fades out."""
@@ -409,6 +419,9 @@ class Sounds:
     def __init__(self, enabled=True):
         self.sounds = {}
         self.music = None
+        self.stream = False
+        self.track = 0
+        self.music_on = False
         if not enabled:
             return
         try:
@@ -440,8 +453,11 @@ class Sounds:
             self._add(f"brick{i}", [(f, f * 0.98, 0.08, sq)], 0.18)
         # background music: stream midnight_drive.ogg (see MUSIC_FILE) if present
         self.stream = False
+        self.track = 0
+        self.music_on = False
         try:
             pygame.mixer.music.load(MUSIC_FILE)
+            self.track = MUSIC_FILE
             pygame.mixer.music.set_volume(0.5)
             self.stream = self.music = True
             return
@@ -460,6 +476,7 @@ class Sounds:
         if not self.music:
             return
         if self.stream:
+            self.music_on = on
             if on and not pygame.mixer.music.get_busy():
                 pygame.mixer.music.play(-1)
             elif not on:
@@ -469,6 +486,22 @@ class Sounds:
             self.music_ch.play(self.music, loops=-1)
         elif not on:
             self.music_ch.stop()
+
+    def level_track(self, level):
+        """Switch to the track for this level (1-8, then repeats; 0 = title screen).
+        A missing file is skipped and the current track keeps playing."""
+        if not self.stream:
+            return
+        path = TITLE_MUSIC if level == 0 else MUSIC_FILES[(level - 1) % len(MUSIC_FILES)]
+        if path == self.track:
+            return
+        try:
+            pygame.mixer.music.load(path)
+        except (pygame.error, OSError):
+            return
+        self.track = path
+        if self.music_on:
+            pygame.mixer.music.play(-1)
 
     def _add(self, name, parts, vol):
         rate = self.rate
@@ -556,7 +589,6 @@ class Game:
         self.title_layer = self.make_title_layer()
         self.save = load_save()
         self.hiscore = self.save["hiscore"]
-        self.snd.set_music(self.save["music"])
         self.running = True
         self.t = 0.0
         self.shake = 0.0
@@ -567,6 +599,8 @@ class Game:
         self.floaters = []
         self.new_game()
         self.state = "title"
+        self.snd.level_track(0)
+        self.snd.set_music(self.save["music"])
 
     # ---------------------------------------------------------- resources
     def font(self, size):
@@ -682,6 +716,7 @@ class Game:
     def load_level(self, n):
         self.level = n
         self.level_name, rows = level_data(n)
+        self.snd.level_track(n)
         self.rows = len(rows)
         self.grid = [[None] * COLS for _ in range(self.rows)]
         self.breakable = 0
@@ -747,6 +782,8 @@ class Game:
         self.state = s
         self.state_t = 0.0
         self.menu_idx = 0
+        if s == "title":
+            self.snd.level_track(0)
 
     def run_menu(self, items):
         inp = self.input
@@ -858,6 +895,7 @@ class Game:
         for b in self.balls:
             if b.stuck:
                 b.stuck_t += dt
+                b.trail.clear()  # no frozen trail while held on the paddle
                 # caught balls auto-release after 3 s; the serve ball waits for the player
                 if b.caught and (b.stuck_t > 3.0 or "catch" not in self.effects):
                     self.launch(b)
@@ -958,7 +996,6 @@ class Game:
                 b.stuck = b.caught = True
                 b.stuck_off = b.x - self.px
                 b.stuck_t = 0.0
-                b.trail.clear()  # don't leave a frozen trail behind the held ball
             return True
         # side hit: deflect once and push the ball clear of the paddle
         side = math.copysign(1.0, b.x - self.px)
