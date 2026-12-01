@@ -49,7 +49,10 @@ A neon brick-breaker written in Python with pygame. It installs as a game of Knu
 - Combos raise a score multiplier (x2 to x5)
 - Power-ups: **W**ide, **M**ulti-ball, **L**aser, **C**atch, **S**low, **+** extra life
 - Extra life every 10,000 points; the high score is saved on the device
-- Background music: "Midnight Drive" by congusbongus ([OpenGameArt](https://opengameart.org/content/midnight-drive), CC0), switched on or off from the title and pause menus (the setting is saved). Without `midnight_drive.ogg` a synthesized tune plays instead
+- Background music, switched on or off from the title and pause menus (the setting is saved). Each level has its own track; after level 8 they start over. All are CC0 from OpenGameArt:
+  - Title screen: "80s Mysterywave" by desertdev
+  - Levels 1-8: "Midnight Drive" by congusbongus ([OpenGameArt](https://opengameart.org/content/midnight-drive)), "Space City" by mintodog, "Slampe" by fupi, "Cyber Runner" by ansimuz, "Lost in the Snow Wave" by hatmix, "Ganymede" by congusbongus, "All the Fight Left" by holizna, "Boss Fight 2" by ansimuz
+  - A missing track is skipped and the current one keeps playing. Without `midnight_drive.ogg` a synthesized tune plays instead
 - All sound effects are generated at startup
 
 | Action | Handheld | Keyboard |
@@ -69,7 +72,7 @@ With SSH enabled on the device (Knulli: Network Settings):
 KNULLI_HOST=root@192.168.0.192 ./deploy.sh   # or use a specific host
 ```
 
-The script copies the game and its music to `/userdata/roms/pygame/neonbricks/`. It then renders a cover image, adds the game to the Pygame `gamelist.xml` (backing it up to `gamelist.xml.before-neonbricks` first) and asks EmulationStation to reload its game list. Look for the game under **Pygame**.
+The script copies the game and its music (`midnight_drive.ogg` and the `music` folder) to `/userdata/roms/pygame/neonbricks/`. It then renders a cover image, adds the game to the Pygame `gamelist.xml` (backing it up to `gamelist.xml.before-neonbricks` first) and asks EmulationStation to reload its game list. Look for the game under **Pygame**.
 
 Knulli's Pygame system also turns controller buttons into key presses (Select becomes Space, Start becomes Enter, and so on). While a controller is connected the game ignores the keyboard, except for Alt+F4, Knulli's exit hotkey, so presses don't count twice.
 

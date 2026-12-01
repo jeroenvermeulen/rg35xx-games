@@ -77,6 +77,7 @@ import array
 import difflib
 import hashlib
 import html as htmllib
+import http.client
 import io
 import json
 import math
@@ -84,6 +85,7 @@ import os
 import queue
 import re
 import shutil
+import socket
 import ssl
 import subprocess
 import sys
@@ -1604,6 +1606,13 @@ class Cancelled(HttpError):
 # Answers that won't change on a retry.
 HTTP_FINAL = (400, 401, 403, 404, 410)
 
+# archive.org limits each connection (1.3-3.4 MB/s on the handheld's Wi-Fi in
+# a test); four at once reached 4-6 MB/s, eight barely more. Smaller files
+# take one stream: the extra request would cost more than it saves.
+PARALLEL_STREAMS = 4
+PARALLEL_MIN = 8 << 20
+PIECE = 4 << 20                        # bytes per range request
+
 
 class Http:
     """Tiny urllib wrapper: retries, identity encoding, insecure-CA fallback.
@@ -1619,6 +1628,18 @@ class Http:
         self.timeout = timeout
         self.insecure = False
         self._ctx = ssl.create_default_context()
+
+    def online(self, timeout=3):
+        """Quick check for a working connection (any probe that connects)."""
+        if self.offline:
+            return False
+        for host, port in (("1.1.1.1", 53), ("8.8.8.8", 53), ("archive.org", 443)):
+            try:
+                socket.create_connection((host, port), timeout).close()
+                return True
+            except OSError:
+                pass
+        return False
 
     def _go_insecure(self, error):
         """Switch to an unverified context once, if `error` is a certificate problem."""
@@ -1670,66 +1691,248 @@ class Http:
         except ValueError as e:
             raise HttpError(f"bad JSON from {urllib.parse.urlsplit(url).netloc}: {e}")
 
-    def download(self, url, dest, progress=None, cancel=None):
-        """Stream to `dest` (via .part). Returns (bytes, total).
+    def download(self, url, dest, progress=None, cancel=None, size=0):
+        """Download to `dest` (via .part). Returns (bytes, total).
 
         A dropped connection resumes where it stopped (HTTP Range), so a
         1 GB disc image that fails at 90% does not start over. Five tries in a
         row that make no progress give up. Setting `cancel` raises Cancelled.
+
+        archive.org limits how fast one connection goes, so a file of at least
+        PARALLEL_MIN (`size`, from the file list) comes in over
+        PARALLEL_STREAMS connections at once: about twice as fast on the
+        handheld. A server without byte ranges gets the single stream.
         """
         if self.offline:
             raise HttpError("offline mode")
         part = dest + ".part"
         _remove(part)                          # never trust an old leftover
-        done = total = failures = 0
-        last = 0.0
         try:
-            while True:
-                start = done
-                try:
-                    headers = {"Range": f"bytes={done}-"} if done else {}
-                    with self._open(url, 60, headers) as r:
-                        if done and getattr(r, "status", 200) != 206:
-                            done = 0           # the server ignored the range
-                        if not done:
-                            total = int(r.headers.get("Content-Length") or 0)
-                        with open(part, "ab" if done else "wb") as f:
-                            while True:
-                                if cancel is not None and cancel.is_set():
-                                    raise Cancelled("cancelled")
-                                chunk = r.read(65536)
-                                if not chunk:
-                                    break
-                                f.write(chunk)
-                                done += len(chunk)
-                                if progress and time.time() - last >= 0.1:
-                                    last = time.time()
-                                    progress(done, total)
-                    if total and done < total:
-                        raise HttpError("download ended early")
-                    if progress:
-                        progress(done, total or done)
-                    os.replace(part, dest)
-                    return done, total or done
-                except Cancelled:
-                    raise
-                except (urllib.error.URLError, OSError, HttpError) as e:
-                    if isinstance(e, urllib.error.HTTPError):
-                        if e.code == 416:      # range past the end: start over
-                            done = 0
-                        elif e.code in HTTP_FINAL:
-                            raise self._final(url, e)
-                    if self._go_insecure(e):
-                        continue
-                    if done > start:           # it was moving: only count stalls
-                        failures = 0
-                    failures += 1
-                    if failures >= 5:
-                        raise HttpError(str(getattr(e, "reason", e)))
-                time.sleep(min(5.0, float(failures)))
+            got = None
+            if size >= PARALLEL_MIN:
+                ranged = self._probe(url, cancel)
+                if ranged:
+                    got = self._parallel(*ranged, part, progress, cancel)
+            if got is None:
+                got = self._stream(url, part, progress, cancel)
+            os.replace(part, dest)
+            return got
         except BaseException:
             _remove(part)
             raise
+
+    def _stream(self, url, part, progress, cancel):
+        """The whole file over one connection, resuming after a drop."""
+        done = total = failures = 0
+        last = 0.0
+        while True:
+            start = done
+            try:
+                headers = {"Range": f"bytes={done}-"} if done else {}
+                with self._open(url, 60, headers) as r:
+                    if done and getattr(r, "status", 200) != 206:
+                        done = 0               # the server ignored the range
+                    if not done:
+                        total = int(r.headers.get("Content-Length") or 0)
+                    with open(part, "ab" if done else "wb") as f:
+                        while True:
+                            if cancel is not None and cancel.is_set():
+                                raise Cancelled("cancelled")
+                            chunk = r.read(65536)
+                            if not chunk:
+                                break
+                            f.write(chunk)
+                            done += len(chunk)
+                            if progress and time.time() - last >= 0.1:
+                                last = time.time()
+                                progress(done, total)
+                if total and done < total:
+                    raise HttpError("download ended early")
+                if progress:
+                    progress(done, total or done)
+                return done, total or done
+            except Cancelled:
+                raise
+            except (urllib.error.URLError, OSError, HttpError) as e:
+                if isinstance(e, urllib.error.HTTPError):
+                    if e.code == 416:          # range past the end: start over
+                        done = 0
+                    elif e.code in HTTP_FINAL:
+                        raise self._final(url, e)
+                if self._go_insecure(e):
+                    continue
+                if done > start:               # it was moving: only count stalls
+                    failures = 0
+                failures += 1
+                if failures >= 5:
+                    raise HttpError(str(getattr(e, "reason", e)))
+            time.sleep(min(5.0, float(failures)))
+
+    def _probe(self, url, cancel=None):
+        """(url after redirects, size) if the server sends byte ranges, else None.
+
+        Anything odd returns None, and the single stream then deals with it
+        (and reports it). A file that is gone raises right away.
+        """
+        for _ in range(2):
+            if cancel is not None and cancel.is_set():
+                raise Cancelled("cancelled")
+            try:
+                with self._open(url, 30, {"Range": "bytes=0-0"}) as r:
+                    m = re.fullmatch(r"bytes 0-0/(\d+)",
+                                     (r.headers.get("Content-Range") or "").strip())
+                    if getattr(r, "status", 200) != 206 or not m:
+                        return None
+                    return r.geturl(), int(m.group(1))
+            except urllib.error.HTTPError as e:
+                if e.code in HTTP_FINAL:
+                    raise self._final(url, e)
+                return None
+            except (urllib.error.URLError, OSError, ValueError) as e:
+                if not self._go_insecure(e):   # old CA store: try once more
+                    return None
+        return None
+
+    def _parallel(self, url, total, part, progress, cancel):
+        """`total` bytes of `url` over PARALLEL_STREAMS kept-alive connections.
+
+        Each connection fetches the next PIECE-sized range; this thread writes
+        the pieces to `part` in order. The file grows front to back, as with
+        one stream, so the SD card's exFAT never has to fill a gap with zeros,
+        and at most `window` pieces wait in memory.
+        """
+        pieces = [(a, min(a + PIECE, total)) for a in range(0, total, PIECE)]
+        streams = max(1, min(PARALLEL_STREAMS, len(pieces)))
+        window = streams * 2
+        cond = threading.Condition()
+        ready = {}                             # piece index -> its bytes
+        state = {"next": 0, "written": 0, "error": None, "received": 0}
+        stop = threading.Event()
+        live = [0] * streams                   # bytes of each worker's current piece
+        parts = urllib.parse.urlsplit(url)
+        path = parts.path + ("?" + parts.query if parts.query else "")
+
+        def connect():
+            if parts.scheme == "https":
+                return http.client.HTTPSConnection(parts.netloc, timeout=60,
+                                                   context=self._ctx)
+            return http.client.HTTPConnection(parts.netloc, timeout=60)
+
+        def fetch(n, conn, a, b):
+            """Piece [a, b) as a bytearray, resuming inside it after a drop."""
+            buf = bytearray()
+            failures = 0
+            while True:
+                if stop.is_set():
+                    raise Cancelled("stopped")
+                start = len(buf)
+                try:
+                    if conn[0] is None:
+                        conn[0] = connect()
+                    conn[0].request("GET", path, headers={
+                        "User-Agent": UA, "Accept-Encoding": "identity", "Accept": "*/*",
+                        "Range": f"bytes={a + len(buf)}-{b - 1}"})
+                    r = conn[0].getresponse()
+                    if r.status != 206:
+                        r.read()
+                        if r.status in HTTP_FINAL:
+                            raise HttpError(f"HTTP {r.status} from {parts.netloc}", r.status)
+                        raise HttpError(f"HTTP {r.status} from {parts.netloc}")
+                    while len(buf) < b - a:
+                        if stop.is_set():
+                            raise Cancelled("stopped")
+                        chunk = r.read(min(65536, b - a - len(buf)))
+                        if not chunk:
+                            raise HttpError("download ended early")
+                        buf += chunk
+                        live[n] = len(buf)
+                    if r.read(1):              # more than asked: not our range
+                        raise HttpError(f"bad range from {parts.netloc}")
+                    return buf
+                except Cancelled:
+                    raise
+                except (OSError, http.client.HTTPException, HttpError) as e:
+                    if conn[0] is not None:
+                        conn[0].close()
+                        conn[0] = None
+                    if isinstance(e, HttpError) and len(e.args) > 1:
+                        raise                  # the file is gone or forbidden
+                    if len(buf) > start:       # it was moving: only count stalls
+                        failures = 0
+                    failures += 1
+                    if failures >= 5:
+                        raise HttpError(str(e))
+                if stop.wait(min(5.0, float(failures))):
+                    raise Cancelled("stopped")
+
+        def worker(n):
+            conn = [None]
+            try:
+                while True:
+                    with cond:
+                        while (not stop.is_set() and state["next"] < len(pieces)
+                               and state["next"] >= state["written"] + window):
+                            cond.wait(0.2)
+                        if stop.is_set() or state["next"] >= len(pieces):
+                            return
+                        i = state["next"]
+                        state["next"] += 1
+                    live[n] = 0
+                    data = fetch(n, conn, *pieces[i])
+                    with cond:
+                        ready[i] = data
+                        state["received"] += len(data)
+                        live[n] = 0
+                        cond.notify_all()
+            except BaseException as e:
+                with cond:
+                    if state["error"] is None and not stop.is_set():
+                        state["error"] = e
+                    stop.set()
+                    cond.notify_all()
+            finally:
+                if conn[0] is not None:
+                    conn[0].close()
+
+        threads = [threading.Thread(target=worker, args=(n,), daemon=True)
+                   for n in range(streams)]
+        for t in threads:
+            t.start()
+        last = 0.0
+
+        def report():                          # call with `cond` held
+            nonlocal last
+            if progress and time.time() - last >= 0.1:
+                last = time.time()
+                progress(min(total, state["received"] + sum(live)), total)
+
+        try:
+            with open(part, "wb") as f:
+                for i in range(len(pieces)):
+                    with cond:
+                        while True:
+                            if cancel is not None and cancel.is_set():
+                                raise Cancelled("cancelled")
+                            if state["error"] is not None:
+                                e = state["error"]
+                                raise HttpError(str(e.args[0])) if isinstance(e, HttpError) else e
+                            if i in ready:
+                                break
+                            cond.wait(0.1)
+                            report()
+                        data = ready.pop(i)
+                    f.write(data)
+                    with cond:
+                        state["written"] = i + 1
+                        cond.notify_all()
+                        report()
+        finally:
+            with cond:
+                stop.set()
+                cond.notify_all()
+        if progress:
+            progress(total, total)
+        return total, total
 
 
 def _remove(path):
@@ -3796,6 +3999,7 @@ class App:
         self.keep_saves = False
         self.hold_since = 0.0              # when A went down on the remove screen
         self.removing = False
+        self.results_offline = False       # last results load found no network
         self.results_note = ""             # e.g. "searched 52 of 84 consoles"
         self.update_prefetch()
 
@@ -4102,6 +4306,14 @@ class App:
                 self.plan_loading = False
             elif kind == "removed":
                 self.finish_remove(*payload)
+            elif kind == "offline":
+                self.results_loading = False
+                self.detail_loading = False
+                self.library_loading = False
+                self.plan_loading = False
+                self.removing = False
+                self.results_offline = True
+                self.say("You're offline - connect to Wi-Fi")
             elif kind == "error":
                 self.results_loading = False
                 self.detail_loading = False
@@ -4153,7 +4365,10 @@ class App:
                 self.events.put((gen, *work()))
             except Exception as e:
                 self.log(f"{what}: {e}")
-                self.events.put((gen, "error", error))
+                if self.http.online():
+                    self.events.put((gen, "error", error))
+                else:
+                    self.events.put((gen, "offline"))
         threading.Thread(target=run, daemon=True).start()
         return gen
 
@@ -4165,6 +4380,7 @@ class App:
         self.results_source = source
         self.results_title = title
         self.results_note = ""
+        self.results_offline = False
         self.results_page = page
         self.results_pages = max(1, page)
         self.results_loading = True
@@ -4179,6 +4395,8 @@ class App:
 
         def work():
             hits = [c for c in catalog.search(q) if self.supports(c.get("system"))]
+            if not hits and not self.http.online():
+                return ("offline",)
             done, total = getattr(catalog, "searched", (0, 0))
             note = f"searched {done} of {total} consoles" if done < total else ""
             return "results", hits, note
@@ -4190,6 +4408,8 @@ class App:
 
         def work():
             cards, page_now, pages = catalog.console(slug, page)
+            if not cards and not self.http.online():
+                return ("offline",)
             return "page", page_now, pages, cards
         self.background(f"console {slug} page {page}",
                         "Could not load that console - check the Wi-Fi", work)
@@ -4407,7 +4627,7 @@ class App:
 
             report("Downloading", 0.05 + 0.72 * (before / total if total else 0),
                    label + (human_size(total) if total else "Starting"))
-            self.http.download(disc["url"], path, on_bytes, cancel)
+            self.http.download(disc["url"], path, on_bytes, cancel, size=disc["size"] or 0)
             if cancel.is_set():
                 raise Cancelled("cancelled")
             fetched.append((path, disc["name"]))
@@ -5169,6 +5389,13 @@ class App:
         if self.results_loading:
             self.spinner(W // 2, 230, f"Reading {self.catalog.label}...")
             self.footer([("B", "back")])
+            return
+        if not items and self.results_offline:
+            self.icon("cross", W // 2, 190, C_DIM2, 1.4)
+            self.text("You're offline", 20, C_TEXT2, (W // 2, 250), "center", bold=True)
+            self.text("No network connection. Turn on Wi-Fi and try again.", 14, C_DIM,
+                      (W // 2, 280), "center")
+            self.footer([("B", "back"), ("START", "search")])
             return
         if not items:
             self.icon("search", W // 2, 190, C_DIM2, 1.4)

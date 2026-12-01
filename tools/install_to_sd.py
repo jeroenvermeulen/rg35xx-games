@@ -69,7 +69,7 @@ def deploy_entry(script):
 # {cover} the cover.png on the card), menu entry
 APPS = {
     "neonbricks": dict(
-        files=["neonbricks.pygame", "midnight_drive.ogg"],
+        files=["neonbricks.pygame", "midnight_drive.ogg", "music"],
         cover=[["neonbricks.pygame", "--screenshot", "cover.png"]],
         entry=lambda: deploy_entry("deploy.sh")),
     "pockettracker": dict(

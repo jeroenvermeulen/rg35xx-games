@@ -26,6 +26,9 @@ echo "==> Copying game to $HOST:$DEST"
 if [[ -f "$SRC/midnight_drive.ogg" ]]; then     # the background music
   "${SCP[@]}" "$SRC/midnight_drive.ogg" "$HOST:$DEST/"
 fi
+if [[ -d "$SRC/music" ]]; then                  # a track per level and the title track
+  "${SCP[@]}" -r "$SRC/music" "$HOST:$DEST/"
+fi
 
 echo "==> Rendering cover image and registering with EmulationStation"
 "${SSH[@]}" "$HOST" bash -s <<'REMOTE'

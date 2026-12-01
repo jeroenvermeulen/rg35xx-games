@@ -1226,7 +1226,20 @@ class KeyboardTests(unittest.TestCase):
         self.assertEqual(app.draft, "Make neonbricks faster.")
         app.input.pressed = {"l1"}
         app.handle_compose()
+        self.assertEqual(app.draft, "")                 # back to the user's own text
+        app.handle_compose()
         self.assertEqual(app.draft, prompts[-1])
+
+    def test_quick_prompts_give_back_the_users_draft(self):
+        app = self.app()
+        app.state = "compose"
+        app.set_draft("Make the ball")
+        app.input.pressed = {"r1"}
+        app.handle_compose()
+        self.assertEqual(app.draft, app.quick_prompts()[0])
+        app.input.pressed = {"l1"}
+        app.handle_compose()
+        self.assertEqual(app.draft, "Make the ball")
 
     def test_old_words_files_still_load(self):
         path = self.d.cfg / "words.json"

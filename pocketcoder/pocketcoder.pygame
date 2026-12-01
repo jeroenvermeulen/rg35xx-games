@@ -2800,6 +2800,7 @@ class App:
         self.bar_shown = None              # (draft version, cursor, shift, caps), its slots
         self.blink_at = 0.0
         self.quick = -1                    # the quick prompt L1 / R1 last put in, if any
+        self.own_draft = ("", 0)           # the user's text from before L1 / R1, and cursor
         self.scroll = 0                   # rows up from the newest line
         self.menu_sel = 0
         self.menu_return = "chat"          # the screen the menu goes back to
@@ -3408,11 +3409,20 @@ class App:
             prompts = self.quick_prompts()
             if prompts:
                 step = 1 if i.hit("r1") else -1
+                # the user's own text is a stop in the cycle (quick == -1),
+                # so stepping back from an accidental press restores it
+                if self.quick >= len(prompts) or (
+                        self.quick >= 0 and self.draft != prompts[self.quick]):
+                    self.quick = -1                # a prompt edited: it's theirs now
                 if self.quick < 0:
-                    self.quick = 0 if step > 0 else len(prompts) - 1
+                    self.own_draft = (self.draft, self.cursor)
+                self.quick = (self.quick + 1 + step) % (len(prompts) + 1) - 1
+                if self.quick < 0:
+                    self.set_draft(self.own_draft[0])
+                    self.cursor = self.own_draft[1]
+                    self.edited()
                 else:
-                    self.quick = (self.quick + step) % len(prompts)
-                self.set_draft(prompts[self.quick])
+                    self.set_draft(prompts[self.quick])
                 self.snd.play("move")
         if i.hit("a"):
             out = kb.press()

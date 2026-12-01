@@ -1257,6 +1257,152 @@ class DownloadTests(unittest.TestCase):
         self.assertFalse(os.path.exists(dest))
 
 
+class ParallelDownloadTests(unittest.TestCase):
+    """Big files come in over several connections, in pieces, written in order."""
+
+    def setUp(self):
+        import http.server
+        import threading
+        self.saved = (rs.PIECE, rs.PARALLEL_MIN)
+        rs.PIECE = 64 * 1024
+        rs.PARALLEL_MIN = 1
+        self.data = os.urandom(1_000_003)               # 16 pieces, the last one short
+        self.ranges = True
+        self.drop_once = set()                          # piece starts to cut off once
+        self.missing = False
+        self.on_request = None                          # called with the request count
+        self.requests = []
+        self.connections = set()
+        self.lock = threading.Lock()
+        test = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"               # keep-alive, like archive.org
+
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                if self.path == "/redirect":
+                    self.send_response(302)
+                    self.send_header("Location", "/file.zip")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                rng = self.headers.get("Range")
+                with test.lock:
+                    test.requests.append((self.path, rng))
+                    test.connections.add(self.client_address)
+                    if test.on_request:
+                        test.on_request(len(test.requests))
+                if test.missing:
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                size = len(test.data)
+                if rng and test.ranges:
+                    a, _, b = rng.split("=")[1].partition("-")
+                    a, b = int(a), int(b) if b else size - 1
+                    body = test.data[a:b + 1]
+                    self.send_response(206)
+                    self.send_header("Content-Range", f"bytes {a}-{b}/{size}")
+                else:
+                    a, body = 0, test.data
+                    self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                with test.lock:
+                    drop = a in test.drop_once
+                    test.drop_once.discard(a)
+                if drop:                                # cut the line halfway
+                    self.wfile.write(body[:len(body) // 2])
+                    self.wfile.flush()
+                    self.close_connection = True
+                    self.connection.shutdown(2)
+                    return
+                self.wfile.write(body)
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        self.server.handle_error = lambda *args: None   # clients that hang up on cancel
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dest = os.path.join(self.tmp.name, "game.zip")
+
+    def tearDown(self):
+        rs.PIECE, rs.PARALLEL_MIN = self.saved
+        self.server.shutdown()
+        self.server.server_close()
+        self.tmp.cleanup()
+
+    def saved_data(self):
+        with open(self.dest, "rb") as f:
+            return f.read()
+
+    def test_pieces_over_four_connections(self):
+        seen = []
+        done, total = rs.Http().download(self.base + "/file.zip", self.dest,
+                                         lambda d, t: seen.append((d, t)), size=len(self.data))
+        self.assertEqual((done, total), (len(self.data), len(self.data)))
+        self.assertEqual(self.saved_data(), self.data)
+        self.assertEqual(self.requests[0], ("/file.zip", "bytes=0-0"))    # the probe
+        pieces = sorted(r for _p, r in self.requests[1:])
+        self.assertEqual(len(pieces), 16)
+        self.assertIn("bytes=983040-1000002", pieces)                     # the short last piece
+        self.assertLessEqual(len(self.connections), 1 + rs.PARALLEL_STREAMS)
+        self.assertGreater(len(self.connections), 2)                      # really in parallel
+        self.assertEqual(seen[-1], (len(self.data), len(self.data)))
+        self.assertEqual([d for d, _t in seen], sorted(d for d, _t in seen))
+        self.assertFalse(os.path.exists(self.dest + ".part"))
+
+    def test_a_dropped_piece_resumes_inside_the_piece(self):
+        self.drop_once = {65536 * 3}
+        rs.Http().download(self.base + "/file.zip", self.dest, size=len(self.data))
+        self.assertEqual(self.saved_data(), self.data)
+        retry = 65536 * 3 + 65536 // 2
+        self.assertIn(f"bytes={retry}-{65536 * 4 - 1}", [r for _p, r in self.requests])
+
+    def test_pieces_go_to_the_redirected_url(self):
+        rs.Http().download(self.base + "/redirect", self.dest, size=len(self.data))
+        self.assertEqual(self.saved_data(), self.data)
+        self.assertEqual({p for p, _r in self.requests}, {"/file.zip"})
+
+    def test_no_ranges_means_one_stream(self):
+        self.ranges = False
+        done, _total = rs.Http().download(self.base + "/file.zip", self.dest,
+                                          size=len(self.data))
+        self.assertEqual(done, len(self.data))
+        self.assertEqual(self.saved_data(), self.data)
+        self.assertEqual([r for _p, r in self.requests], ["bytes=0-0", None])
+
+    def test_small_files_skip_the_probe(self):
+        rs.PARALLEL_MIN = 8 << 20
+        rs.Http().download(self.base + "/file.zip", self.dest, size=len(self.data))
+        self.assertEqual(self.saved_data(), self.data)
+        self.assertEqual([r for _p, r in self.requests], [None])
+
+    def test_a_missing_file_fails_at_once(self):
+        self.missing = True
+        with self.assertRaises(rs.HttpError) as caught:
+            rs.Http().download(self.base + "/file.zip", self.dest, size=len(self.data))
+        self.assertIn("404", str(caught.exception))
+        self.assertEqual(len(self.requests), 1)
+        self.assertFalse(os.path.exists(self.dest + ".part"))
+
+    def test_cancel_stops_every_stream(self):
+        import threading
+        cancel = threading.Event()
+        self.on_request = lambda n: n == 5 and cancel.set()
+        with self.assertRaises(rs.Cancelled):
+            rs.Http().download(self.base + "/file.zip", self.dest, cancel=cancel,
+                               size=len(self.data))
+        self.assertLess(len(self.requests), 17)         # it did not fetch everything
+        self.assertFalse(os.path.exists(self.dest + ".part"))
+        self.assertFalse(os.path.exists(self.dest))
+
+
 class DiscInstallTests(unittest.TestCase):
     """CHD files install as they are; multi-disc games get an .m3u."""
 
@@ -1607,6 +1753,7 @@ class InnerZipSourceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             app = rs.App(pygame.Surface((rs.W, rs.H)), headless=True, roms=tmp,
                          offline=True, catalogue="archive", remember=False)
+            app.http.online = lambda timeout=3: True       # a slow source, not a dead network
             app.query = "xenon"
             app.start_search()
             deadline = time.time() + 5
@@ -1614,7 +1761,22 @@ class InnerZipSourceTests(unittest.TestCase):
                 app.drain_events()
                 time.sleep(0.01)
             self.assertTrue(app.results_note.startswith("searched 0 of "))
+            self.assertFalse(app.results_offline)
             app.draw()                                     # the hint must fit and not raise
+
+    def test_empty_search_without_network_says_offline(self):
+        pygame.font.init()
+        with tempfile.TemporaryDirectory() as tmp:
+            app = rs.App(pygame.Surface((rs.W, rs.H)), headless=True, roms=tmp,
+                         offline=True, catalogue="archive", remember=False)
+            app.query = "xenon"
+            app.start_search()
+            deadline = time.time() + 5
+            while app.results_loading and time.time() < deadline:
+                app.drain_events()
+                time.sleep(0.01)
+            self.assertTrue(app.results_offline)
+            app.draw()                                     # the offline screen must not raise
 
 
 class PlanetEmuTests(unittest.TestCase):
@@ -1812,7 +1974,7 @@ class FakeDownloads:
     def __init__(self, fail=None):
         self.fail = fail
 
-    def download(self, url, dest, progress=None, cancel=None):
+    def download(self, url, dest, progress=None, cancel=None, size=0):
         if self.fail:
             raise self.fail
         with zipfile.ZipFile(dest, "w") as z:
