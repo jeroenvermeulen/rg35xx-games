@@ -59,9 +59,26 @@ device copy. Deploying without checking first throws away the on-device edits.
    folders here. A new game or tool the user wants to keep belongs in the repo
    as its own folder.
 
-4. Then make your edits, run the tests in `tests/`, and deploy. The system
-   `python3` has no pygame: use `.venv/bin/python -m unittest discover -s tests`
-   (create the venv with `./tools/setup_venv.sh` if it's missing).
+4. Then make your edits, run the tests for the program you changed, and
+   deploy. The programs don't depend on each other, so run only that
+   program's test file, not the whole suite. The system `python3` has no
+   pygame: use the venv (create it with `./tools/setup_venv.sh` if it's
+   missing):
+
+   ```sh
+   .venv/bin/python -m unittest tests.test_romshelf -v
+   ```
+
+   | You changed | Test module |
+   |---|---|
+   | `romshelf/` | `tests.test_romshelf` |
+   | `pocketcoder/` | `tests.test_pocketcoder` |
+   | `pockettracker/` | `tests.test_pockettracker` |
+   | `teletekst/` | `tests.test_teletekst` |
+   | `tools/install_in_pygame.py` | `tests.test_install_in_pygame` |
+
+   A program with no test file (Neon Bricks, Retro Trivia, Amber) has no
+   tests to run.
 
 If the device can't be reached (it's often not on Wi-Fi, and may not be plugged
 in), say so before editing, and don't deploy over the device copy without
