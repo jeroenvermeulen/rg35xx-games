@@ -42,20 +42,20 @@ Controls                     handheld            keyboard
 On the keyboard screen: A types the highlighted key, B deletes, X adds a
 space, Y switches capitals, L1 / R1 pick a quick prompt, Start sends and
 Select goes back (the draft is kept). The bar above the keys suggests up to
-three words, the best in the middle: ways to finish the word you're typing,
+four words, the best in the middle: ways to finish the word you're typing,
 or, after a space, a full stop or at the start, a guess at the next word.
 Y (Tab on a desktop keyboard) takes the middle one, or move up past the
 number row and pick one with A; Y switches capitals only when the bar is
 empty. Suggestions learn the words you send and the chat's words; between
-words Claude Haiku also guesses from the whole draft (menu: Claude word
-guesses).
+words Claude Haiku also guesses from the whole draft (menu: Word guesses; the
+menu's Word-guess API points the guesses at a server of your own).
 
 Command line:
   --windowed            run in a window instead of fullscreen
   --headless            no video/audio output (for testing)
   --screenshot FILE     render a screen to FILE and exit
   --screen NAME         screen for --screenshot: chat, compose, approve, menu,
-                        setup
+                        setup, guessapi, gmodes
   --demo                fill the screens with demo data
   --workspace DIR       folder Claude may change, where commands run (default
                         /userdata/roms/pygame)
@@ -1489,7 +1489,7 @@ SYMBOLS = [
 ]
 KB_X, KB_Y, KB_W, KB_KH, KB_GAP = 16, 206, 608, 40, 5
 BAR_H = 30                      # the word suggestion bar, just above the keys
-BAR_SLOTS = 3
+BAR_SLOTS = 4
 SHIFT_TWICE = 0.5               # SHIFT pressed twice this quickly locks capitals
 
 
@@ -1512,7 +1512,7 @@ KEY_NEAR = key_neighbors(LETTERS)
 class Keyboard:
     """An on-screen keyboard. Left and right wrap around the row; up and down
     move to the nearest key in the next row. Above the number row is the
-    suggestion bar (row -1): three slots that A picks from, like the keys.
+    suggestion bar (row -1): four slots that A picks from, like the keys.
 
     SHIFT capitalizes the next letter; pressed twice quickly it locks capitals
     (CAPS) until it is pressed again. The app also turns shift on by itself at
@@ -2473,11 +2473,11 @@ class Draft:
 
     # ---------------------------------------------------------- the bar
     def bar(self, shift=False, caps=False):
-        """The suggestion bar's three slots, left to right, as Picks or None.
+        """The suggestion bar's four slots, left to right, as Picks or None.
         The best is in the middle (Y takes it), as on a phone:
 
-        - finishing a word: [2nd, best, 3rd], or [phrase] on the right when the
-          words before it were sent before; when the word would be fixed:
+        - finishing a word: [2nd, best, 3rd, 4th], or [phrase] on the right when
+          the words before it were sent before; when the word would be fixed:
           ["as typed", fix, other];
         - between words: the same with next-word guesses, Claude's first.
         """
@@ -2522,13 +2522,12 @@ class Draft:
                 words = [w[0].upper() + w[1:] for w in words]
                 phrase = phrase and phrase[0].upper() + phrase[1:]
         picks = [Pick(w, kind) for w in words[:BAR_SLOTS]]
-        if phrase and phrase.lower() not in {w.lower() for w in words[:2]}:
-            picks = picks[:BAR_SLOTS - 1] + [None] * (BAR_SLOTS - 1 - len(picks)) \
-                + [Pick(phrase, "phrase")]
+        if phrase and phrase.lower() not in {w.lower() for w in words[:BAR_SLOTS - 1]}:
+            picks = picks[:BAR_SLOTS - 1] + [Pick(phrase, "phrase")]
         picks += [None] * (BAR_SLOTS - len(picks))
         if picks[0] is None and picks[2] is not None:
             picks[0], picks[2] = picks[2], None         # never an empty middle slot
-        return [picks[1], picks[0], picks[2]]
+        return [picks[1], picks[0], picks[2], picks[3]]
 
     def pick(self, slot):
         """Put a bar slot in place of the word being typed (or, between words,
@@ -2566,22 +2565,64 @@ the pygame games on the handheld; <chat> holds the latest part of their conversa
 the word the user will type next, right where the text in <before_cursor> ends (text after \
 the cursor, if any, is in <after_cursor>).
 
-Reply with three different guesses, the most likely first, separated by single spaces, and \
-nothing else. Each guess is one word as it would be written there: capitalized at the start \
-of a sentence, and names from the chat (games, files, variables such as BALL_SPEED) spelled \
-exactly as in the chat."""
+Reply with four different guesses, the most likely first, separated by single spaces, and \
+nothing else. Each guess is at most three words as it would be written there: capitalized \
+at the start of a sentence, and names from the chat (games, files, variables such as \
+BALL_SPEED) spelled exactly as in the chat."""
+
+
+def guess_draft(before, after):
+    """The draft as the guessing prompt sees it: the text around the cursor."""
+    draft = f"<before_cursor>{before}</before_cursor>"
+    if after.strip():
+        draft += f"\n<after_cursor>{after}</after_cursor>"
+    return draft
+
+
+def guess_endpoint(url):
+    """An OpenAI-compatible base URL, as its chat-completions endpoint."""
+    return url.rstrip("/") + "/chat/completions"
+
+
+def fetch_models(url, key="", timeout=6):
+    """Model ids an OpenAI-compatible server offers (GET /models). Raises ApiError."""
+    headers = {"user-agent": UA}
+    if key:
+        headers["authorization"] = "Bearer " + key
+    try:
+        req = urllib.request.Request(url.rstrip("/") + "/models", headers=headers)
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        raise Api.http_error(e, {}) from None
+    except urllib.error.URLError as e:
+        raise ApiError(f"Can't reach {url}. Is the server running?", retry=True) from None
+    except (OSError, ValueError) as e:
+        raise ApiError(f"The model list failed ({type(e).__name__}).", retry=True) from None
+    items = data.get("data") if isinstance(data, dict) else data
+    ids = []
+    for m in items or []:
+        if isinstance(m, str):
+            ids.append(m)
+        elif isinstance(m, dict):
+            ids.append(m.get("id") or m.get("name") or "")
+    return [i for i in ids if i]
 
 
 class Guesser:
-    """Next-word guesses from Claude Haiku, fetched in a background thread.
+    """Next-word guesses, fetched in a background thread.
 
-    One request runs at a time; meanwhile only the newest draft waits its
-    turn, so a fast typist doesn't queue up requests. Results are kept per
-    (text before the cursor, text after it). After a network error it waits a
-    little before trying again; a refused key or bad request stops it."""
+    From Claude Haiku, or -- with custom_model set -- from an OpenAI-compatible
+    server of your own (menu: Word-guess API). One request runs at a time;
+    meanwhile only the newest draft waits its turn, so a fast typist doesn't
+    queue up requests. Results are kept per (text before the cursor, text after
+    it). After a network error it waits a little before trying again; a refused
+    key or bad request stops it."""
 
-    def __init__(self, key, url=API_URL, on_cost=None, on_stop=None, timeout=10):
+    def __init__(self, key, url=API_URL, on_cost=None, on_stop=None, timeout=10,
+                 custom_model=None):
         self.key = key
+        self.custom_model = custom_model    # set: an OpenAI-compatible server
         self.on_stop = on_stop or (lambda reason: None)
         self.url = url
         self.timeout = timeout
@@ -2641,16 +2682,13 @@ class Guesser:
 
     @staticmethod
     def body(before, after, context):
-        draft = f"<before_cursor>{before}</before_cursor>"
-        if after.strip():
-            draft += f"\n<after_cursor>{after}</after_cursor>"
-        content = [{"type": "text", "text": draft}]
+        content = [{"type": "text", "text": guess_draft(before, after)}]
         if context.strip():             # the chat changes less often: cache it
             content.insert(0, {"type": "text", "text": f"<chat>\n{context}\n</chat>",
                                "cache_control": {"type": "ephemeral"}})
         return {
             "model": GUESS_MODEL,
-            "max_tokens": 32,
+            "max_tokens": 64,
             "system": GUESS_PROMPT,
             "thinking": {"type": "disabled"},     # accepted at low effort; keeps it quick
             "output_config": {"effort": "low"},
@@ -2658,7 +2696,10 @@ class Guesser:
         }
 
     def ask(self, before, after, context):
-        """Up to three guesses; [] when Claude declines. Raises ApiError."""
+        """Up to four guesses, each at most three words; [] when the model declines.
+        Raises ApiError."""
+        if self.custom_model is not None:
+            return self.ask_openai(before, after)
         body = self.body(before, after, context)
         req = urllib.request.Request(self.url, data=json.dumps(body).encode("utf-8"),
                                      method="POST", headers={
@@ -2680,11 +2721,60 @@ class Guesser:
             return []
         text = " ".join(b.get("text", "") for b in data.get("content") or []
                         if b.get("type") == "text")
-        words = []
-        for w in words_in(text):
-            if w.lower() not in (x.lower() for x in words):
-                words.append(w)
-        return words[:BAR_SLOTS]
+        return self.words_from(text)
+
+    def ask_openai(self, before, after):
+        """Guesses from an OpenAI-compatible server (/chat/completions)."""
+        body = {"model": self.custom_model or "default",
+                "max_tokens": 64,
+                "temperature": 0,
+                # Qwen3-style models think by default and would spend the whole
+                # reply on reasoning; servers that don't know the field ignore it.
+                "chat_template_kwargs": {"enable_thinking": False},
+                "messages": [{"role": "system", "content": GUESS_PROMPT},
+                             {"role": "user", "content": guess_draft(before, after)}]}
+        headers = {"content-type": "application/json", "user-agent": UA}
+        if self.key:
+            headers["authorization"] = "Bearer " + self.key
+        req = urllib.request.Request(guess_endpoint(self.url),
+                                     data=json.dumps(body).encode("utf-8"),
+                                     method="POST", headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout, context=self.ctx) as resp:
+                data = json.loads(resp.read().decode("utf-8", "replace"))
+        except urllib.error.HTTPError as e:
+            raise Api.http_error(e, body) from None
+        except urllib.error.URLError as e:
+            raise ApiError(f"Can't reach {self.url}. Is the server running?",
+                           retry=True) from None
+        except (OSError, ValueError) as e:
+            raise ApiError(f"Guess failed ({type(e).__name__}).", retry=True) from None
+        choices = data.get("choices") or []
+        text = (choices[0].get("message") or {}).get("content") if choices else ""
+        return self.words_from(text or "")
+
+    @staticmethod
+    def words_from(text):
+        """The guesses of a reply: up to four of them, each at most three words.
+        A small model can answer with junk (other scripts, thinking that leaked
+        into the text); those are dropped, so the bar stays empty rather than
+        showing nonsense."""
+        guesses, words = [], []
+        for tok in words_in(text):
+            # words_in keeps Unicode letters (\w); a guess must be plain ASCII
+            if not tok.isascii():
+                continue
+            if tok.lower() in (x.lower() for x in words):
+                continue
+            words.append(tok)
+            if len(words) == 3:                   # a guess is at most three words
+                guesses.append(" ".join(words))
+                words = []
+                if len(guesses) == 4:
+                    break
+        if words and len(guesses) < 4:
+            guesses.append(" ".join(words))
+        return guesses[:4]
 
 
 # ---------------------------------------------------------------- sounds -----
@@ -2811,7 +2901,14 @@ class App:
         self.words = Suggester(os.path.join(self.config_dir, "words.json"),
                                background=not headless)
         self.settings = {"claude_guesses": True, "autocorrect": True, "auto_edits": False,
-                         "auto_commands": False}
+                         "auto_commands": False,
+                         "guess_url": "", "guess_key": "", "guess_model": ""}
+        self.gapi_sel = 0                    # the word-guess API screen
+        self.gapi_edit = None                # field being typed, or None
+        self.gapi_buf = ""                   # the field's text while typing
+        self.gmodels = None                  # models the guess server offers
+        self.gmodels_err = ""
+        self.gmodel_sel = 0
         self.allow_all_dirty = False
         self.load_settings()
         self.field = Draft(self.words)     # the message being written
@@ -2836,12 +2933,23 @@ class App:
         self.agent.auto_edits = self.settings["auto_edits"]
         self.agent.auto_commands = self.settings["auto_commands"]
         self.agent.on_allow_all = self.allow_all_changed
-        self.guesser = Guesser(self.key, self.api_url, on_cost=self.add_guess_cost,
-                               on_stop=lambda why: log(self.config_dir,
-                                                       "Claude word guesses stopped: " + why))
+        self.configure_guesser()
         self.games = [g.split("/")[0] for g in self.agent.inventory()]
         self.state = "chat"
         return True
+
+    def configure_guesser(self):
+        """Word guesses from Claude Haiku, or from the app's own server when one
+        is set (menu: Word-guess API)."""
+        def stopped(why):
+            log(self.config_dir, "Word guesses stopped: " + why)
+        url = self.settings["guess_url"].strip()
+        if url:
+            self.guesser = Guesser(self.settings["guess_key"], url=url, on_stop=stopped,
+                                   custom_model=self.settings["guess_model"])
+        else:
+            self.guesser = Guesser(self.key, self.api_url, on_cost=self.add_guess_cost,
+                                   on_stop=stopped)
 
     def add_guess_cost(self, dollars):
         if self.agent:
@@ -2851,9 +2959,12 @@ class App:
         try:
             with open(os.path.join(self.config_dir, "settings.json"), encoding="utf-8") as f:
                 data = json.load(f)
-            for name in self.settings:
-                if isinstance(data.get(name), bool):
-                    self.settings[name] = data[name]
+            for name, value in self.settings.items():
+                saved = data.get(name)
+                if isinstance(value, bool) and isinstance(saved, bool):
+                    self.settings[name] = saved
+                elif isinstance(value, str) and isinstance(saved, str):
+                    self.settings[name] = saved.strip()
         except (OSError, ValueError, AttributeError):
             pass
 
@@ -3160,7 +3271,8 @@ class App:
         n = 0
         while self.running:
             if not self.headless:
-                self.input.text_mode = self.state == "compose"
+                self.input.text_mode = (self.state == "compose"
+                                        or (self.state == "guessapi" and self.gapi_edit))
                 self.input.poll()
                 if self.input.quit or self.input.quit_combo():
                     break
@@ -3537,6 +3649,16 @@ class App:
             self.text(ellipsize(self.font(15, best), label, room), 15, color, rect.center,
                       "center", bold=best)
         # keys
+        self.draw_keys()
+        self.footer([("A", "type"), ("B", "delete"), ("X", "space"),
+                     ("Y", "word" if slots[1] else "shift"),
+                     ("L2/R2", "cursor"), ("START", "send"), ("SELECT", "back")])
+
+    def draw_keys(self):
+        """The on-screen keys (no suggestion bar), as the compose screen shows
+        them; used by the compose screen and the word-guess API screen."""
+        s = self.screen
+        kb = self.kb
         rects = kb.rects()
         for r, row in enumerate(kb.layout):
             for c, (key, _) in enumerate(row):
@@ -3556,9 +3678,6 @@ class App:
                 label = kb.label(key)
                 self.text(label, 11 if special else 17, color, rect.center, "center",
                           bold=True)
-        self.footer([("A", "type"), ("B", "delete"), ("X", "space"),
-                     ("Y", "word" if slots[1] else "shift"),
-                     ("L2/R2", "cursor"), ("START", "send"), ("SELECT", "back")])
 
 
     # ---------------------------------------------------------- approve
@@ -3633,8 +3752,10 @@ class App:
              "skip the approval card for file changes"),
             ("commands", f"Allow all commands: {'on' if a.auto_commands else 'off'}",
              "skip the approval card for commands"),
-            ("guesses", f"Claude word guesses: {'on' if self.settings['claude_guesses'] else 'off'}",
-             "Haiku guesses your next word; costs a little"),
+            ("guesses", f"Word guesses: {'on' if self.settings['claude_guesses'] else 'off'}",
+             "Haiku, or your own API below, guesses the next word"),
+            ("gapi", "Word-guess API", self.settings["guess_url"]
+             or "word guesses come from Claude Haiku"),
             ("autocorrect", f"Autocorrect: {'on' if self.settings['autocorrect'] else 'off'}",
              "a space fixes the gold word; B right after undoes it"),
             ("quit", "Quit", "the chat is saved"),
@@ -3683,6 +3804,9 @@ class App:
         elif key == "guesses":
             self.settings["claude_guesses"] = not self.settings["claude_guesses"]
             self.save_settings()
+        elif key == "gapi":
+            self.open_guessapi()
+            return
         elif key == "autocorrect":
             self.settings["autocorrect"] = not self.settings["autocorrect"]
             self.field.autocorrect = self.settings["autocorrect"]
@@ -3714,6 +3838,204 @@ class App:
             self.text(label, 15, C_TEXT, (r.x + 14, r.y + 4), bold=True)
             if sub:
                 self.text(sub, 12, C_DIM, (r.x + 14, r.y + pitch // 2 + 1))
+        self.footer([("A", "choose"), ("B", "back")])
+
+    # ---------------------------------------------------------- word-guess API
+    GAPI_FIELDS = (("guess_url", "Server URL"), ("guess_key", "API key"),
+                   ("guess_model", "Model"))
+
+    def open_guessapi(self):
+        self.gapi_sel = 0
+        self.gapi_edit = None
+        self.gapi_buf = ""
+        self.kb.shift = False
+        self.kb.row, self.kb.col = 3, 0
+        self.state = "guessapi"
+        self.snd.play("ok")
+
+    def handle_guessapi(self):
+        i = self.input
+        if self.gapi_edit:
+            self.handle_gapi_edit()
+            return
+        if i.hit("up"):
+            self.gapi_sel = (self.gapi_sel - 1) % len(self.GAPI_FIELDS)
+            self.snd.play("move")
+        if i.hit("down"):
+            self.gapi_sel = (self.gapi_sel + 1) % len(self.GAPI_FIELDS)
+            self.snd.play("move")
+        if i.hit("b", "start", "select", "menu"):
+            self.save_settings()
+            self.configure_guesser()
+            self.state = self.menu_return
+            self.snd.play("back")
+            return
+        if i.hit("a"):
+            name = self.GAPI_FIELDS[self.gapi_sel][0]
+            if name == "guess_model" and self.settings["guess_url"]:
+                self.open_gmodels()
+            else:
+                self.gapi_edit = name
+                self.gapi_buf = self.settings[name]
+                self.kb.shift = False
+            self.snd.play("ok")
+
+    def handle_gapi_edit(self):
+        """The on-screen keys type into the field being edited."""
+        i = self.input
+        kb = self.kb
+        if i.typed:
+            self.gapi_buf += "".join(ch for ch in i.typed if ch.isprintable())
+        for button, dx, dy in (("left", -1, 0), ("right", 1, 0), ("up", 0, -1),
+                               ("down", 0, 1)):
+            if i.hit(button):
+                kb.move(dx, dy)
+                kb.row = max(0, kb.row)           # no suggestion bar here
+                self.snd.play("move")
+        if i.hit("a"):
+            out = kb.press()
+            if out == "DEL":
+                self.gapi_buf = self.gapi_buf[:-1]
+                self.snd.play("back")
+            elif out == "SEND":
+                self.gapi_done()
+                return
+            elif isinstance(out, str):
+                self.gapi_buf += out
+                self.snd.play("move")
+        if i.hit("b"):
+            self.gapi_buf = self.gapi_buf[:-1]
+            self.snd.play("back")
+        elif i.hit("x"):
+            self.gapi_buf += " "
+        if i.hit("start") or i.hit("y", "tab"):
+            self.gapi_done()
+            return
+        if i.hit("select"):                       # leave the edit: value unchanged
+            self.gapi_edit = None
+            self.snd.play("back")
+
+    def gapi_done(self):
+        """The finished field becomes the setting, and guesses switch over."""
+        self.settings[self.gapi_edit] = self.gapi_buf.strip()
+        self.gapi_edit = None
+        self.save_settings()
+        self.configure_guesser()
+        self.snd.play("ok")
+
+    def open_gmodels(self):
+        """Offer the models the guess server lists (GET /models)."""
+        self.state = "gmodes"
+        self.gmodels = None
+        self.gmodels_err = ""
+        self.gmodel_sel = 0
+
+        def work():
+            try:
+                self.gmodels = fetch_models(self.settings["guess_url"],
+                                            self.settings["guess_key"])
+            except ApiError as e:
+                self.gmodels_err = str(e)
+            except Exception as e:                       # never take the app down
+                self.gmodels_err = f"{type(e).__name__}: {e}"
+        threading.Thread(target=work, daemon=True).start()
+        self.snd.play("ok")
+
+    def handle_gmodes(self):
+        i = self.input
+        models = self.gmodels or []
+        if i.hit("up") and models:
+            self.gmodel_sel = (self.gmodel_sel - 1) % len(models)
+            self.snd.play("move")
+        if i.hit("down") and models:
+            self.gmodel_sel = (self.gmodel_sel + 1) % len(models)
+            self.snd.play("move")
+        if i.hit("a"):
+            if models:
+                self.settings["guess_model"] = models[self.gmodel_sel]
+                self.gapi_sel = 2
+                self.save_settings()
+                self.configure_guesser()
+                self.state = "guessapi"
+                self.snd.play("ok")
+            elif self.gmodels is not None:     # nothing to pick: type it by hand
+                self.state = "guessapi"
+                self.gapi_sel = 2
+                self.gapi_edit = "guess_model"
+                self.gapi_buf = self.settings["guess_model"]
+                self.snd.play("back")
+        if i.hit("b", "select", "menu"):
+            self.state = "guessapi"
+            self.snd.play("back")
+
+    def draw_guessapi(self):
+        self.chrome("Word guesses")
+        s = self.screen
+        box = pygame.Rect(16, TOP_H + 10, W - 32, 150)
+        pygame.draw.rect(s, C_PANEL, box, border_radius=12)
+        pygame.draw.rect(s, C_LINE, box, 1, border_radius=12)
+        self.text("Guesses come from Claude Haiku, or from your own server:",
+                  13, C_DIM2, (box.x + 14, box.y + 12))
+        mono = self.font(14, mono=True)
+        for n, (name, label) in enumerate(self.GAPI_FIELDS):
+            r = pygame.Rect(box.x + 10, box.y + 32 + n * 38, box.w - 20, 34)
+            on = n == self.gapi_sel and not self.gapi_edit
+            editing = self.gapi_edit == name
+            if on or editing:
+                pygame.draw.rect(s, C_SEL, r, border_radius=9)
+                pygame.draw.rect(s, C_ACCENT, r, 2, border_radius=9)
+            value = self.gapi_buf if editing else self.settings[name]
+            if value:
+                shown = value
+            elif name == "guess_url":
+                shown = "(empty: Claude Haiku)"
+            elif name == "guess_model" and self.settings["guess_url"]:
+                shown = "(pick from the server)"
+            else:
+                shown = "(not set)"
+            self.text(label, 13, C_TEXT if on or editing else C_DIM2,
+                      (r.x + 12, r.y + 4), bold=on or editing)
+            shown += "▏" if editing and int(time.time() * 2) % 2 == 0 else ""
+            self.text(ellipsize(mono, shown, r.w - 24), 14,
+                      C_TEXT if value or editing else C_DIM, (r.x + 12, r.y + 19), mono=True)
+        if self.gapi_edit:
+            self.draw_keys()
+            self.footer([("A", "type"), ("B", "delete"), ("X", "space"),
+                         ("START", "done"), ("SELECT", "cancel")])
+        else:
+            self.footer([("A", "open"), ("B", "back"), ("START", "save & back")])
+
+    def draw_gmodes(self):
+        self.chrome("Word guesses / models")
+        s = self.screen
+        rect = pygame.Rect(110, TOP_H + 12, W - 220, H - FOOT_H - TOP_H - 32)
+        pygame.draw.rect(s, C_PANEL, rect, border_radius=14)
+        pygame.draw.rect(s, C_LINE, rect, 1, border_radius=14)
+        models = self.gmodels
+        if models is None and not self.gmodels_err:
+            self.text("Loading models from " + self.settings["guess_url"], 14, C_TEXT2,
+                      rect.center, "center")
+        elif self.gmodels_err or not models:
+            reason = self.gmodels_err or "The server lists no models."
+            self.text(ellipsize(self.font(13), reason, rect.w - 32), 13, C_GOLD,
+                      (rect.x + 16, rect.y + 16))
+            self.text("A: type the model name by hand", 13, C_DIM2,
+                      (rect.x + 16, rect.y + 42))
+        else:
+            self.text(ellipsize(self.font(12), self.settings["guess_url"], rect.w - 32),
+                      12, C_DIM, (rect.x + 16, rect.y + 10))
+            start = clamp(self.gmodel_sel - 3, 0, max(0, len(models) - 8))
+            mono = self.font(14, mono=True)
+            for n, model in enumerate(models[start:start + 8]):
+                r = pygame.Rect(rect.x + 10, rect.y + 32 + n * 34, rect.w - 20, 30)
+                sel = start + n == self.gmodel_sel
+                if sel:
+                    pygame.draw.rect(s, C_SEL, r, border_radius=8)
+                    pygame.draw.rect(s, C_ACCENT, r, 2, border_radius=8)
+                mark = "  ←" if model == self.settings["guess_model"] else ""
+                self.text(ellipsize(mono, model + mark, r.w - 16), 14,
+                          C_TEXT if sel else C_TEXT2, (r.x + 10, r.centery), "midleft",
+                          mono=True)
         self.footer([("A", "choose"), ("B", "back")])
 
     # ---------------------------------------------------------- setup
@@ -3775,6 +4097,14 @@ class App:
         if screen == "compose":
             self.set_draft("Also make the paddle a bit smaller on later lev")
             self.kb.row, self.kb.col = 2, 4
+        if screen in ("guessapi", "gmodes"):
+            self.settings["guess_url"] = "http://127.0.0.1:8000/v1"
+            self.settings["guess_key"] = "sk-demo-key"
+            self.settings["guess_model"] = "qwen2.5-coder-7b"
+        if screen == "gmodes":
+            self.gmodels = ["qwen2.5-coder-7b", "qwen2.5-coder-3b-instruct",
+                            "llama-3.1-8b-instruct", "mistral-7b-instruct"]
+            self.gmodel_sel = 1
         if screen == "approve":
             self.agent.running = True
             self.agent.pending = {

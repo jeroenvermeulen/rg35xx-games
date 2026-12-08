@@ -87,6 +87,15 @@ class FakeApi:
             def log_message(self, *a):
                 pass
 
+            def do_GET(self):
+                data = json.dumps({"data": [{"id": "qwen2.5-coder-7b"},
+                                            {"id": "llama-3.1-8b"}]}).encode()
+                self.send_response(200)
+                self.send_header("content-type", "application/json")
+                self.send_header("content-length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
             def do_POST(self):
                 n = int(self.headers.get("content-length", 0))
                 body = json.loads(self.rfile.read(n))
@@ -690,7 +699,7 @@ class GuesserTests(unittest.TestCase):
     def test_asks_haiku_with_the_draft_and_the_chat(self):
         g = self.guesser([guess_reply("paddle, ball\nBALL_SPEED extra")])
         words = g.ask("Make the ", "", "User: hi\n\nClaude: The paddle is wide.")
-        self.assertEqual(words, ["paddle", "ball", "BALL_SPEED"])
+        self.assertEqual(words, ["paddle ball BALL_SPEED", "extra"])
         req = self.fake.requests[0]
         h = {k.lower(): v for k, v in req["headers"].items()}
         self.assertEqual(h["x-api-key"], "sk-test")
@@ -718,13 +727,49 @@ class GuesserTests(unittest.TestCase):
         g = self.guesser([guess_reply("", stop="refusal")])
         self.assertEqual(g.ask("x ", "", ""), [])
 
+    def test_a_custom_server_gets_openai_requests_with_a_bearer_key(self):
+        self.fake = FakeApi([("json", {"choices": [{"message": {"content": "paddle, ball"}}]})])
+        g = pc.Guesser("sk-own", self.fake.url, custom_model="qwen2.5-coder-7b")
+        self.assertEqual(g.ask("Make the ", "", ""), ["paddle ball"])
+        req = self.fake.requests[0]
+        h = {k.lower(): v for k, v in req["headers"].items()}
+        self.assertEqual(h["authorization"], "Bearer sk-own")
+        self.assertNotIn("x-api-key", h)
+        b = req["body"]
+        self.assertEqual(b["model"], "qwen2.5-coder-7b")
+        self.assertEqual(b["max_tokens"], 64)
+        self.assertIn("four different guesses", b["messages"][0]["content"])
+        self.assertEqual(b["messages"][0], {"role": "system", "content": pc.GUESS_PROMPT})
+        self.assertIn("<before_cursor>Make the </before_cursor>", b["messages"][1]["content"])
+        # Qwen3-style models think by default; the guesses must not
+        self.assertEqual(b["chat_template_kwargs"], {"enable_thinking": False})
+
+    def test_junk_from_a_small_model_never_reaches_the_bar(self):
+        # a base model answered with Korean; that is dropped, the good words stay
+        self.assertEqual(pc.Guesser.words_from("력력력 paddle ball"), ["paddle ball"])
+        self.assertEqual(pc.Guesser.words_from("paddle ball speed"), ["paddle ball speed"])
+
+    def test_guesses_are_at_most_three_words_and_four_of_them(self):
+        # the model sometimes answers with half a sentence: cut it at three words
+        self.assertEqual(
+            pc.Guesser.words_from("make the paddle smaller then add power"),
+            ["make the paddle", "smaller then add", "power"])
+        self.assertEqual(pc.Guesser.words_from("a b c d e f g h i j k"),
+                         ["a b c", "d e f", "g h i", "j k"])
+
+    def test_fetch_models_reads_the_servers_model_list(self):
+        self.fake = FakeApi([])
+        self.assertEqual(pc.fetch_models(self.fake.url, "sk-own"),
+                         ["qwen2.5-coder-7b", "llama-3.1-8b"])
+        self.assertEqual(self.fake.requests, [])       # a GET, not a POST
+
     def test_runs_in_the_background_and_stops_on_a_bad_key(self):
         g = self.guesser([guess_reply("speed faster")])
         g.want("make it ", "", "")
         end = time.time() + 5
         while g.get("make it ", "") is None and time.time() < end:
             time.sleep(0.01)
-        self.assertEqual(g.get("make it ", ""), ["speed", "faster"])
+        self.assertEqual(g.get("make it ", ""), ["speed faster"])
         g.want("make it ", "", "")          # known: not asked again
         self.fake.script.append(("status", (401, {"type": "authentication_error",
                                                   "message": "invalid x-api-key"})))
@@ -755,7 +800,7 @@ class AppTests(unittest.TestCase):
                       api_url="http://127.0.0.1:9/v1/messages")
 
     def test_every_screen_draws(self):
-        for screen in ("chat", "compose", "approve", "menu", "setup"):
+        for screen in ("chat", "compose", "approve", "menu", "setup", "guessapi", "gmodes"):
             app = self.app()
             app.setup_demo(screen)
             app.draw()
@@ -834,6 +879,41 @@ class AppTests(unittest.TestCase):
         self.assertFalse(app.settings["claude_guesses"])
         self.assertFalse(self.app().settings["claude_guesses"])
 
+    def test_the_guess_api_opens_from_the_menu(self):
+        app = self.app()
+        app.state = "menu"
+        app.menu_sel = [k for k, *_ in app.menu_items()].index("gapi")
+        app.input.pressed = {"a"}
+        app.handle_menu()
+        self.assertEqual(app.state, "guessapi")
+        app.input.pressed = {"b"}
+        app.handle_guessapi()
+        self.assertEqual(app.state, "chat")
+
+    def test_the_guess_api_settings_survive_a_restart(self):
+        app = self.app()
+        app.settings["guess_url"] = "http://127.0.0.1:8000/v1"
+        app.settings["guess_key"] = "sk-own"
+        app.settings["guess_model"] = "qwen2.5-coder-7b"
+        app.save_settings()
+        again = self.app()
+        self.assertEqual(again.settings["guess_url"], "http://127.0.0.1:8000/v1")
+        self.assertEqual(again.settings["guess_key"], "sk-own")
+        self.assertEqual(again.settings["guess_model"], "qwen2.5-coder-7b")
+        self.assertEqual(again.guesser.custom_model, "qwen2.5-coder-7b")
+        self.assertEqual(again.guesser.url, "http://127.0.0.1:8000/v1")
+
+    def test_typing_a_url_by_hand_switches_the_guesser_over(self):
+        app = self.app()
+        self.assertIsNone(app.guesser.custom_model)     # Claude Haiku by default
+        app.open_guessapi()
+        app.gapi_edit, app.gapi_buf = "guess_url", " http://127.0.0.1:8000/v1 "
+        app.gapi_done()
+        self.assertEqual(app.settings["guess_url"], "http://127.0.0.1:8000/v1")
+        self.assertIsNotNone(app.guesser.custom_model)  # now the own server
+        app.save_settings()
+        self.assertEqual(self.app().guesser.url, "http://127.0.0.1:8000/v1")
+
     def test_draft_lines_cover_the_text(self):
         font = pygame.font.Font(None, 15)
         text = "word " * 60 + "\n\n" + "x" * 200 + "\nend"
@@ -906,9 +986,9 @@ class KeyboardTests(unittest.TestCase):
         self.assertEqual(kb.key(), "p")
         kb.move(1, 0)
         self.assertEqual(kb.key(), "q")
-        kb.row, kb.col = 0, 9               # "0", top right: up is the bar's right slot
+        kb.row, kb.col = 0, 10              # top right: up is the bar's right slot
         kb.move(0, -1)
-        self.assertEqual((kb.row, kb.col), (-1, 2))
+        self.assertEqual((kb.row, kb.col), (-1, 3))
         kb.move(0, -1)                      # nothing above the bar
         self.assertEqual(kb.row, -1)
         kb.move(1, 0)
@@ -1051,7 +1131,7 @@ class KeyboardTests(unittest.TestCase):
         self.assertTrue(d.pick(pc.Pick("level", "word")))
         self.assertEqual((d.text, d.cursor), ("the level is hard", 10))
         d.cursor = 6                        # inside "level": no suggestions there
-        self.assertEqual(texts(d.bar()), [None, None, None])
+        self.assertEqual(texts(d.bar()), [None, None, None, None])
         self.assertFalse(d.pick(pc.Pick("x", "word")))
 
     def test_words_before_rank_the_completions(self):
@@ -1136,7 +1216,7 @@ class KeyboardTests(unittest.TestCase):
     # ---------------------------------------------------------- next words
     def test_next_word_is_guessed_between_words(self):
         d = self.draft("")                  # a new sentence: capitalized starters
-        self.assertEqual(texts(d.bar()), ["Can", "I", "Please"])
+        self.assertEqual(texts(d.bar()), ["Can", "I", "Please", "Make"])
         d.set("make the")
         self.assertTrue(all(w.startswith("the") for w in texts(d.bar()) if w))
         d.type(" ")
@@ -1149,9 +1229,9 @@ class KeyboardTests(unittest.TestCase):
         self.assertEqual(d.text, "yes, go ")
         d.set("the ball")                   # right before a word: no guesses
         d.cursor = 4
-        self.assertEqual(texts(d.bar()), [None, None, None])
+        self.assertEqual(texts(d.bar()), [None, None, None, None])
         d.set("(")
-        self.assertEqual(texts(d.bar()), [None, None, None])
+        self.assertEqual(texts(d.bar()), [None, None, None, None])
 
     def test_two_previous_words_guide_the_guess(self):
         w = pc.Suggester()
@@ -1192,22 +1272,22 @@ class KeyboardTests(unittest.TestCase):
         d = pc.Draft(w)
         d.set("Please make the ")
         slots = d.bar()
-        self.assertEqual((slots[2].text, slots[2].kind), ("paddle a little bit", "phrase"))
+        self.assertEqual((slots[3].text, slots[3].kind), ("paddle a little bit", "phrase"))
         self.assertEqual(slots[1].text, "paddle")      # and the next word fits it
-        d.pick(slots[2])
+        d.pick(slots[3])
         self.assertEqual(d.text, "Please make the paddle a little bit ")
         self.assertEqual(d.bar()[1].text, "smaller")
         d.set("Now shrink the paddle ")     # two words are enough
-        self.assertEqual(d.bar()[2].text, "a little bit smaller.")
+        self.assertEqual(d.bar()[3].text, "a little bit smaller.")
         d.set("Make the pa")                # the start of the phrase's first word
-        self.assertEqual(d.bar()[2].text, "paddle a little bit")
-        d.pick(d.bar()[2])
+        self.assertEqual(d.bar()[3].text, "paddle a little bit")
+        d.pick(d.bar()[3])
         self.assertEqual(d.text, "Make the paddle a little bit ")
         d.set("Make the ba")
-        self.assertNotEqual(d.bar()[2].kind, "phrase")
+        self.assertNotEqual(d.bar()[3].kind if d.bar()[3] else None, "phrase")
         w.learn("Get rid of the ball now.")
         d.set("I think of the ")            # "of the" is too common to mean anything
-        self.assertNotEqual(d.bar()[2].kind, "phrase")
+        self.assertNotEqual(d.bar()[3].kind if d.bar()[3] else None, "phrase")
         loaded = pc.Suggester(str(self.d.cfg / "words.json"))
         self.assertEqual(loaded.phrase(["now", "shrink", "the", "paddle"]),
                          "a little bit smaller.")
@@ -1271,9 +1351,9 @@ class KeyboardTests(unittest.TestCase):
             end = time.time() + 5
             while app.guesser.get("make the ", "") is None and time.time() < end:
                 time.sleep(0.01)
-            self.assertEqual(texts(app.bar_slots()), ["lives", "speed", "game"])
+            self.assertEqual(texts(app.bar_slots()), ["game", "speed lives", "same", "first"])
             app.field.type("s")             # they still count for the word being typed
-            self.assertEqual(app.bar_slots()[1].text, "speed")
+            self.assertEqual(app.bar_slots()[1].text, "speed lives")
             app.settings["claude_guesses"] = False
             app.set_draft("make the ")
             self.assertEqual(app.bar_slots()[1].text, "game")
