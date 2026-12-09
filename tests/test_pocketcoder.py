@@ -3,8 +3,10 @@
 The app is a .pygame file, so it is loaded by path instead of imported. The
 agent loop runs against a local fake of the Messages API that streams
 server-sent events, so no API key or network is needed."""
+import contextlib
 import http.server
 import importlib.util
+import io
 import json
 import os
 import sys
@@ -799,10 +801,10 @@ class AgentTests(unittest.TestCase):
                           workspace=str(self.d.ws), read_root=str(self.d.base),
                           config_dir=str(self.d.cfg), api_url=self.fake.url)
         a = app()
-        a.state = "menu"
-        a.menu_sel = [k for k, *_ in a.menu_items()].index("edits")
+        a.state = "settings"
+        a.set_sel = [k for k, *_ in a.settings_items()].index("edits")
         a.input.pressed = {"a"}
-        a.handle_menu()                     # saved straight away, no message needed
+        a.handle_settings()                # saved straight away, no message needed
         self.assertTrue(a.agent.auto_edits)
         b = app()
         self.assertTrue(b.agent.auto_edits)
@@ -962,8 +964,8 @@ class AppTests(unittest.TestCase):
                       api_url="http://127.0.0.1:9/v1/messages")
 
     def test_every_screen_draws(self):
-        for screen in ("chat", "compose", "approve", "menu", "setup", "guessapi",
-                       "capi", "gmodes"):
+        for screen in ("chat", "compose", "approve", "menu", "settings", "setup",
+                       "guessapi", "capi", "gmodes"):
             app = self.app()
             app.setup_demo(screen)
             app.draw()
@@ -1071,30 +1073,49 @@ class AppTests(unittest.TestCase):
 
     def test_the_guesses_switch_is_saved(self):
         app = self.app()
-        app.state = "menu"
-        app.menu_sel = [k for k, *_ in app.menu_items()].index("words")
+        app.state = "settings"
+        app.set_sel = [k for k, *_ in app.settings_items()].index("guesses")
         app.input.pressed = {"a"}
-        app.handle_menu()                   # into the word-guessing submenu
-        app.menu_sel = [k for k, *_ in app.menu_items()].index("guesses")
-        app.input.pressed = {"a"}
-        app.handle_menu()
+        app.handle_settings()
         self.assertFalse(app.settings["word_guesses"])
         self.assertFalse(self.app().settings["word_guesses"])
 
-    def test_the_guess_api_opens_from_the_menu(self):
+    def test_the_guess_api_opens_from_the_settings_screen(self):
         app = self.app()
-        app.state = "menu"
-        app.menu_sel = [k for k, *_ in app.menu_items()].index("words")
+        app.state = "settings"
+        app.set_sel = [k for k, *_ in app.settings_items()].index("gapi")
         app.input.pressed = {"a"}
-        app.handle_menu()
-        app.menu_sel = [k for k, *_ in app.menu_items()].index("gapi")
-        app.input.pressed = {"a"}
-        app.handle_menu()
+        app.handle_settings()
         self.assertEqual(app.state, "guessapi")
         app.input.pressed = {"b"}
         app.handle_guessapi()
-        self.assertEqual(app.state, "menu")  # back on the word-guessing submenu
-        self.assertEqual(app.menu_page, "words")
+        self.assertEqual(app.state, "settings")   # back on the settings screen
+        self.assertEqual(app.settings_items()[app.set_sel][0], "gapi")
+
+    def test_the_menu_opens_the_settings_screen(self):
+        app = self.app()
+        app.state = "menu"
+        app.menu_sel = [k for k, *_ in app.menu_items()].index("settings")
+        app.input.pressed = {"a"}
+        app.handle_menu()
+        self.assertEqual(app.state, "settings")
+        app.input.pressed = {"b"}
+        app.handle_settings()
+        self.assertEqual(app.state, "menu")       # back on the menu, on Settings
+        self.assertEqual(app.menu_items()[app.menu_sel][0], "settings")
+
+    def test_effort_cycles_on_the_settings_screen(self):
+        app = self.app()
+        app.state = "settings"
+        app.set_sel = [k for k, *_ in app.settings_items()].index("effort")
+        start = app.agent.effort
+        app.input.pressed = {"right"}
+        app.handle_settings()
+        self.assertEqual(app.agent.effort,
+                         pc.EFFORTS[pc.EFFORTS.index(start) + 1])
+        app.input.pressed = {"left"}
+        app.handle_settings()
+        self.assertEqual(app.agent.effort, start)
 
     def test_the_guess_api_settings_survive_a_restart(self):
         app = self.app()
@@ -1124,16 +1145,17 @@ class AppTests(unittest.TestCase):
         app.save_settings()
         self.assertEqual(self.app().guesser.url, "http://127.0.0.1:8000/v1")
 
-    def test_the_coding_api_opens_from_the_menu(self):
+    def test_the_coding_api_opens_from_the_settings_screen(self):
         app = self.app()
-        app.state = "menu"
-        app.menu_sel = [k for k, *_ in app.menu_items()].index("capi")
+        app.state = "settings"
+        app.set_sel = [k for k, *_ in app.settings_items()].index("capi")
         app.input.pressed = {"a"}
-        app.handle_menu()
+        app.handle_settings()
         self.assertEqual(app.state, "capi")
         app.input.pressed = {"b"}
         app.handle_capi()
-        self.assertEqual(app.state, "chat")
+        self.assertEqual(app.state, "settings")   # back on the settings screen
+        self.assertEqual(app.settings_items()[app.set_sel][0], "capi")
 
     def test_the_coding_api_settings_survive_a_restart(self):
         app = self.app()
@@ -1471,13 +1493,10 @@ class KeyboardTests(unittest.TestCase):
 
     def test_the_autocorrect_switch_is_saved(self):
         app = self.app()
-        app.state = "menu"
-        app.menu_sel = [k for k, *_ in app.menu_items()].index("words")
+        app.state = "settings"
+        app.set_sel = [k for k, *_ in app.settings_items()].index("autocorrect")
         app.input.pressed = {"a"}
-        app.handle_menu()                   # into the word-guessing submenu
-        app.menu_sel = [k for k, *_ in app.menu_items()].index("autocorrect")
-        app.input.pressed = {"a"}
-        app.handle_menu()
+        app.handle_settings()
         self.assertFalse(app.field.autocorrect)
         self.assertFalse(self.app().field.autocorrect)
 
@@ -1672,6 +1691,17 @@ class KeyboardTests(unittest.TestCase):
         self.assertEqual(w.correction("realy"), "really")
         for typed in ("fit", "pygame", "its", "well", "id", "ill", "lets", "sprite"):
             self.assertIsNone(w.correction(typed), typed)
+
+
+class TestHelp(unittest.TestCase):
+    def test_help_prints_usage_and_exits(self):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            pc.main(["--help"])
+        out = buf.getvalue()
+        self.assertIn("--windowed", out)
+        self.assertIn("--screenshot", out)
+        self.assertIn("--api-url", out)
 
 
 if __name__ == "__main__":
