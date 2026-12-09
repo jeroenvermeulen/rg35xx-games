@@ -43,7 +43,7 @@ Controls                     handheld            keyboard
 On the keyboard screen: A types the highlighted key, B deletes, X adds a
 space, Y switches capitals, L1 / R1 pick a quick prompt, Start sends and
 Select goes back (the draft is kept). The bar above the keys suggests up to
-four words, the best in the middle: ways to finish the word you're typing,
+three words, the best in the middle: ways to finish the word you're typing,
 or, after a space, a full stop or at the start, a guess at the next word.
 Y (Tab on a desktop keyboard) takes the middle one, or move up past the
 number row and pick one with A; Y switches capitals only when the bar is
@@ -1739,7 +1739,7 @@ SYMBOLS = [
 ]
 KB_X, KB_Y, KB_W, KB_KH, KB_GAP = 16, 206, 608, 40, 5
 BAR_H = 30                      # the word suggestion bar, just above the keys
-BAR_SLOTS = 4
+BAR_SLOTS = 3
 SHIFT_TWICE = 0.5               # SHIFT pressed twice this quickly locks capitals
 
 
@@ -1762,7 +1762,7 @@ KEY_NEAR = key_neighbors(LETTERS)
 class Keyboard:
     """An on-screen keyboard. Left and right wrap around the row; up and down
     move to the nearest key in the next row. Above the number row is the
-    suggestion bar (row -1): four slots that A picks from, like the keys.
+    suggestion bar (row -1): three slots that A picks from, like the keys.
 
     SHIFT capitalizes the next letter; pressed twice quickly it locks capitals
     (CAPS) until it is pressed again. The app also turns shift on by itself at
@@ -2723,7 +2723,7 @@ class Draft:
 
     # ---------------------------------------------------------- the bar
     def bar(self, shift=False, caps=False):
-        """The suggestion bar's four slots, left to right, as Picks or None.
+        """The suggestion bar's three slots, left to right, as Picks or None.
         The best is in the middle (Y takes it), as on a phone:
 
         - finishing a word: [2nd, best, 3rd, 4th], or [phrase] on the right when
@@ -2777,7 +2777,7 @@ class Draft:
         picks += [None] * (BAR_SLOTS - len(picks))
         if picks[0] is None and picks[2] is not None:
             picks[0], picks[2] = picks[2], None         # never an empty middle slot
-        return [picks[1], picks[0], picks[2], picks[3]]
+        return [picks[1], picks[0], picks[2]]
 
     def pick(self, slot):
         """Put a bar slot in place of the word being typed (or, between words,
@@ -2815,7 +2815,7 @@ the pygame games on the handheld; <chat> holds the latest part of their conversa
 the word the user will type next, right where the text in <before_cursor> ends (text after \
 the cursor, if any, is in <after_cursor>).
 
-Reply with four different guesses, the most likely first, separated by single spaces, and \
+Reply with three different guesses, the most likely first, separated by single spaces, and \
 nothing else. Each guess is at most three words as it would be written there: capitalized \
 at the start of a sentence, and names from the chat (games, files, variables such as \
 BALL_SPEED) spelled exactly as in the chat."""
@@ -2946,7 +2946,7 @@ class Guesser:
         }
 
     def ask(self, before, after, context):
-        """Up to four guesses, each at most three words; [] when the model declines.
+        """Up to three guesses, each at most three words; [] when the model declines.
         Raises ApiError."""
         if self.custom_model is not None:
             return self.ask_openai(before, after)
@@ -3005,7 +3005,7 @@ class Guesser:
 
     @staticmethod
     def words_from(text):
-        """The guesses of a reply: up to four of them, each at most three words.
+        """The guesses of a reply: up to three of them, each at most three words.
         A small model can answer with junk (other scripts, thinking that leaked
         into the text); those are dropped, so the bar stays empty rather than
         showing nonsense."""
@@ -3020,11 +3020,11 @@ class Guesser:
             if len(words) == 3:                   # a guess is at most three words
                 guesses.append(" ".join(words))
                 words = []
-                if len(guesses) == 4:
+                if len(guesses) == 3:
                     break
-        if words and len(guesses) < 4:
+        if words and len(guesses) < 3:
             guesses.append(" ".join(words))
-        return guesses[:4]
+        return guesses[:3]
 
 
 # ---------------------------------------------------------------- sounds -----

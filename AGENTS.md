@@ -98,3 +98,22 @@ The RG35XX-2024 runs Knulli. Use adb when it's plugged in over USB. SSH needs a
 password: put `SSHPASS="$(cat ~/.config/knulli/sshpass)"` in front of a
 `deploy.sh` call, and never print the password. See `README.md` for each app's
 install steps.
+
+There may be more than one device, each with its own password file:
+
+| Device | Password file |
+|---|---|
+| `knulli.local` | `~/.config/knulli/sshpass` |
+| `game-joppe.local` | `~/.config/knulli/sshpass-225` |
+
+Point the deploy scripts at the right device with `KNULLI_HOST=root@<host>` and
+set `SSHPASS` from the matching file, for example:
+
+```sh
+SSHPASS="$(cat ~/.config/knulli/sshpass-225)" KNULLI_HOST=root@game-joppe.local \
+    ./pocketcoder/deploy.sh
+```
+
+Check what's actually installed on the device before deploying (list
+`/userdata/roms/pygame` over SSH); the two devices don't necessarily have the
+same games.

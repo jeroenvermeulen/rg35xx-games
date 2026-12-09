@@ -75,6 +75,25 @@ def message(blocks, stop="end_turn", usage=None, model=pc.MODEL):
     return ev
 
 
+def openai_sse(chunks):
+    """The SSE bytes of an OpenAI chat-completions stream made of `chunks`."""
+    out = [f"data: {json.dumps(c)}\n\n" for c in chunks]
+    out.append("data: [DONE]\n\n")
+    return "".join(out).encode()
+
+
+def openai_chunk(delta=None, finish=None, usage=None):
+    """One chunk of an OpenAI chat-completions stream."""
+    chunk = {"id": "chatcmpl-1", "object": "chat.completion.chunk", "created": 0,
+             "model": "qwen2.5-coder-7b", "choices": []}
+    if delta is not None or finish is not None:
+        chunk["choices"].append({"index": 0, "delta": delta or {},
+                                 "finish_reason": finish})
+    if usage is not None:
+        chunk["usage"] = usage
+    return chunk
+
+
 class FakeApi:
     """A local HTTP server that answers each POST with the next script entry."""
 
@@ -116,6 +135,14 @@ class FakeApi:
                     data = json.dumps({"type": "error", "error": err}).encode()
                     self.send_response(code)
                     self.send_header("content-type", "application/json")
+                    self.send_header("content-length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+                if kind == "openai":                # an OpenAI-compatible stream
+                    data = openai_sse(payload)
+                    self.send_response(200)
+                    self.send_header("content-type", "text/event-stream")
                     self.send_header("content-length", str(len(data)))
                     self.end_headers()
                     self.wfile.write(data)
@@ -262,6 +289,107 @@ class StreamTests(unittest.TestCase):
         self.assertEqual([b["type"] for b in kept],
                          ["text", "fallback", "thinking", "text"])
         self.assertEqual(pc.history_content(content[:2]), content[:2])
+
+
+class OpenAiApiTests(unittest.TestCase):
+    """The coding agent against an OpenAI-compatible server of your own."""
+
+    def setUp(self):
+        self.fake = None
+
+    def tearDown(self):
+        if self.fake:
+            self.fake.close()
+
+    def test_the_request_is_openai_shaped(self):
+        body = {
+            "model": pc.MODEL, "max_tokens": 100, "stream": True,
+            "system": "You are Pocket Coder.",
+            "tools": pc.TOOLS,
+            "thinking": {"type": "adaptive"},
+            "output_config": {"effort": "high"},
+            "cache_control": {"type": "ephemeral"},
+            "messages": [
+                {"role": "user", "content": [{"type": "text", "text": "hi"}]},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "hmm", "signature": "s"},
+                    {"type": "text", "text": "Looking."},
+                    {"type": "tool_use", "id": "toolu_1", "name": "bash",
+                     "input": {"command": "ls"}}]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_1",
+                     "content": "file"}]},
+            ],
+        }
+        req = pc.openai_request(body, "qwen2.5-coder-7b")
+        self.assertEqual(req["model"], "qwen2.5-coder-7b")
+        self.assertTrue(req["stream"])
+        self.assertEqual(req["stream_options"], {"include_usage": True})
+        for gone in ("thinking", "output_config", "cache_control", "fallbacks"):
+            self.assertNotIn(gone, req)
+        self.assertEqual(req["messages"][0], {"role": "system",
+                                              "content": "You are Pocket Coder."})
+        self.assertEqual(req["messages"][1], {"role": "user", "content": "hi"})
+        assistant = req["messages"][2]
+        self.assertEqual(assistant["content"], "Looking.")
+        self.assertEqual(assistant["tool_calls"], [
+            {"id": "toolu_1", "type": "function",
+             "function": {"name": "bash", "arguments": '{"command": "ls"}'}}])
+        self.assertEqual(req["messages"][3], {"role": "tool", "tool_call_id": "toolu_1",
+                                              "content": "file"})
+        self.assertEqual([t["function"]["name"] for t in req["tools"]],
+                         ["bash", "str_replace_based_edit_tool"])
+
+    def test_a_streamed_reply_comes_back_as_anthropic_blocks(self):
+        chunks = [
+            openai_chunk(delta={"content": "Looking"}),
+            openai_chunk(delta={"content": "."}),
+            openai_chunk(delta={"tool_calls": [{"index": 0, "id": "call_1",
+                              "function": {"name": "bash", "arguments": '{"comm'}}]}),
+            openai_chunk(delta={"tool_calls": [{"index": 0,
+                              "function": {"arguments": 'and": "ls"}'}}]}),
+            openai_chunk(finish="tool_calls"),
+            openai_chunk(usage={"prompt_tokens": 100, "completion_tokens": 5}),
+        ]
+        self.fake = FakeApi([("openai", chunks)])
+        api = pc.OpenAiApi("sk-own", self.fake.url, "qwen2.5-coder-7b")
+        builder = pc.MessageBuilder()
+        msg = api.stream({"model": pc.MODEL, "messages": []}, builder)
+        self.assertTrue(builder.done)
+        self.assertEqual(msg["stop_reason"], "tool_use")
+        self.assertEqual(msg["content"][0], {"type": "text", "text": "Looking."})
+        self.assertEqual(msg["content"][1], {"type": "tool_use", "id": "call_1",
+                                             "name": "bash", "input": {"command": "ls"}})
+        self.assertEqual(msg["usage"]["input_tokens"], 100)
+        self.assertEqual(msg["usage"]["output_tokens"], 5)
+        req = self.fake.requests[0]
+        h = {k.lower(): v for k, v in req["headers"].items()}
+        self.assertEqual(h["authorization"], "Bearer sk-own")
+        self.assertNotIn("x-api-key", h)
+        self.assertTrue(req["body"]["stream"])
+
+    def test_reasoning_content_becomes_a_thinking_block(self):
+        chunks = [
+            openai_chunk(delta={"reasoning_content": "plan"}),
+            openai_chunk(delta={"content": "hi"}),
+            openai_chunk(finish="stop"),
+            openai_chunk(usage={"prompt_tokens": 1, "completion_tokens": 2}),
+        ]
+        self.fake = FakeApi([("openai", chunks)])
+        api = pc.OpenAiApi("", self.fake.url, "m")
+        msg = api.stream({"model": pc.MODEL, "messages": []}, pc.MessageBuilder())
+        self.assertEqual(msg["stop_reason"], "end_turn")
+        self.assertEqual(msg["content"][0], {"type": "thinking", "thinking": "plan",
+                                             "signature": ""})
+        self.assertEqual(msg["content"][1]["text"], "hi")
+
+    def test_a_server_without_a_key_gets_no_authorization_header(self):
+        self.fake = FakeApi([("openai", [openai_chunk(delta={"content": "ok"}),
+                                         openai_chunk(finish="stop")])])
+        api = pc.OpenAiApi("", self.fake.url, "m")
+        api.stream({"model": pc.MODEL, "messages": []}, pc.MessageBuilder())
+        h = {k.lower(): v for k, v in self.fake.requests[0]["headers"].items()}
+        self.assertNotIn("authorization", h)
 
 
 class SafetyTests(unittest.TestCase):
@@ -525,6 +653,40 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(saved["messages"], agent.messages)
         self.assertGreater(agent.cost, 0)
 
+    def test_the_agent_loop_runs_on_an_openai_server(self):
+        tool = [openai_chunk(delta={"tool_calls": [
+                    {"index": 0, "id": "call_1",
+                     "function": {"name": "bash", "arguments": '{"command": "ls neonbricks"}'}}]}),
+                openai_chunk(finish="tool_calls"),
+                openai_chunk(usage={"prompt_tokens": 10, "completion_tokens": 2})]
+        answer = [openai_chunk(delta={"content": "There is one game."}),
+                  openai_chunk(finish="stop")]
+        self.fake = FakeApi([("openai", tool), ("openai", answer)])
+        tr = pc.Transcript()
+        agent = pc.Agent(pc.OpenAiApi("sk-own", self.fake.url, "qwen2.5-coder-7b"),
+                         tr, str(self.d.ws), str(self.d.base), str(self.d.cfg))
+        agent.price = (0.0, 0.0, 0.0, 0.0)     # your own server is not billed
+        asked = run_agent(agent, "What is here?")
+        self.assertEqual(asked, [])                 # ls runs without asking
+        r1, r2 = self.fake.requests
+        h = {k.lower(): v for k, v in r1["headers"].items()}
+        self.assertEqual(h["authorization"], "Bearer sk-own")
+        self.assertNotIn("x-api-key", h)
+        b = r1["body"]
+        self.assertEqual(b["model"], "qwen2.5-coder-7b")
+        self.assertTrue(b["stream"])
+        self.assertEqual(b["messages"][0]["role"], "system")
+        # the second request replays the tool call and its result
+        msgs = r2["body"]["messages"]
+        self.assertEqual(msgs[2]["role"], "assistant")
+        self.assertEqual(msgs[2]["tool_calls"][0]["function"]["name"], "bash")
+        self.assertEqual(msgs[3]["role"], "tool")
+        self.assertIn("neonbricks.pygame", msgs[3]["content"])
+        items, _ = tr.snapshot()
+        self.assertEqual([i["kind"] for i in items],
+                         ["user", "tool", "assistant"])
+        self.assertEqual(agent.cost, 0.0)
+
     def test_command_runs_after_approval_without_screen_or_key(self):
         agent, _ = self.agent([
             ("events", message([{"type": "tool_use", "id": "t1", "name": "bash", "input": {
@@ -738,7 +900,7 @@ class GuesserTests(unittest.TestCase):
         b = req["body"]
         self.assertEqual(b["model"], "qwen2.5-coder-7b")
         self.assertEqual(b["max_tokens"], 64)
-        self.assertIn("four different guesses", b["messages"][0]["content"])
+        self.assertIn("three different guesses", b["messages"][0]["content"])
         self.assertEqual(b["messages"][0], {"role": "system", "content": pc.GUESS_PROMPT})
         self.assertIn("<before_cursor>Make the </before_cursor>", b["messages"][1]["content"])
         # Qwen3-style models think by default; the guesses must not
@@ -749,13 +911,13 @@ class GuesserTests(unittest.TestCase):
         self.assertEqual(pc.Guesser.words_from("력력력 paddle ball"), ["paddle ball"])
         self.assertEqual(pc.Guesser.words_from("paddle ball speed"), ["paddle ball speed"])
 
-    def test_guesses_are_at_most_three_words_and_four_of_them(self):
+    def test_guesses_are_at_most_three_words_and_three_of_them(self):
         # the model sometimes answers with half a sentence: cut it at three words
         self.assertEqual(
             pc.Guesser.words_from("make the paddle smaller then add power"),
             ["make the paddle", "smaller then add", "power"])
         self.assertEqual(pc.Guesser.words_from("a b c d e f g h i j k"),
-                         ["a b c", "d e f", "g h i", "j k"])
+                         ["a b c", "d e f", "g h i"])
 
     def test_fetch_models_reads_the_servers_model_list(self):
         self.fake = FakeApi([])
@@ -800,7 +962,8 @@ class AppTests(unittest.TestCase):
                       api_url="http://127.0.0.1:9/v1/messages")
 
     def test_every_screen_draws(self):
-        for screen in ("chat", "compose", "approve", "menu", "setup", "guessapi", "gmodes"):
+        for screen in ("chat", "compose", "approve", "menu", "setup", "guessapi",
+                       "capi", "gmodes"):
             app = self.app()
             app.setup_demo(screen)
             app.draw()
@@ -873,6 +1036,9 @@ class AppTests(unittest.TestCase):
     def test_the_guesses_switch_is_saved(self):
         app = self.app()
         app.state = "menu"
+        app.menu_sel = [k for k, *_ in app.menu_items()].index("words")
+        app.input.pressed = {"a"}
+        app.handle_menu()                   # into the word-guessing submenu
         app.menu_sel = [k for k, *_ in app.menu_items()].index("guesses")
         app.input.pressed = {"a"}
         app.handle_menu()
@@ -882,13 +1048,17 @@ class AppTests(unittest.TestCase):
     def test_the_guess_api_opens_from_the_menu(self):
         app = self.app()
         app.state = "menu"
+        app.menu_sel = [k for k, *_ in app.menu_items()].index("words")
+        app.input.pressed = {"a"}
+        app.handle_menu()
         app.menu_sel = [k for k, *_ in app.menu_items()].index("gapi")
         app.input.pressed = {"a"}
         app.handle_menu()
         self.assertEqual(app.state, "guessapi")
         app.input.pressed = {"b"}
         app.handle_guessapi()
-        self.assertEqual(app.state, "chat")
+        self.assertEqual(app.state, "menu")  # back on the word-guessing submenu
+        self.assertEqual(app.menu_page, "words")
 
     def test_the_guess_api_settings_survive_a_restart(self):
         app = self.app()
@@ -910,9 +1080,68 @@ class AppTests(unittest.TestCase):
         app.gapi_edit, app.gapi_buf = "guess_url", " http://127.0.0.1:8000/v1 "
         app.gapi_done()
         self.assertEqual(app.settings["guess_url"], "http://127.0.0.1:8000/v1")
+        self.assertIsNone(app.guesser.custom_model)     # not yet: the switch is off
+        app.gapi_sel = [n for n, _ in app.api_fields()].index("guess_use_api")
+        app.input.pressed = {"a"}
+        app.handle_guessapi()                           # "Use custom API" on
         self.assertIsNotNone(app.guesser.custom_model)  # now the own server
         app.save_settings()
         self.assertEqual(self.app().guesser.url, "http://127.0.0.1:8000/v1")
+
+    def test_the_coding_api_opens_from_the_menu(self):
+        app = self.app()
+        app.state = "menu"
+        app.menu_sel = [k for k, *_ in app.menu_items()].index("capi")
+        app.input.pressed = {"a"}
+        app.handle_menu()
+        self.assertEqual(app.state, "capi")
+        app.input.pressed = {"b"}
+        app.handle_capi()
+        self.assertEqual(app.state, "chat")
+
+    def test_the_coding_api_settings_survive_a_restart(self):
+        app = self.app()
+        app.settings["code_use_api"] = True
+        app.settings["code_url"] = "http://127.0.0.1:8000/v1"
+        app.settings["code_key"] = "sk-own"
+        app.settings["code_model"] = "qwen2.5-coder-7b"
+        app.save_settings()
+        again = self.app()
+        self.assertEqual(again.settings["code_url"], "http://127.0.0.1:8000/v1")
+        api = again.agent.api
+        self.assertIs(type(api), pc.OpenAiApi)
+        self.assertEqual(api.url, "http://127.0.0.1:8000/v1")
+        self.assertEqual(api.key, "sk-own")
+        self.assertEqual(api.model, "qwen2.5-coder-7b")
+        self.assertEqual(again.agent.price, (0.0, 0.0, 0.0, 0.0))
+
+    def test_typing_a_coding_url_switches_the_agent_over(self):
+        app = self.app()
+        self.assertIs(type(app.agent.api), pc.Api)      # Claude by default
+        app.open_capi()
+        app.gapi_edit, app.gapi_buf = "code_url", " http://127.0.0.1:8000/v1 "
+        app.gapi_done()
+        self.assertEqual(app.settings["code_url"], "http://127.0.0.1:8000/v1")
+        self.assertIs(type(app.agent.api), pc.Api)      # not yet: the switch is off
+        app.gapi_sel = [n for n, _ in app.api_fields()].index("code_use_api")
+        app.input.pressed = {"a"}
+        app.handle_capi()                               # "Use custom API" on
+        self.assertIs(type(app.agent.api), pc.OpenAiApi)
+        self.assertEqual(app.agent.price, (0.0, 0.0, 0.0, 0.0))
+        app.save_settings()
+        self.assertIs(type(self.app().agent.api), pc.OpenAiApi)
+
+    def test_the_coding_api_starts_without_an_anthropic_key(self):
+        (self.d.cfg / "api_key").unlink()
+        app = self.app()
+        self.assertEqual(app.state, "setup")
+        app.settings["code_use_api"] = True
+        app.settings["code_url"] = "http://127.0.0.1:8000/v1"
+        app.settings["code_model"] = "qwen2.5-coder-7b"
+        self.assertTrue(app.start_agent())
+        self.assertEqual(app.state, "chat")
+        self.assertIs(type(app.agent.api), pc.OpenAiApi)
+        self.assertEqual(app.agent.api.model, "qwen2.5-coder-7b")
 
     def test_draft_lines_cover_the_text(self):
         font = pygame.font.Font(None, 15)
@@ -988,7 +1217,7 @@ class KeyboardTests(unittest.TestCase):
         self.assertEqual(kb.key(), "q")
         kb.row, kb.col = 0, 10              # top right: up is the bar's right slot
         kb.move(0, -1)
-        self.assertEqual((kb.row, kb.col), (-1, 3))
+        self.assertEqual((kb.row, kb.col), (-1, 2))
         kb.move(0, -1)                      # nothing above the bar
         self.assertEqual(kb.row, -1)
         kb.move(1, 0)
@@ -1131,7 +1360,7 @@ class KeyboardTests(unittest.TestCase):
         self.assertTrue(d.pick(pc.Pick("level", "word")))
         self.assertEqual((d.text, d.cursor), ("the level is hard", 10))
         d.cursor = 6                        # inside "level": no suggestions there
-        self.assertEqual(texts(d.bar()), [None, None, None, None])
+        self.assertEqual(texts(d.bar()), [None, None, None])
         self.assertFalse(d.pick(pc.Pick("x", "word")))
 
     def test_words_before_rank_the_completions(self):
@@ -1207,6 +1436,9 @@ class KeyboardTests(unittest.TestCase):
     def test_the_autocorrect_switch_is_saved(self):
         app = self.app()
         app.state = "menu"
+        app.menu_sel = [k for k, *_ in app.menu_items()].index("words")
+        app.input.pressed = {"a"}
+        app.handle_menu()                   # into the word-guessing submenu
         app.menu_sel = [k for k, *_ in app.menu_items()].index("autocorrect")
         app.input.pressed = {"a"}
         app.handle_menu()
@@ -1216,7 +1448,7 @@ class KeyboardTests(unittest.TestCase):
     # ---------------------------------------------------------- next words
     def test_next_word_is_guessed_between_words(self):
         d = self.draft("")                  # a new sentence: capitalized starters
-        self.assertEqual(texts(d.bar()), ["Can", "I", "Please", "Make"])
+        self.assertEqual(texts(d.bar()), ["Can", "I", "Please"])
         d.set("make the")
         self.assertTrue(all(w.startswith("the") for w in texts(d.bar()) if w))
         d.type(" ")
@@ -1229,9 +1461,9 @@ class KeyboardTests(unittest.TestCase):
         self.assertEqual(d.text, "yes, go ")
         d.set("the ball")                   # right before a word: no guesses
         d.cursor = 4
-        self.assertEqual(texts(d.bar()), [None, None, None, None])
+        self.assertEqual(texts(d.bar()), [None, None, None])
         d.set("(")
-        self.assertEqual(texts(d.bar()), [None, None, None, None])
+        self.assertEqual(texts(d.bar()), [None, None, None])
 
     def test_two_previous_words_guide_the_guess(self):
         w = pc.Suggester()
@@ -1272,22 +1504,22 @@ class KeyboardTests(unittest.TestCase):
         d = pc.Draft(w)
         d.set("Please make the ")
         slots = d.bar()
-        self.assertEqual((slots[3].text, slots[3].kind), ("paddle a little bit", "phrase"))
+        self.assertEqual((slots[2].text, slots[2].kind), ("paddle a little bit", "phrase"))
         self.assertEqual(slots[1].text, "paddle")      # and the next word fits it
-        d.pick(slots[3])
+        d.pick(slots[2])
         self.assertEqual(d.text, "Please make the paddle a little bit ")
         self.assertEqual(d.bar()[1].text, "smaller")
         d.set("Now shrink the paddle ")     # two words are enough
-        self.assertEqual(d.bar()[3].text, "a little bit smaller.")
+        self.assertEqual(d.bar()[2].text, "a little bit smaller.")
         d.set("Make the pa")                # the start of the phrase's first word
-        self.assertEqual(d.bar()[3].text, "paddle a little bit")
-        d.pick(d.bar()[3])
+        self.assertEqual(d.bar()[2].text, "paddle a little bit")
+        d.pick(d.bar()[2])
         self.assertEqual(d.text, "Make the paddle a little bit ")
         d.set("Make the ba")
-        self.assertNotEqual(d.bar()[3].kind if d.bar()[3] else None, "phrase")
+        self.assertNotEqual(d.bar()[2].kind if d.bar()[2] else None, "phrase")
         w.learn("Get rid of the ball now.")
         d.set("I think of the ")            # "of the" is too common to mean anything
-        self.assertNotEqual(d.bar()[3].kind if d.bar()[3] else None, "phrase")
+        self.assertNotEqual(d.bar()[2].kind if d.bar()[2] else None, "phrase")
         loaded = pc.Suggester(str(self.d.cfg / "words.json"))
         self.assertEqual(loaded.phrase(["now", "shrink", "the", "paddle"]),
                          "a little bit smaller.")
@@ -1351,7 +1583,7 @@ class KeyboardTests(unittest.TestCase):
             end = time.time() + 5
             while app.guesser.get("make the ", "") is None and time.time() < end:
                 time.sleep(0.01)
-            self.assertEqual(texts(app.bar_slots()), ["game", "speed lives", "same", "first"])
+            self.assertEqual(texts(app.bar_slots()), ["game", "speed lives", "same"])
             app.field.type("s")             # they still count for the word being typed
             self.assertEqual(app.bar_slots()[1].text, "speed lives")
             app.settings["claude_guesses"] = False
