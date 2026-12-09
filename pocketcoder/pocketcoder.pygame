@@ -14,7 +14,8 @@ with A (or B to say no). Answers stream in on the screen as they are written.
 The agent talks to the Claude API (https://api.anthropic.com) directly over
 HTTPS with Python's standard library, so nothing has to be installed on the
 device. It needs Wi-Fi and an API key in /userdata/system/.pocketcoder/api_key
-(or ANTHROPIC_API_KEY in the environment).
+(or ANTHROPIC_API_KEY in the environment). The menu's Coding API can point
+the agent at an OpenAI-compatible server of your own instead.
 
 What Claude may do:
   * read files under /userdata (never the .pocketcoder folder with the key),
@@ -48,14 +49,17 @@ Y (Tab on a desktop keyboard) takes the middle one, or move up past the
 number row and pick one with A; Y switches capitals only when the bar is
 empty. Suggestions learn the words you send and the chat's words; between
 words Claude Haiku also guesses from the whole draft (menu: Word guesses; the
-menu's Word-guess API points the guesses at a server of your own).
+menu's Word-guess API points the guesses at a server of your own). The menu's
+Coding API does the same for the coding itself: an OpenAI-compatible server
+of your own (LM Studio, Ollama, vLLM, ...) can answer the agent instead of
+Claude, and then no Anthropic key is needed.
 
 Command line:
   --windowed            run in a window instead of fullscreen
   --headless            no video/audio output (for testing)
   --screenshot FILE     render a screen to FILE and exit
   --screen NAME         screen for --screenshot: chat, compose, approve, menu,
-                        setup, guessapi, gmodes
+                        setup, guessapi, capi, gmodes
   --demo                fill the screens with demo data
   --workspace DIR       folder Claude may change, where commands run (default
                         /userdata/roms/pygame)
@@ -541,8 +545,10 @@ class Api:
         except Exception:
             pass
 
-    def stream(self, body, builder):
-        self.cancelled = False
+    def endpoint(self, body):
+        return self.url
+
+    def headers(self, body):
         headers = {
             "content-type": "application/json",
             "x-api-key": self.key,
@@ -552,8 +558,15 @@ class Api:
         }
         if "fallbacks" in body:
             headers["anthropic-beta"] = FALLBACK_BETA
-        req = urllib.request.Request(self.url, data=json.dumps(body).encode("utf-8"),
-                                     headers=headers, method="POST")
+        return headers
+
+    def events(self, resp):
+        return parse_sse(resp)
+
+    def _open(self, body):
+        req = urllib.request.Request(self.endpoint(body),
+                                     data=json.dumps(body).encode("utf-8"),
+                                     headers=self.headers(body), method="POST")
         try:
             resp = urllib.request.urlopen(req, timeout=self.timeout, context=self.ctx)
         except urllib.error.HTTPError as e:
@@ -570,8 +583,13 @@ class Api:
             raise self.net_error(e) from None
         with self.lock:
             self.resp = resp
+        return resp
+
+    def stream(self, body, builder):
+        self.cancelled = False
+        resp = self._open(body)
         try:
-            for event, data in parse_sse(resp):
+            for event, data in self.events(resp):
                 if self.cancelled:
                     raise Cancelled()
                 builder.feed(event, data)
@@ -631,6 +649,237 @@ class Api:
         if status >= 500:
             return ApiError(f"Claude is busy ({status}); trying again.", status, True, 4.0)
         return ApiError(f"HTTP {status}: {msg}", status)
+
+
+# ------------------------------------------------- OpenAI-compatible servers --
+OPENAI_STOP = {"stop": "end_turn", "tool_calls": "tool_use", "length": "max_tokens",
+               "content_filter": "refusal"}
+
+OPENAI_TOOL_SCHEMAS = {
+    "bash": {
+        "description": "Run a shell command in the workspace folder. Returns the "
+                       "output and the exit code. Commands have no screen.",
+        "parameters": {"type": "object",
+                       "properties": {"command": {"type": "string",
+                                                  "description": "The command to run."}},
+                       "required": ["command"]},
+    },
+    "str_replace_based_edit_tool": {
+        "description": "Read and edit files. Use view before editing to see the "
+                       "current contents.",
+        "parameters": {"type": "object",
+                       "properties": {
+                           "command": {"type": "string",
+                                       "enum": ["view", "create", "str_replace",
+                                                "insert"],
+                                       "description": "view: read a file (optionally "
+                                                      "view_range [start, end]); create: "
+                                                      "write a whole file (file_text); "
+                                                      "str_replace: replace old_str with "
+                                                      "new_str (old_str must match exactly "
+                                                      "once); insert: add insert_text "
+                                                      "after line insert_line."},
+                           "path": {"type": "string",
+                                    "description": "The file or folder."},
+                           "view_range": {"type": "array", "items": {"type": "integer"},
+                                          "description": "[start, end] lines to view."},
+                           "file_text": {"type": "string"},
+                           "old_str": {"type": "string"},
+                           "new_str": {"type": "string"},
+                           "insert_line": {"type": "integer"},
+                           "insert_text": {"type": "string"},
+                       },
+                       "required": ["command", "path"]},
+    },
+}
+
+
+def openai_tool(tool):
+    """One Anthropic tool as an OpenAI function definition."""
+    name = tool.get("name") or ""
+    spec = OPENAI_TOOL_SCHEMAS.get(name) or {
+        "description": name,
+        "parameters": {"type": "object", "properties": {}},
+    }
+    return {"type": "function", "function": {"name": name, **spec}}
+
+
+def openai_request(body, model):
+    """An Anthropic Messages body as an OpenAI chat/completions request.
+
+    Thinking blocks and the Anthropic-only fields (effort, caching, fallbacks)
+    are dropped; tool_use blocks become tool_calls and tool_result blocks
+    become tool messages, which is all the agent loop needs."""
+    messages = []
+    system = body.get("system")
+    if isinstance(system, str) and system.strip():
+        messages.append({"role": "system", "content": system})
+    for msg in body.get("messages") or []:
+        content = msg.get("content")
+        if isinstance(content, str):
+            messages.append({"role": msg.get("role"), "content": content})
+            continue
+        text, calls, results = [], [], []
+        for block in content or []:
+            kind = block.get("type")
+            if kind == "text":
+                text.append(block.get("text", ""))
+            elif kind == "tool_use":
+                calls.append({"id": block.get("id") or f"call_{len(calls)}",
+                              "type": "function",
+                              "function": {"name": block.get("name", ""),
+                                           "arguments":
+                                               json.dumps(block.get("input") or {})}})
+            elif kind == "tool_result":
+                out = block.get("content")
+                if isinstance(out, list):
+                    out = "\n".join(b.get("text", "") for b in out if isinstance(b, dict))
+                results.append({"role": "tool",
+                                "tool_call_id": block.get("tool_use_id") or "",
+                                "content": "" if out is None else str(out)})
+        if msg.get("role") == "assistant":
+            out = {"role": "assistant", "content": "\n".join(text) or None}
+            if calls:
+                out["tool_calls"] = calls
+            messages.append(out)
+        else:
+            if text:
+                messages.append({"role": "user", "content": "\n".join(text)})
+            messages.extend(results)
+    req = {"model": model, "max_tokens": body.get("max_tokens"), "stream": True,
+           "stream_options": {"include_usage": True}, "messages": messages}
+    if body.get("tools"):
+        req["tools"] = [openai_tool(t) for t in body["tools"]]
+    return req
+
+
+def openai_events(lines, model):
+    """Anthropic-shaped (event, data) pairs from an OpenAI chat-completions
+    stream, so MessageBuilder can't tell the difference. `lines` are the raw
+    SSE lines of the response body."""
+    started = False
+    stop = None
+    usage = {}
+    blocks = {}                  # what is open ("text", "think", ("call", n)) -> index
+    next_index = [0]
+
+    def start(key, block):
+        i = next_index[0]
+        next_index[0] += 1
+        blocks[key] = i
+        return ("content_block_start", {"type": "content_block_start", "index": i,
+                                        "content_block": block})
+
+    def handle(payload):
+        nonlocal started, stop, usage
+        if payload == "[DONE]":
+            return
+        try:
+            chunk = json.loads(payload)
+        except ValueError:
+            return
+        if chunk.get("usage"):
+            usage = {"input_tokens": chunk["usage"].get("prompt_tokens") or 0,
+                     "output_tokens": chunk["usage"].get("completion_tokens") or 0}
+        choices = chunk.get("choices") or []
+        if not choices:
+            return
+        choice = choices[0]
+        delta = choice.get("delta") or {}
+        if not started:
+            started = True
+            yield ("message_start", {"type": "message_start", "message": {
+                "id": "msg_openai", "type": "message", "role": "assistant",
+                "model": model, "content": [], "stop_reason": None, "usage": {}}})
+        if delta.get("content"):
+            if "text" not in blocks:
+                yield start("text", {"type": "text", "text": ""})
+            yield ("content_block_delta", {"type": "content_block_delta",
+                                           "index": blocks["text"],
+                                           "delta": {"type": "text_delta",
+                                                     "text": delta["content"]}})
+        think = delta.get("reasoning_content") or delta.get("reasoning")
+        if think:
+            if "think" not in blocks:
+                yield start("think", {"type": "thinking", "thinking": "",
+                                      "signature": ""})
+            yield ("content_block_delta", {"type": "content_block_delta",
+                                           "index": blocks["think"],
+                                           "delta": {"type": "thinking_delta",
+                                                     "thinking": think}})
+        for call in delta.get("tool_calls") or []:
+            n = call.get("index", 0)
+            if ("call", n) not in blocks:
+                fn = call.get("function") or {}
+                yield start(("call", n), {"type": "tool_use",
+                                          "id": call.get("id") or f"call_{n}",
+                                          "name": fn.get("name") or "", "input": {}})
+            args = (call.get("function") or {}).get("arguments")
+            if args:
+                yield ("content_block_delta", {"type": "content_block_delta",
+                                               "index": blocks[("call", n)],
+                                               "delta": {"type": "input_json_delta",
+                                                         "partial_json": args}})
+        reason = choice.get("finish_reason")
+        if reason and stop is None:
+            stop = OPENAI_STOP.get(reason, "end_turn")
+            for key in list(blocks):
+                yield ("content_block_stop", {"type": "content_block_stop",
+                                              "index": blocks.pop(key)})
+
+    data = []
+    for raw in lines:
+        line = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw
+        line = line.rstrip("\r\n")
+        if line.startswith("data:"):
+            data.append(line[5:].lstrip(" "))
+        elif not line:
+            if data:
+                yield from handle("\n".join(data))
+                data = []
+        # event: lines and comments mean nothing in an OpenAI stream
+    if data:
+        yield from handle("\n".join(data))
+    if started:
+        yield ("message_delta", {"type": "message_delta",
+                                 "delta": {"stop_reason": stop or "end_turn"},
+                                 "usage": usage})
+        yield ("message_stop", {"type": "message_stop"})
+
+
+class OpenAiApi(Api):
+    """The agent against an OpenAI-compatible server of your own (menu: Coding
+    API). The agent keeps building Anthropic-shaped bodies: openai_request
+    turns one into a chat/completions request and openai_events turns the
+    reply back into Anthropic stream events, so the agent loop never knows
+    the difference."""
+
+    def __init__(self, key, url, model, timeout=300):
+        super().__init__(key, url, timeout)
+        self.model = model
+
+    def endpoint(self, body):
+        return guess_endpoint(self.url)
+
+    def stream(self, body, builder):
+        return super().stream(openai_request(body, self.model), builder)
+
+    def headers(self, body):
+        headers = {"content-type": "application/json", "user-agent": UA,
+                   "accept": "text/event-stream"}
+        if self.key:
+            headers["authorization"] = "Bearer " + self.key
+        return headers
+
+    def events(self, resp):
+        return openai_events(resp, self.model)
+
+    def net_error(self, reason):
+        text = str(reason)
+        if isinstance(reason, ssl.SSLError) or "CERTIFICATE" in text.upper():
+            return ApiError("Secure connection failed. Check the date and time in "
+                            "Knulli's system settings.")
+        return ApiError(f"Can't reach {self.url}. Is the server running?", retry=True)
 
 
 # ---------------------------------------------------------------- transcript -
@@ -1005,6 +1254,7 @@ class Agent:
         self.effort = effort
         self.messages = []
         self.cost = 0.0
+        self.price = PRICE               # the app zeroes this on your own server
         self.last_input = 0
         self.running = False
         self.status = ""
@@ -1249,7 +1499,7 @@ class Agent:
                 self.status = "Thinking"
                 msg, shown = self._request()
                 usage = msg.get("usage") or {}
-                self.cost += message_cost(usage)
+                self.cost += message_cost(usage, self.price)
                 self.last_input = sum(usage.get(k) or 0 for k in (
                     "input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
                 stop = msg.get("stop_reason")
@@ -2893,6 +3143,7 @@ class App:
         self.own_draft = ("", 0)           # the user's text from before L1 / R1, and cursor
         self.scroll = 0                   # rows up from the newest line
         self.menu_sel = 0
+        self.menu_page = "main"            # "main" or the "words" submenu
         self.menu_return = "chat"          # the screen the menu goes back to
         self.toast = None
         self.was_running = False
@@ -2902,8 +3153,12 @@ class App:
                                background=not headless)
         self.settings = {"claude_guesses": True, "autocorrect": True, "auto_edits": False,
                          "auto_commands": False,
-                         "guess_url": "", "guess_key": "", "guess_model": ""}
-        self.gapi_sel = 0                    # the word-guess API screen
+                         "guess_use_api": False,
+                         "guess_url": "", "guess_key": "", "guess_model": "",
+                         "code_use_api": False,
+                         "code_url": "", "code_key": "", "code_model": ""}
+        self.api_kind = "guess"              # the API screen open: "guess" or "code"
+        self.gapi_sel = 0                    # the guess/coding API screen
         self.gapi_edit = None                # field being typed, or None
         self.gapi_buf = ""                   # the field's text while typing
         self.gmodels = None                  # models the guess server offers
@@ -2924,11 +3179,13 @@ class App:
 
     def start_agent(self):
         self.key = read_key(self.config_dir)
-        if not self.key:
+        if not self.key and not (self.settings["code_use_api"]
+                                 and self.settings["code_url"].strip()):
             self.state = "setup"
             return False
-        self.agent = Agent(Api(self.key, self.api_url), self.transcript, self.workspace,
+        self.agent = Agent(self.make_api(), self.transcript, self.workspace,
                            self.read_root, self.config_dir)
+        self.set_price()
         self.agent.load()
         self.agent.auto_edits = self.settings["auto_edits"]
         self.agent.auto_commands = self.settings["auto_commands"]
@@ -2938,13 +3195,44 @@ class App:
         self.state = "chat"
         return True
 
+    def make_api(self):
+        """The agent's API: Claude, or an OpenAI-compatible server of your own."""
+        url = self.settings["code_url"].strip()
+        if self.settings["code_use_api"] and url:
+            return OpenAiApi(self.settings["code_key"].strip(), url,
+                             self.settings["code_model"].strip() or "default")
+        return Api(self.key, self.api_url)
+
+    def set_price(self):
+        """Your own server is not billed per token; Claude is."""
+        self.agent.price = (0.0, 0.0, 0.0, 0.0) \
+            if self.settings["code_use_api"] and self.settings["code_url"].strip() else PRICE
+
+    def retarget_agent(self):
+        """The Coding API settings changed: point the agent at them."""
+        a = self.agent
+        if a is None:
+            return
+        if a.running:
+            self.say("Stop Claude first (B).")
+            return
+        a.api = self.make_api()
+        self.set_price()
+
+    def apply_api_settings(self):
+        """The API screen changed: guesses or coding use the new settings."""
+        if self.api_kind == "guess":
+            self.configure_guesser()
+        else:
+            self.retarget_agent()
+
     def configure_guesser(self):
         """Word guesses from Claude Haiku, or from the app's own server when one
         is set (menu: Word-guess API)."""
         def stopped(why):
             log(self.config_dir, "Word guesses stopped: " + why)
         url = self.settings["guess_url"].strip()
-        if url:
+        if self.settings["guess_use_api"] and url:
             self.guesser = Guesser(self.settings["guess_key"], url=url, on_stop=stopped,
                                    custom_model=self.settings["guess_model"])
         else:
@@ -2967,6 +3255,11 @@ class App:
                     self.settings[name] = saved.strip()
         except (OSError, ValueError, AttributeError):
             pass
+        # older installs: a filled URL meant the custom API was in use
+        if not self.settings["guess_use_api"] and self.settings["guess_url"]:
+            self.settings["guess_use_api"] = True
+        if not self.settings["code_use_api"] and self.settings["code_url"]:
+            self.settings["code_use_api"] = True
 
     def allow_all_changed(self):
         """Y on an approval card turned an "Allow all" switch on (worker thread)."""
@@ -3272,7 +3565,8 @@ class App:
         while self.running:
             if not self.headless:
                 self.input.text_mode = (self.state == "compose"
-                                        or (self.state == "guessapi" and self.gapi_edit))
+                                        or (self.state in ("guessapi", "capi")
+                                            and self.gapi_edit))
                 self.input.poll()
                 if self.input.quit or self.input.quit_combo():
                     break
@@ -3350,6 +3644,7 @@ class App:
     def open_menu(self):
         self.menu_return = self.state if self.state == "compose" else "chat"
         self.menu_sel = 0
+        self.menu_page = "main"
         self.state = "menu"
         self.snd.play("move")
 
@@ -3743,6 +4038,19 @@ class App:
     # ---------------------------------------------------------- menu
     def menu_items(self):
         a = self.agent
+        if self.menu_page == "words":
+            return [
+                ("up", "Back to the menu", ""),
+                ("guesses", f"Word guesses: {'on' if self.settings['claude_guesses'] else 'off'}",
+                 "Haiku, or your own API below, guesses the next word"),
+                ("gapi", "Word-guess API", "guesses come from Claude Haiku"
+                 if not self.settings["guess_use_api"] else "guesses come from your own server"),
+                ("autocorrect", f"Autocorrect: {'on' if self.settings['autocorrect'] else 'off'}",
+                 "a space fixes the gold word; B right after undoes it"),
+            ]
+        st = self.settings
+        words = ", ".join([f"guesses {'on' if st['claude_guesses'] else 'off'}",
+                           f"autocorrect {'on' if st['autocorrect'] else 'off'}"])
         return [
             ("back", "Back to the keyboard" if self.menu_return == "compose"
              else "Back to the chat", ""),
@@ -3752,12 +4060,9 @@ class App:
              "skip the approval card for file changes"),
             ("commands", f"Allow all commands: {'on' if a.auto_commands else 'off'}",
              "skip the approval card for commands"),
-            ("guesses", f"Word guesses: {'on' if self.settings['claude_guesses'] else 'off'}",
-             "Haiku, or your own API below, guesses the next word"),
-            ("gapi", "Word-guess API", self.settings["guess_url"]
-             or "word guesses come from Claude Haiku"),
-            ("autocorrect", f"Autocorrect: {'on' if self.settings['autocorrect'] else 'off'}",
-             "a space fixes the gold word; B right after undoes it"),
+            ("words", "Word guessing", words),
+            ("capi", "Coding API", "coding runs on Claude"
+             if not self.settings["code_use_api"] else "coding runs on your own server"),
             ("quit", "Quit", "the chat is saved"),
         ]
 
@@ -3776,6 +4081,10 @@ class App:
             n = EFFORTS.index(a.effort) + (1 if i.hit("right") else -1)
             a.effort = EFFORTS[clamp(n, 0, len(EFFORTS) - 1)]
             self.snd.play("move")
+        if i.hit("b") and self.menu_page == "words":
+            self.close_words_menu()
+            self.snd.play("back")
+            return
         if i.hit("b", "select", "menu"):
             self.state = self.menu_return
             self.snd.play("back")
@@ -3784,6 +4093,11 @@ class App:
             return
         if key == "back":
             self.state = self.menu_return
+        elif key == "words":
+            self.menu_page = "words"
+            self.menu_sel = 1
+        elif key == "up":
+            self.close_words_menu()
         elif key == "new":
             if a.new_chat():
                 self.scroll = 0
@@ -3807,6 +4121,9 @@ class App:
         elif key == "gapi":
             self.open_guessapi()
             return
+        elif key == "capi":
+            self.open_capi()
+            return
         elif key == "autocorrect":
             self.settings["autocorrect"] = not self.settings["autocorrect"]
             self.field.autocorrect = self.settings["autocorrect"]
@@ -3814,6 +4131,11 @@ class App:
         elif key == "quit":
             self.running = False
         self.snd.play("ok")
+
+    def close_words_menu(self):
+        """From the word-guessing submenu back to the main menu, on its entry."""
+        self.menu_page = "main"
+        self.menu_sel = [k for k, _, _ in self.menu_items()].index("words")
 
     def draw_menu(self):
         getattr(self, "draw_" + self.menu_return)()
@@ -3829,7 +4151,8 @@ class App:
         rect = pygame.Rect(110, top, W - 220, height)
         pygame.draw.rect(s, C_PANEL, rect, border_radius=14)
         pygame.draw.rect(s, C_LINE, rect, 1, border_radius=14)
-        self.text("MENU", 12, C_DIM, (rect.x + 20, rect.y + 14), bold=True)
+        title = "MENU / WORD GUESSING" if self.menu_page == "words" else "MENU"
+        self.text(title, 12, C_DIM, (rect.x + 20, rect.y + 14), bold=True)
         for n, (key, label, sub) in enumerate(items):
             r = pygame.Rect(rect.x + 10, rect.y + 34 + n * pitch, rect.w - 20, pitch - 4)
             if n == self.menu_sel:
@@ -3840,39 +4163,71 @@ class App:
                 self.text(sub, 12, C_DIM, (r.x + 14, r.y + pitch // 2 + 1))
         self.footer([("A", "choose"), ("B", "back")])
 
-    # ---------------------------------------------------------- word-guess API
-    GAPI_FIELDS = (("guess_url", "Server URL"), ("guess_key", "API key"),
+    # ------------------------------------------------- guess and coding API
+    GAPI_FIELDS = (("guess_use_api", "Use custom API"),
+                   ("guess_url", "Server URL"), ("guess_key", "API key"),
                    ("guess_model", "Model"))
+    CAPI_FIELDS = (("code_use_api", "Use custom API"),
+                   ("code_url", "Server URL"), ("code_key", "API key"),
+                   ("code_model", "Model"))
+
+    def api_fields(self):
+        return self.GAPI_FIELDS if self.api_kind == "guess" else self.CAPI_FIELDS
+
+    def api_state(self):
+        return "guessapi" if self.api_kind == "guess" else "capi"
 
     def open_guessapi(self):
+        self.open_apiscreen("guess")
+
+    def open_capi(self):
+        self.open_apiscreen("code")
+
+    def open_apiscreen(self, kind):
+        self.api_kind = kind
         self.gapi_sel = 0
         self.gapi_edit = None
         self.gapi_buf = ""
         self.kb.shift = False
         self.kb.row, self.kb.col = 3, 0
-        self.state = "guessapi"
+        self.state = self.api_state()
         self.snd.play("ok")
 
     def handle_guessapi(self):
+        self.handle_apiscreen()
+
+    def handle_capi(self):
+        self.handle_apiscreen()
+
+    def handle_apiscreen(self):
         i = self.input
         if self.gapi_edit:
             self.handle_gapi_edit()
             return
         if i.hit("up"):
-            self.gapi_sel = (self.gapi_sel - 1) % len(self.GAPI_FIELDS)
+            self.gapi_sel = (self.gapi_sel - 1) % len(self.api_fields())
             self.snd.play("move")
         if i.hit("down"):
-            self.gapi_sel = (self.gapi_sel + 1) % len(self.GAPI_FIELDS)
+            self.gapi_sel = (self.gapi_sel + 1) % len(self.api_fields())
             self.snd.play("move")
         if i.hit("b", "start", "select", "menu"):
             self.save_settings()
-            self.configure_guesser()
-            self.state = self.menu_return
+            self.apply_api_settings()
+            if self.api_kind == "guess":       # back to the word-guessing submenu
+                self.menu_page = "words"
+                self.menu_sel = 2
+                self.state = "menu"
+            else:
+                self.state = self.menu_return
             self.snd.play("back")
             return
         if i.hit("a"):
-            name = self.GAPI_FIELDS[self.gapi_sel][0]
-            if name == "guess_model" and self.settings["guess_url"]:
+            name = self.api_fields()[self.gapi_sel][0]
+            if name.endswith("_use_api"):
+                self.settings[name] = not self.settings[name]
+                self.save_settings()
+                self.apply_api_settings()
+            elif name.endswith("_model") and self.settings[name.rsplit("_", 1)[0] + "_url"]:
                 self.open_gmodels()
             else:
                 self.gapi_edit = name
@@ -3916,15 +4271,18 @@ class App:
             self.snd.play("back")
 
     def gapi_done(self):
-        """The finished field becomes the setting, and guesses switch over."""
+        """The finished field becomes the setting, and the new server takes over."""
         self.settings[self.gapi_edit] = self.gapi_buf.strip()
         self.gapi_edit = None
         self.save_settings()
-        self.configure_guesser()
+        self.apply_api_settings()
         self.snd.play("ok")
 
     def open_gmodels(self):
-        """Offer the models the guess server lists (GET /models)."""
+        """Offer the models the server lists (GET /models)."""
+        kind = self.api_kind
+        url = self.settings[kind + "_url"]
+        key = self.settings[kind + "_key"]
         self.state = "gmodes"
         self.gmodels = None
         self.gmodels_err = ""
@@ -3932,8 +4290,7 @@ class App:
 
         def work():
             try:
-                self.gmodels = fetch_models(self.settings["guess_url"],
-                                            self.settings["guess_key"])
+                self.gmodels = fetch_models(url, key)
             except ApiError as e:
                 self.gmodels_err = str(e)
             except Exception as e:                       # never take the app down
@@ -3943,6 +4300,7 @@ class App:
 
     def handle_gmodes(self):
         i = self.input
+        kind = self.api_kind
         models = self.gmodels or []
         if i.hit("up") and models:
             self.gmodel_sel = (self.gmodel_sel - 1) % len(models)
@@ -3952,52 +4310,70 @@ class App:
             self.snd.play("move")
         if i.hit("a"):
             if models:
-                self.settings["guess_model"] = models[self.gmodel_sel]
+                self.settings[kind + "_model"] = models[self.gmodel_sel]
                 self.gapi_sel = 2
                 self.save_settings()
-                self.configure_guesser()
-                self.state = "guessapi"
+                self.apply_api_settings()
+                self.state = self.api_state()
                 self.snd.play("ok")
             elif self.gmodels is not None:     # nothing to pick: type it by hand
-                self.state = "guessapi"
+                self.state = self.api_state()
                 self.gapi_sel = 2
-                self.gapi_edit = "guess_model"
-                self.gapi_buf = self.settings["guess_model"]
+                self.gapi_edit = kind + "_model"
+                self.gapi_buf = self.settings[kind + "_model"]
                 self.snd.play("back")
         if i.hit("b", "select", "menu"):
-            self.state = "guessapi"
+            self.state = self.api_state()
             self.snd.play("back")
 
     def draw_guessapi(self):
-        self.chrome("Word guesses")
+        self.draw_apiscreen("Word guesses",
+                            "Guesses come from Claude Haiku, or from your own server:",
+                            "(empty: Claude Haiku)")
+
+    def draw_capi(self):
+        self.draw_apiscreen("Coding API",
+                            "Coding runs on Claude, or on your own server:",
+                            "(empty: Claude)")
+
+    def draw_apiscreen(self, title, note, empty_url):
+        self.chrome(title)
         s = self.screen
-        box = pygame.Rect(16, TOP_H + 10, W - 32, 150)
+        box = pygame.Rect(16, TOP_H + 10, W - 32, 188)
         pygame.draw.rect(s, C_PANEL, box, border_radius=12)
         pygame.draw.rect(s, C_LINE, box, 1, border_radius=12)
-        self.text("Guesses come from Claude Haiku, or from your own server:",
-                  13, C_DIM2, (box.x + 14, box.y + 12))
+        self.text(note, 13, C_DIM2, (box.x + 14, box.y + 12))
         mono = self.font(14, mono=True)
-        for n, (name, label) in enumerate(self.GAPI_FIELDS):
+        kind = self.api_kind
+        for n, (name, label) in enumerate(self.api_fields()):
             r = pygame.Rect(box.x + 10, box.y + 32 + n * 38, box.w - 20, 34)
             on = n == self.gapi_sel and not self.gapi_edit
             editing = self.gapi_edit == name
             if on or editing:
                 pygame.draw.rect(s, C_SEL, r, border_radius=9)
                 pygame.draw.rect(s, C_ACCENT, r, 2, border_radius=9)
-            value = self.gapi_buf if editing else self.settings[name]
-            if value:
-                shown = value
-            elif name == "guess_url":
-                shown = "(empty: Claude Haiku)"
-            elif name == "guess_model" and self.settings["guess_url"]:
-                shown = "(pick from the server)"
+            if name.endswith("_use_api"):
+                value = ""
+                on_off = "on" if self.settings[name] else "off"
+                color = C_ADD if self.settings[name] else C_TEXT
+            elif self.settings[name]:
+                value = self.gapi_buf if editing else self.settings[name]
+                color = C_TEXT
+            elif name == kind + "_url":
+                value = empty_url
+                color = C_TEXT if self.settings[kind + "_use_api"] else C_DIM
+            elif name.endswith("_model") and self.settings[kind + "_url"]:
+                value = "(pick from the server)"
+                color = C_DIM
             else:
-                shown = "(not set)"
+                value = "(not set)"
+                color = C_TEXT if self.settings[kind + "_use_api"] else C_DIM
             self.text(label, 13, C_TEXT if on or editing else C_DIM2,
                       (r.x + 12, r.y + 4), bold=on or editing)
+            shown = on_off if name.endswith("_use_api") else value
             shown += "▏" if editing and int(time.time() * 2) % 2 == 0 else ""
-            self.text(ellipsize(mono, shown, r.w - 24), 14,
-                      C_TEXT if value or editing else C_DIM, (r.x + 12, r.y + 19), mono=True)
+            self.text(ellipsize(mono, shown, r.w - 24), 14, color,
+                      (r.x + 12, r.y + 19), mono=not name.endswith("_use_api"))
         if self.gapi_edit:
             self.draw_keys()
             self.footer([("A", "type"), ("B", "delete"), ("X", "space"),
@@ -4006,14 +4382,16 @@ class App:
             self.footer([("A", "open"), ("B", "back"), ("START", "save & back")])
 
     def draw_gmodes(self):
-        self.chrome("Word guesses / models")
+        kind = self.api_kind
+        title = "Word guesses / models" if kind == "guess" else "Coding API / models"
+        self.chrome(title)
         s = self.screen
         rect = pygame.Rect(110, TOP_H + 12, W - 220, H - FOOT_H - TOP_H - 32)
         pygame.draw.rect(s, C_PANEL, rect, border_radius=14)
         pygame.draw.rect(s, C_LINE, rect, 1, border_radius=14)
         models = self.gmodels
         if models is None and not self.gmodels_err:
-            self.text("Loading models from " + self.settings["guess_url"], 14, C_TEXT2,
+            self.text("Loading models from " + self.settings[kind + "_url"], 14, C_TEXT2,
                       rect.center, "center")
         elif self.gmodels_err or not models:
             reason = self.gmodels_err or "The server lists no models."
@@ -4022,7 +4400,7 @@ class App:
             self.text("A: type the model name by hand", 13, C_DIM2,
                       (rect.x + 16, rect.y + 42))
         else:
-            self.text(ellipsize(self.font(12), self.settings["guess_url"], rect.w - 32),
+            self.text(ellipsize(self.font(12), self.settings[kind + "_url"], rect.w - 32),
                       12, C_DIM, (rect.x + 16, rect.y + 10))
             start = clamp(self.gmodel_sel - 3, 0, max(0, len(models) - 8))
             mono = self.font(14, mono=True)
@@ -4032,7 +4410,7 @@ class App:
                 if sel:
                     pygame.draw.rect(s, C_SEL, r, border_radius=8)
                     pygame.draw.rect(s, C_ACCENT, r, 2, border_radius=8)
-                mark = "  ←" if model == self.settings["guess_model"] else ""
+                mark = "  ←" if model == self.settings[kind + "_model"] else ""
                 self.text(ellipsize(mono, model + mark, r.w - 16), 14,
                           C_TEXT if sel else C_TEXT2, (r.x + 10, r.centery), "midleft",
                           mono=True)
@@ -4101,6 +4479,11 @@ class App:
             self.settings["guess_url"] = "http://127.0.0.1:8000/v1"
             self.settings["guess_key"] = "sk-demo-key"
             self.settings["guess_model"] = "qwen2.5-coder-7b"
+        if screen == "capi":
+            self.api_kind = "code"
+            self.settings["code_url"] = "http://127.0.0.1:8000/v1"
+            self.settings["code_key"] = "sk-demo-key"
+            self.settings["code_model"] = "qwen2.5-coder-7b"
         if screen == "gmodes":
             self.gmodels = ["qwen2.5-coder-7b", "qwen2.5-coder-3b-instruct",
                             "llama-3.1-8b-instruct", "mistral-7b-instruct"]
@@ -4155,6 +4538,8 @@ def main(argv):
         app.setup_demo(opt("--screen", "chat"))
     elif shot and opt("--screen"):
         app.state = opt("--screen")
+        if app.state == "capi":
+            app.api_kind = "code"
 
     if shot:
         app.draw()
