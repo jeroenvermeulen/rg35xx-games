@@ -1,0 +1,57 @@
+{
+    "version": "2.0.0",
+    "tasks": [
+        {
+            "label": "Neon Bricks: windowed",
+            "type": "shell",
+            "command": ".venv/bin/python neonbricks/neonbricks.pygame --windowed",
+            "problemMatcher": []
+        },
+        {
+            "label": "Neon Bricks: autoplay",
+            "type": "shell",
+            "command": ".venv/bin/python neonbricks/neonbricks.pygame --windowed --autoplay",
+            "problemMatcher": []
+        },
+        {
+            "label": "Neon Bricks: autoplay 10x speed",
+            "type": "shell",
+            "command": ".venv/bin/python neonbricks/neonbricks.pygame --windowed --autoplay --speed 10",
+            "problemMatcher": []
+        },
+        {
+            "label": "Neon Bricks: headless",
+            "type": "shell",
+            "command": ".venv/bin/python neonbricks/neonbricks.pygame --headless --autoplay --frames 600",
+            "problemMatcher": []
+        },
+        {
+            "label": "Neon Bricks: screenshot",
+            "type": "shell",
+            "command": ".venv/bin/python neonbricks/neonbricks.pygame --screenshot /tmp/neonbricks.png",
+            "problemMatcher": []
+        },
+        {
+            "label": "Deploy: knulli.local",
+            "type": "shell",
+            "command": "SSHPASS=\"$(cat ~/.config/knulli/sshpass)\" KNULLI_HOST=root@knulli.local ./deploy.sh",
+            "problemMatcher": []
+        },
+        {
+            "label": "Deploy: game-joppe.local",
+            "type": "shell",
+            "command": "SSHPASS=\"$(cat ~/.config/knulli/sshpass-225)\" KNULLI_HOST=root@game-joppe.local ./deploy.sh",
+            "problemMatcher": []
+        },
+        {
+            "label": "Tests",
+            "type": "shell",
+            "command": ".venv/bin/python -m unittest discover -s tests -v",
+            "problemMatcher": [],
+            "group": {
+                "kind": "test",
+                "isDefault": true
+            }
+        }
+    ]
+}

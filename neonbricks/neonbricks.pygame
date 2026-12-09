@@ -17,6 +17,8 @@ Command line:
   --windowed            run in a window instead of fullscreen
   --headless            no video/audio output (for testing)
   --autoplay            the computer plays (for testing / demo)
+  --speed N             run the simulation N times per frame (e.g. --speed 10
+                        with --autoplay for a 10x fast demo)
   --frames N            stop after N frames (fixed 60 fps timestep)
   --screenshot FILE     render a gameplay frame to FILE and exit
 """
@@ -571,8 +573,9 @@ class Ball:
 
 # ---------------------------------------------------------------- game -----
 class Game:
-    def __init__(self, screen, autoplay=False, sound=True):
+    def __init__(self, screen, autoplay=False, sound=True, speed=1):
         self.screen = screen
+        self.speed = max(1, speed)
         self.frame = surface(W, H)
         self.clock = pygame.time.Clock()
         self.input = Input()
@@ -760,7 +763,9 @@ class Game:
             self.input.poll()
             if self.input.quit or self.input.quit_combo():
                 break
-            self.update(dt)
+            # sub-steps keep the physics stable at high speeds
+            for _ in range(self.speed):
+                self.update(dt)
             self.draw()
             if pygame.display.get_surface():
                 pygame.display.flip()
@@ -1455,7 +1460,11 @@ def main(argv):
     if not headless:
         pygame.mouse.set_visible(False)
 
-    game = Game(screen, autoplay="--autoplay" in argv, sound=not headless)
+    try:
+        speed = max(1, int(opt("--speed", "1")))
+    except ValueError:
+        speed = 1
+    game = Game(screen, autoplay="--autoplay" in argv, sound=not headless, speed=speed)
     if shot:
         game.screenshot(shot)
     else:
