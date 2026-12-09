@@ -8,13 +8,13 @@
             "problemMatcher": []
         },
         {
-            "label": "Neon Bricks: autoplay",
+            "label": "Neon Bricks: windowed autoplay",
             "type": "shell",
             "command": ".venv/bin/python neonbricks/neonbricks.pygame --windowed --autoplay",
             "problemMatcher": []
         },
         {
-            "label": "Neon Bricks: autoplay 10x speed",
+            "label": "Neon Bricks: windowed autoplay 10x speed",
             "type": "shell",
             "command": ".venv/bin/python neonbricks/neonbricks.pygame --windowed --autoplay --speed 10",
             "problemMatcher": []
@@ -29,6 +29,12 @@
             "label": "Neon Bricks: screenshot",
             "type": "shell",
             "command": ".venv/bin/python neonbricks/neonbricks.pygame --screenshot /tmp/neonbricks.png",
+            "problemMatcher": []
+        },
+        {
+            "label": "Pocket Tracker: windowed",
+            "type": "shell",
+            "command": ".venv/bin/python pockettracker/pockettracker.pygame --windowed",
             "problemMatcher": []
         },
         {

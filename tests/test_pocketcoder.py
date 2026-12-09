@@ -975,6 +975,42 @@ class AppTests(unittest.TestCase):
         self.assertEqual(app.state, "setup")
         app.draw()
 
+    def test_setup_opens_the_coding_api(self):
+        (self.d.cfg / "api_key").unlink()
+        app = self.app()
+        self.assertEqual(app.state, "setup")
+        app.input.pressed = {"a"}
+        app.handle_setup()
+        self.assertEqual(app.state, "capi")      # set one up right here
+        app.input.pressed = {"b"}
+        app.handle_capi()
+        self.assertEqual(app.state, "setup")     # still nothing: back to setup
+
+    def test_a_coding_key_in_the_field_starts_the_app(self):
+        (self.d.cfg / "api_key").unlink()
+        app = self.app()
+        self.assertEqual(app.state, "setup")
+        app.settings["code_key"] = "sk-own"      # Claude's key in the field
+        self.assertTrue(app.start_agent())
+        self.assertEqual(app.state, "chat")
+        self.assertEqual(app.agent.api.key, "sk-own")
+        self.assertIsNone(app.guesser)          # no key for the guesses
+
+    def test_the_guess_key_field_is_used_for_claude_too(self):
+        app = self.app()
+        app.settings["guess_key"] = "sk-guess"
+        app.configure_guesser()
+        self.assertIsNone(app.guesser.custom_model)     # Claude Haiku
+        self.assertEqual(app.guesser.key, "sk-guess")   # the field, not the file
+        app.settings["guess_key"] = ""
+        app.configure_guesser()
+        self.assertEqual(app.guesser.key, "sk-secret")  # back to the api_key file
+
+    def test_the_old_claude_guesses_switch_migrates(self):
+        (self.d.cfg / "settings.json").write_text('{"claude_guesses": false}')
+        app = self.app()
+        self.assertFalse(app.settings["word_guesses"])
+
     def test_suggestions_complete_the_word_being_typed(self):
         w = pc.Suggester()
         self.assertIn("level", w.suggest("lev"))
@@ -1042,8 +1078,8 @@ class AppTests(unittest.TestCase):
         app.menu_sel = [k for k, *_ in app.menu_items()].index("guesses")
         app.input.pressed = {"a"}
         app.handle_menu()
-        self.assertFalse(app.settings["claude_guesses"])
-        self.assertFalse(self.app().settings["claude_guesses"])
+        self.assertFalse(app.settings["word_guesses"])
+        self.assertFalse(self.app().settings["word_guesses"])
 
     def test_the_guess_api_opens_from_the_menu(self):
         app = self.app()
@@ -1566,8 +1602,8 @@ class KeyboardTests(unittest.TestCase):
         path.write_text("{broken")
         self.assertEqual(pc.Suggester(str(path)).history, [])
 
-    # ---------------------------------------------------------- Claude's guesses
-    def test_claude_guesses_come_first_once_the_cursor_rests(self):
+    # ---------------------------------------------------------- the word guesser's guesses
+    def test_api_guesses_come_first_once_the_cursor_rests(self):
         fake = FakeApi([guess_reply("speed lives")])
         try:
             app = self.app()
@@ -1586,7 +1622,7 @@ class KeyboardTests(unittest.TestCase):
             self.assertEqual(texts(app.bar_slots()), ["game", "speed lives", "same"])
             app.field.type("s")             # they still count for the word being typed
             self.assertEqual(app.bar_slots()[1].text, "speed lives")
-            app.settings["claude_guesses"] = False
+            app.settings["word_guesses"] = False
             app.set_draft("make the ")
             self.assertEqual(app.bar_slots()[1].text, "game")
             app.set_draft("make the lev")   # finishing a word: never asks

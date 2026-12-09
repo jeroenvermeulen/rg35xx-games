@@ -16,6 +16,18 @@ downloads Modland's file index once and searches it on the handheld.
 
     python3 pockettracker.pygame --windowed
     python3 pockettracker.pygame --screenshot shot.png --play samples/pocket_overture.mod --at 20
+
+Command line:
+  --help                show this help and exit
+  --windowed            run in a window instead of fullscreen
+  --headless            no video/audio output (for testing)
+  --play FILE           play a module file right away
+  --at SECONDS          start playback at this position (headless only)
+  --screen STATE        start in this screen state (for testing)
+  --frames N            stop after N frames
+  --screenshot FILE     render the current screen to FILE and exit
+  --data DIR            use DIR for the download cache and settings
+  --offline             don't reach out to Modland
 """
 import bisect
 import ctypes
@@ -2776,6 +2788,10 @@ def vu_color(v):
 
 
 def main(argv):
+    if "--help" in argv or "-h" in argv:
+        print(__doc__.strip())
+        return
+
     def opt(name, default=None):
         if name in argv:
             i = argv.index(name)

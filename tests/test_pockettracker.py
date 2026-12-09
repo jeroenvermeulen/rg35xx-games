@@ -3,8 +3,10 @@
 The app is a .pygame file, so it is loaded by path instead of imported. Tests
 that play music need libxmp (Knulli has it; on a Mac: brew install libxmp) and
 are skipped without it."""
+import contextlib
 import filecmp
 import importlib.util
+import io
 import os
 import struct
 import sys
@@ -564,6 +566,17 @@ class SdlOutTest(unittest.TestCase):
         self.assertEqual(player.current().pos, 2)
         player.close()
         self.assertIsNone(self.out.thread)
+
+
+class TestHelp(unittest.TestCase):
+    def test_help_prints_usage_and_exits(self):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            pt.main(["--help"])
+        out = buf.getvalue()
+        self.assertIn("--windowed", out)
+        self.assertIn("--screenshot", out)
+        self.assertIn("--offline", out)
 
 
 if __name__ == "__main__":

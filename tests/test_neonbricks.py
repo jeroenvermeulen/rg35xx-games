@@ -3,7 +3,9 @@
 The app is a .pygame file, so it is loaded by path instead of imported.
 All tests run headless (off-screen surface, sound off) and point the game's
 save file at a temp directory so the repo's save.json is never touched."""
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import sys
@@ -182,6 +184,17 @@ class TestGameplay(NeonBricksTestCase):
     def test_speed_never_below_one(self):
         game = self.make_game(speed=0)
         self.assertEqual(game.speed, 1)
+
+
+class TestHelp(NeonBricksTestCase):
+    def test_help_prints_usage_and_exits(self):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            nb.main(["--help"])
+        out = buf.getvalue()
+        self.assertIn("--windowed", out)
+        self.assertIn("--autoplay", out)
+        self.assertIn("--speed", out)
 
 
 if __name__ == "__main__":

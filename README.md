@@ -4,7 +4,7 @@ Small games and tools for the Anbernic RG35XX-2024 running [Knulli](https://knul
 
 - **Neon Bricks** - a neon brick-breaker in pygame.
 - **ROM Shelf** - browse a ROM catalogue on the handheld and install games, box art included.
-- **Pocket Coder** - a coding agent on the handheld, powered by Claude: ask it to explain, fix or change the games here.
+- **Pocket Coder** - a coding agent on the handheld, powered by Claude or a server of your own: ask it to explain, fix or change the games here.
 - **Pocket Tracker** - a MOD / S3M / XM / IT player with a tracker-style pattern view and scopes; plays songs from Modland.
 - **Retrotrivia** - a retrogaming quiz by lbrpdx that comes with Batocera / Knulli, copied from the device.
 - **Amber's Quest** - a platform game that Pocket Coder made on the handheld.
@@ -263,14 +263,14 @@ python3 -m unittest discover -s tests -v                      # tests
 
 ## Pocket Coder
 
-A coding agent that runs on the handheld itself. Ask Claude to explain, fix or change the games in the Pygame folder, or to make a new one. You type with the on-screen keyboard or pick a ready-made prompt ("Make neonbricks a little harder."). The answer streams onto the screen, and nothing changes on the device until you approve it with A.
+A coding agent that runs on the handheld itself. Ask it to explain, fix or change the games in the Pygame folder, or to make a new one. You type with the on-screen keyboard or pick a ready-made prompt ("Make neonbricks a little harder."). The answer streams onto the screen, and nothing changes on the device until you approve it with A.
 
-It's a small agent written for the device, not Claude Code. Claude Code is a terminal app made for a real keyboard, while this one is built around a gamepad and a 640×480 screen. It talks to the [Claude API](https://platform.claude.com) using only Python's standard library, so nothing has to be installed on the device. It needs Wi-Fi and an API key, and usage is billed to that key. The top bar shows what the current chat has cost so far.
+It's a small agent written for the device, not Claude Code. Claude Code is a terminal app made for a real keyboard, while this one is built around a gamepad and a 640×480 screen. It talks to a language model using only Python's standard library, so nothing has to be installed on the device. Coding runs on the [Claude API](https://platform.claude.com) or on an OpenAI-compatible server of your own (LM Studio, Ollama, vLLM, ...): the menu's **Coding API** picks one, and its API key field holds the key for either. Word guesses work the same way (**Word-guess API**: Claude Haiku, or a server of your own). With Claude it needs Wi-Fi and an API key, and usage is billed to that key; the top bar shows what the current chat has cost so far. A server of your own needs no key file and doesn't bill.
 
 ### Install
 
 ```sh
-export ANTHROPIC_API_KEY=sk-ant-...           # your key, from platform.claude.com
+export ANTHROPIC_API_KEY=sk-ant-...           # only for Claude: your key, from platform.claude.com
 ./pocketcoder/deploy.sh --install-key         # copies the app and the key
 ./pocketcoder/deploy.sh                       # later updates: the key stays
 ./pocketcoder/deploy.sh --adb                 # over USB instead (works with --install-key too)
@@ -278,7 +278,7 @@ export ANTHROPIC_API_KEY=sk-ant-...           # your key, from platform.claude.c
 
 The script copies the app to `/userdata/roms/pygame/pocketcoder/` and adds it to the Pygame `gamelist.xml`, as for ROM Shelf. Look for **Pocket Coder** under **Pygame**. An install under **Tools** from a while ago is moved back, as described for ROM Shelf.
 
-The script checks that the device can reach `api.anthropic.com` over verified HTTPS. Without the script, put the key in `/userdata/system/.pocketcoder/api_key` (one line). The app's setup screen shows how.
+The script checks that the device can reach `api.anthropic.com` over verified HTTPS (only needed when coding runs on Claude). Without the script, put a Claude key in `/userdata/system/.pocketcoder/api_key` (one line), or type it into the menu's **Coding API** screen; the app's setup screen shows how. With a server of your own, skip the key entirely.
 
 ### Controls
 
@@ -287,7 +287,7 @@ The script checks that the device can reach `api.anthropic.com` over verified HT
 | write a message | A / Start | Enter |
 | scroll / page | D-pad, L1 / R1 | arrows, Q / E |
 | jump to the newest line | X | C |
-| stop Claude | B | X |
+| stop the agent | B | X |
 | menu: new chat, effort, auto-approve | Menu or Select (Menu also on the keyboard screen) | Backspace |
 | quit | Select + Start | Backspace + Enter |
 
@@ -302,27 +302,28 @@ On the keyboard screen, A types the highlighted key, B deletes (hold it and, aft
 
 What you send is kept in `words.json` in the config folder (its words, which word follows which, and the last 200 messages), so it carries over to new chats.
 
-When the cursor rests between words for a moment, Pocket Coder also asks Claude Haiku 5.5 for the next word, sending the draft and the last few thousand characters of the chat. Its guesses go first on the bar when they arrive (usually after about a second), so they follow the whole sentence and the conversation, and they still count as you start typing that word. While the bar is highlighted it doesn't change under you until the draft does. These requests cost little (Haiku is $0.10 / $0.50 per million tokens; roughly a third of a cent per message) and are added to the cost in the top bar. **Word guesses** in the menu turns them off. Both switches are kept in `settings.json`.
+When the cursor rests between words for a moment, Pocket Coder also asks the word guesser for the next word, sending the draft and the last few thousand characters of the chat. By default that's Claude Haiku 5.5; **Word-guess API** below points it at a server of your own. Its guesses go first on the bar when they arrive (usually after about a second), so they follow the whole sentence and the conversation, and they still count as you start typing that word. While the bar is highlighted it doesn't change under you until the draft does. With Claude Haiku these requests cost little ($0.10 / $0.50 per million tokens; roughly a third of a cent per message) and are added to the cost in the top bar. **Word guesses** in the menu turns them off. Both switches are kept in `settings.json`.
 
-**Word-guess API** in the menu points the guesses at a server of your own instead of Claude Haiku. Type the base URL (for example `http://127.0.0.1:8000/v1`), the API key and the model with the on-screen keyboard (START finishes a field, SELECT cancels it). The server is asked with the OpenAI-compatible chat completions API: `POST {url}/chat/completions` with `Authorization: Bearer <key>`. For the model, A opens the list the server reports at `GET /models` to pick from; when the list can't be had, A types the name by hand. An empty URL puts the guesses back on Claude Haiku. URL, key and model are kept in `settings.json` like the other switches, a plain JSON file you can edit by hand over SSH or on the SD card (the key sits there in plain text, like the chat does).
+**Word-guess API** in the menu picks where the guesses come from: Claude Haiku, or a server of your own. The **Use custom API** switch picks; the **API key** field holds the key for either (Claude's key, or the server's Bearer token), and with the switch on you also type the base URL (for example `http://127.0.0.1:8000/v1`) and the model with the on-screen keyboard (START finishes a field, SELECT cancels it). The server is asked with the OpenAI-compatible chat completions API: `POST {url}/chat/completions` with `Authorization: Bearer <key>`. For the model, A opens the list the server reports at `GET /models` to pick from; when the list can't be had, A types the name by hand. With the switch off, the guesses run on Claude Haiku and the key field then holds Claude's key (an empty one falls back to the `api_key` file). Everything is kept in `settings.json` like the other switches, a plain JSON file you can edit by hand over SSH or on the SD card (the key sits there in plain text, like the chat does).
 
-**Coding API** in the menu does the same for the coding itself: the agent runs on a server of your own (LM Studio, Ollama, vLLM, anything that speaks the OpenAI-compatible chat completions API with streaming and tool calls) instead of Claude. The same three fields, the same model list from `GET /models`; the request is the same `POST {url}/chat/completions` with `Authorization: Bearer <key>`, with the agent's tools mapped onto OpenAI tool calls. With a URL set, Pocket Coder needs no Anthropic key at all, and the cost in the top bar stays at $0.00 because your own server doesn't bill. An empty URL puts the coding back on Claude. A change takes over at once, unless Claude is mid-turn (then stop it with B first). Like everything else it is kept in `settings.json`.
+**Coding API** in the menu does the same for the coding itself: Claude, or a server of your own (LM Studio, Ollama, vLLM, anything that speaks the OpenAI-compatible chat completions API with streaming and tool calls). The same fields — **Use custom API**, **API key**, **Server URL** and **Model** — and the same model list from `GET /models`; the request is the same `POST {url}/chat/completions` with `Authorization: Bearer <key>`, with the agent's tools mapped onto OpenAI tool calls. With the switch on and a URL set, Pocket Coder needs no Anthropic key at all, and the cost in the top bar stays at $0.00 because your own server doesn't bill. With the switch off, the agent runs on Claude and the key field holds Claude's key (an empty one falls back to the `api_key` file). A change takes over at once, unless the agent is mid-turn (then stop it with B first). Like everything else it is kept in `settings.json`.
 
-The big word list is `pocketcoder/words.txt` (English words, most frequent first), which `deploy.sh` copies next to the app; without it only a few hundred built-in words are known. `tools/make_wordlist.py` makes it from [wordfreq](https://github.com/rspeer/wordfreq) (word data CC BY-SA 4.0); its header says how to run it. L2 / R2 move the text cursor left and right (Home / End on a desktop keyboard), so you can fix a typo mid-sentence: typing and deleting happen at the cursor. Start sends, and Select goes back with the draft kept. On the approval card, A allows, B says no (Claude stops and waits for you), and Y allows every edit, or every command, from then on (the menu has the same switches, **Allow all edits** and **Allow all commands**, to turn them off again). Like **Word guesses**, they are kept in `settings.json` in the config folder, so they stay as you left them when you quit, come back or start a new chat.
+The big word list is `pocketcoder/words.txt` (English words, most frequent first), which `deploy.sh` copies next to the app; without it only a few hundred built-in words are known. `tools/make_wordlist.py` makes it from [wordfreq](https://github.com/rspeer/wordfreq) (word data CC BY-SA 4.0); its header says how to run it. L2 / R2 move the text cursor left and right (Home / End on a desktop keyboard), so you can fix a typo mid-sentence: typing and deleting happen at the cursor. Start sends, and Select goes back with the draft kept. On the approval card, A allows, B says no (the agent stops and waits for you), and Y allows every edit, or every command, from then on (the menu has the same switches, **Allow all edits** and **Allow all commands**, to turn them off again). Like **Word guesses**, they are kept in `settings.json` in the config folder, so they stay as you left them when you quit, come back or start a new chat.
 
-### What Claude can and can't do
+### What the agent can and can't do
 
 - **Read** files under `/userdata`, with one exception: Pocket Coder's own folder, `/userdata/system/.pocketcoder`, which holds the key.
 - **Write** only inside `/userdata/roms/pygame`: the games, ROM Shelf and Pocket Coder itself. An edit to Pocket Coder's own code that wouldn't compile is refused before you're asked, so a typo can't stop it from starting; other mistakes can, and then `./pocketcoder/deploy.sh` or the backup below puts it right. Changes to Pocket Coder take effect the next time you start it. Paths are resolved (including `..` and symlinks) before that check. Every edit asks first. The original file is copied to `/userdata/system/.pocketcoder/backups/<time>/` before the first change in a chat.
 - **Run commands** in the Pygame folder with a 60 second limit. A short list of read-only commands runs without asking: `ls`, `cat`, `grep`, `find`, `head`, `tail`, `wc` and a few more. They must be plain words, with no pipes, redirects, `$`, unquoted globs or paths into the key folder, and a recursive `grep` must stay inside the workspace. Any other command asks first. Commands get no screen (SDL's dummy video and audio drivers), so a game started from a command can't take over the display. The API key is removed from their environment.
 
-The model is Claude Opus 5.5 with adaptive thinking. The menu sets the effort (`low` to `xhigh`, default `medium`). The chat is saved after every turn in `/userdata/system/.pocketcoder/chat.json` and comes back the next time you start the app. "New chat" clears it. Errors go to `pocketcoder.log` in the same folder.
+With Claude, the coding model is Claude Opus 5.5 with adaptive thinking; the menu sets the effort (`low` to `xhigh`, default `medium`). A server of your own runs whatever model you pick. The chat is saved after every turn in `/userdata/system/.pocketcoder/chat.json` and comes back the next time you start the app. "New chat" clears it. Errors go to `pocketcoder.log` in the same folder.
 
 ### Develop
 
 ```sh
 python3 pocketcoder/pocketcoder.pygame --windowed --workspace /tmp/pc/ws \
-    --read-root /tmp/pc --config /tmp/pc/cfg         # needs ANTHROPIC_API_KEY or cfg/api_key
+    --read-root /tmp/pc --config /tmp/pc/cfg         # needs a key: ANTHROPIC_API_KEY,
+                                                     # cfg/api_key, or one in settings.json
 python3 pocketcoder/pocketcoder.pygame --demo --screen approve --screenshot approve.png \
     --config /tmp/pc/cfg                             # render a screen
 python3 -m unittest tests.test_pocketcoder -v        # tests; uses a local fake of the API

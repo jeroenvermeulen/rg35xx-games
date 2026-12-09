@@ -1,23 +1,27 @@
 #!/usr/bin/env python3
 """
-Pocket Coder - a coding agent that lives on the handheld, powered by Claude.
+Pocket Coder - a coding agent that lives on the handheld.
 
 Built for the Anbernic RG35XX-2024 running Knulli, as a game of Knulli's
 "Pygame" system (/userdata/roms/pygame), where it works on the other games,
 ROM Shelf and itself. Runs anywhere pygame 2 is available.
 
 You ask for something ("make Neon Bricks harder", "why did ROM Shelf crash?")
-with the on-screen keyboard or a quick prompt. Claude reads the games in the
+with the on-screen keyboard or a quick prompt. The agent reads the games in the
 Pygame folder, proposes edits and shell commands, and you approve each one
 with A (or B to say no). Answers stream in on the screen as they are written.
 
-The agent talks to the Claude API (https://api.anthropic.com) directly over
-HTTPS with Python's standard library, so nothing has to be installed on the
-device. It needs Wi-Fi and an API key in /userdata/system/.pocketcoder/api_key
-(or ANTHROPIC_API_KEY in the environment). The menu's Coding API can point
-the agent at an OpenAI-compatible server of your own instead.
+The agent talks to a language model over HTTPS with Python's standard library,
+so nothing has to be installed on the device. Coding runs on Claude
+(https://api.anthropic.com) or on an OpenAI-compatible server of your own
+(LM Studio, Ollama, vLLM, ...); the menu's Coding API picks one, and its API
+key field holds the key for either. Word guesses work the same way (menu:
+Word-guess API): Claude Haiku, or a server of your own. With Claude it needs
+Wi-Fi and an API key, in the API screen's key field or in
+/userdata/system/.pocketcoder/api_key (or ANTHROPIC_API_KEY in the
+environment); a server of your own needs no key file.
 
-What Claude may do:
+What the agent may do:
   * read files under /userdata (never the .pocketcoder folder with the key),
   * write files only inside the Pygame folder, each change approved by you
     (Y on the approval card: allow every edit from now on; the menu turns
@@ -36,7 +40,7 @@ Controls                     handheld            keyboard
   scroll                     D-pad up / down     arrow keys
   page up / down             L1 / R1             Q / E
   jump to the newest line    X                   C
-  stop Claude                B                   X
+  stop the agent             B                   X
   menu (new chat, effort)    Menu / Select       Backspace
   quit                       Select + Start      Backspace + Enter
 
@@ -48,11 +52,11 @@ or, after a space, a full stop or at the start, a guess at the next word.
 Y (Tab on a desktop keyboard) takes the middle one, or move up past the
 number row and pick one with A; Y switches capitals only when the bar is
 empty. Suggestions learn the words you send and the chat's words; between
-words Claude Haiku also guesses from the whole draft (menu: Word guesses; the
-menu's Word-guess API points the guesses at a server of your own). The menu's
-Coding API does the same for the coding itself: an OpenAI-compatible server
-of your own (LM Studio, Ollama, vLLM, ...) can answer the agent instead of
-Claude, and then no Anthropic key is needed.
+words a word guesser also guesses from the whole draft (menu: Word guesses).
+Word guesses run on Claude Haiku or on a server of your own (menu:
+Word-guess API), and the menu's Coding API does the same for the coding
+itself: Claude, or an OpenAI-compatible server of your own (LM Studio,
+Ollama, vLLM, ...) answers the agent, and then no Anthropic key is needed.
 
 Command line:
   --windowed            run in a window instead of fullscreen
@@ -61,9 +65,9 @@ Command line:
   --screen NAME         screen for --screenshot: chat, compose, approve, menu,
                         setup, guessapi, capi, gmodes
   --demo                fill the screens with demo data
-  --workspace DIR       folder Claude may change, where commands run (default
+  --workspace DIR       folder the agent may change, where commands run (default
                         /userdata/roms/pygame)
-  --read-root DIR       folder Claude may read (default /userdata)
+  --read-root DIR       folder the agent may read (default /userdata)
   --config DIR          key, saved chat and backups (default
                         /userdata/system/.pocketcoder)
   --frames N            stop after N frames (headless smoke test)
@@ -1507,7 +1511,7 @@ class Agent:
                 if stop == "refusal":
                     for item in shown.values():
                         self.transcript.update(item, cut=True)
-                    self.transcript.add("error", "Claude declined to continue with this "
+                    self.transcript.add("error", "The agent declined to continue with this "
                                         "request. Try asking in a different way.")
                     self.drop_unanswered()
                     break
@@ -1541,7 +1545,7 @@ class Agent:
                 if self.cancel.is_set():
                     raise Cancelled()
                 if stopped:
-                    self.transcript.add("info", "Stopped. Tell Claude what to do instead.")
+                    self.transcript.add("info", "Stopped. Tell the agent what to do instead.")
                     break
             else:
                 self.transcript.add("info", f"Paused after {MAX_STEPS} steps. Send "
@@ -2078,7 +2082,7 @@ class Suggester:
     """Word suggestions for the on-screen keyboard, like a phone's.
 
     Words come from a built-in list (and words.txt), from the chat on screen
-    (game names, identifiers Claude mentioned) and from what the user sent,
+    (game names, identifiers the agent mentioned) and from what the user sent,
     which is kept in `path` so it carries over to new chats. Each message the
     user sends teaches it three things:
 
@@ -2248,7 +2252,7 @@ class Suggester:
     # ---------------------------------------------------------- sources
     def set_chat(self, texts, ver=None, prose=()):
         """Count the words of the chat, and the word pairs of `prose` (what the
-        user and Claude wrote); `ver` skips the work when nothing changed."""
+        user and the agent wrote); `ver` skips the work when nothing changed."""
         if ver is not None and ver == self.chat_ver:
             return
         self.chat_ver = ver
@@ -2560,7 +2564,7 @@ class Draft:
       word is a word from then on;
     - the bar: `bar()`.
 
-    `guesses(before, after)` gives Claude's next-word guesses for a spot, if any."""
+    `guesses(before, after)` gives the word guesser's next-word guesses, if any."""
 
     def __init__(self, words, limit=None):
         self.words = words
@@ -2729,7 +2733,7 @@ class Draft:
         - finishing a word: [2nd, best, 3rd, 4th], or [phrase] on the right when
           the words before it were sent before; when the word would be fixed:
           ["as typed", fix, other];
-        - between words: the same with next-word guesses, Claude's first.
+        - between words: the same with next-word guesses, the guesser's first.
         """
         a = self.word_start()
         after = self.text[self.cursor:]
@@ -3151,7 +3155,7 @@ class App:
         self.games = []
         self.words = Suggester(os.path.join(self.config_dir, "words.json"),
                                background=not headless)
-        self.settings = {"claude_guesses": True, "autocorrect": True, "auto_edits": False,
+        self.settings = {"word_guesses": True, "autocorrect": True, "auto_edits": False,
                          "auto_commands": False,
                          "guess_use_api": False,
                          "guess_url": "", "guess_key": "", "guess_model": "",
@@ -3168,7 +3172,7 @@ class App:
         self.load_settings()
         self.field = Draft(self.words)     # the message being written
         self.field.autocorrect = self.settings["autocorrect"]
-        self.field.guesses = self.claude_words
+        self.field.guesses = self.guesser_words
         self.kb.shift = True               # a message starts with a capital
         self.guesser = None
         self.guessing = not headless          # tests switch it on themselves
@@ -3179,8 +3183,11 @@ class App:
 
     def start_agent(self):
         self.key = read_key(self.config_dir)
-        if not self.key and not (self.settings["code_use_api"]
-                                 and self.settings["code_url"].strip()):
+        url = self.settings["code_url"].strip()
+        # coding needs a key (Claude, in the field or the api_key file) or a
+        # server of your own, which needs no key
+        if not (self.settings["code_use_api"] and url) \
+                and not (self.settings["code_key"].strip() or self.key):
             self.state = "setup"
             return False
         self.agent = Agent(self.make_api(), self.transcript, self.workspace,
@@ -3195,13 +3202,27 @@ class App:
         self.state = "chat"
         return True
 
+    def try_start_agent(self):
+        """After a settings change: start the agent if the settings are enough
+        now. When they're not, stay on the current screen."""
+        state = self.state
+        if self.start_agent():
+            return True
+        self.state = state
+        return False
+
     def make_api(self):
         """The agent's API: Claude, or an OpenAI-compatible server of your own."""
         url = self.settings["code_url"].strip()
         if self.settings["code_use_api"] and url:
             return OpenAiApi(self.settings["code_key"].strip(), url,
                              self.settings["code_model"].strip() or "default")
-        return Api(self.key, self.api_url)
+        return Api(self.api_key("code"), self.api_url)
+
+    def api_key(self, kind):
+        """The key for guesses or coding: the API screen's key field, or the
+        api_key file (or ANTHROPIC_API_KEY) of installs that have one."""
+        return self.settings[kind + "_key"].strip() or self.key
 
     def set_price(self):
         """Your own server is not billed per token; Claude is."""
@@ -3214,7 +3235,7 @@ class App:
         if a is None:
             return
         if a.running:
-            self.say("Stop Claude first (B).")
+            self.say("Stop the agent first (B).")
             return
         a.api = self.make_api()
         self.set_price()
@@ -3227,23 +3248,26 @@ class App:
             self.retarget_agent()
 
     def configure_guesser(self):
-        """Word guesses from Claude Haiku, or from the app's own server when one
-        is set (menu: Word-guess API)."""
+        """Word guesses from Claude Haiku, or from an OpenAI-compatible server
+        of your own (menu: Word-guess API). Claude with no key anywhere: no
+        guesses."""
         def stopped(why):
             log(self.config_dir, "Word guesses stopped: " + why)
         url = self.settings["guess_url"].strip()
         if self.settings["guess_use_api"] and url:
-            self.guesser = Guesser(self.settings["guess_key"], url=url, on_stop=stopped,
-                                   custom_model=self.settings["guess_model"])
+            self.guesser = Guesser(self.settings["guess_key"].strip(), url=url,
+                                   on_stop=stopped, custom_model=self.settings["guess_model"])
         else:
-            self.guesser = Guesser(self.key, self.api_url, on_cost=self.add_guess_cost,
-                                   on_stop=stopped)
+            key = self.api_key("guess")
+            self.guesser = Guesser(key, self.api_url, on_cost=self.add_guess_cost,
+                                   on_stop=stopped) if key else None
 
     def add_guess_cost(self, dollars):
         if self.agent:
             self.agent.cost += dollars        # shown in the top bar with the chat's
 
     def load_settings(self):
+        data = {}
         try:
             with open(os.path.join(self.config_dir, "settings.json"), encoding="utf-8") as f:
                 data = json.load(f)
@@ -3260,6 +3284,9 @@ class App:
             self.settings["guess_use_api"] = True
         if not self.settings["code_use_api"] and self.settings["code_url"]:
             self.settings["code_use_api"] = True
+        # older installs: claude_guesses is word_guesses now
+        if "word_guesses" not in data and isinstance(data.get("claude_guesses"), bool):
+            self.settings["word_guesses"] = data["claude_guesses"]
 
     def allow_all_changed(self):
         """Y on an approval card turned an "Allow all" switch on (worker thread)."""
@@ -3635,7 +3662,7 @@ class App:
             self.snd.play("back")
         if i.hit("a", "start"):
             if a.running:
-                self.say("Claude is still working. B stops it.")
+                self.say("The agent is still working. B stops it.")
             else:
                 self.open_compose()
         if i.hit("select", "menu"):
@@ -3661,7 +3688,7 @@ class App:
             [" ".join(i.get("detail") or []) for i in items] + self.games
         prose = [i.get("text", "") for i in items if i["kind"] in ("user", "assistant")]
         self.words.set_chat(texts, (ver, tuple(self.games)), prose)
-        chat = "\n\n".join(("User: " if i["kind"] == "user" else "Claude: ") + i.get("text", "")
+        chat = "\n\n".join(("User: " if i["kind"] == "user" else "Assistant: ") + i.get("text", "")
                            for i in items if i["kind"] in ("user", "assistant"))
         self.guess_context = chat[-GUESS_CONTEXT:]
 
@@ -3683,7 +3710,7 @@ class App:
     def draw_empty(self):
         cx = W // 2
         self.text("What should we build?", 22, C_TEXT, (cx, 120), "center", bold=True)
-        lines = ["Ask Claude to explain, fix or change the games",
+        lines = ["Ask the agent to explain, fix or change the games",
                  f"in {self.workspace}, or to make a new one.",
                  "You approve every change before it happens."]
         for n, line in enumerate(lines):
@@ -3742,9 +3769,9 @@ class App:
                 out.append(q)
         return unique(out)
 
-    def claude_words(self, before, after):
-        """Claude's guesses for the word at this spot, if it has made some."""
-        if self.guesser and self.settings["claude_guesses"]:
+    def guesser_words(self, before, after):
+        """The word guesser's guesses for the word at this spot, if it has some."""
+        if self.guesser and self.settings["word_guesses"]:
             return self.guesser.get(before, after)
         return None
 
@@ -3768,7 +3795,7 @@ class App:
 
     def bar_slots(self):
         """The bar's slots. While the bar is highlighted they stay as they are
-        until the draft changes, so a guess from Claude or the word list
+        until the draft changes, so a guess from the API or the word list
         finishing loading can't swap the word under the highlight just as A is
         pressed. Once the highlight leaves the bar, it catches up."""
         spot = (self.field.ver, self.field.cursor, self.kb.shift, self.kb.caps)
@@ -3779,12 +3806,13 @@ class App:
         return slots
 
     def maybe_guess(self):
-        """Once the cursor has rested between words for a moment, ask Claude."""
+        """Once the cursor has rested between words for a moment, ask the
+        word guesser."""
         spot = (self.draft[:self.cursor], self.draft[self.cursor:])
         if spot != self.guess_spot:
             self.guess_spot, self.guess_since = spot, time.time()
             return
-        if (self.guessing and self.guesser and self.settings["claude_guesses"]
+        if (self.guessing and self.guesser and self.settings["word_guesses"]
                 and time.time() - self.guess_since >= GUESS_PAUSE
                 and self.field.next_word() is not None):
             self.guesser.want(spot[0], spot[1], self.guess_context)
@@ -3901,7 +3929,7 @@ class App:
                 cx = box.x + 14 + f.size(self.draft[a:self.cursor])[0] + 1
                 pygame.draw.rect(s, C_ACCENT, (cx, box.y + 10 + (at - top) * 20, 2, 17))
         else:
-            self.text("Ask Claude something...", 15, C_DIM2, (box.x + 14, box.y + 10))
+            self.text("Ask something...", 15, C_DIM2, (box.x + 14, box.y + 10))
             self.text("L1 / R1: an earlier message or a ready-made prompt", 13, C_DIM2,
                       (box.x + 14, box.y + 34))
         self.text(f"{len(self.draft)}/{MAX_DRAFT}", 11, C_DIM2, (box.right - 10, box.bottom - 6),
@@ -4041,7 +4069,7 @@ class App:
         if self.menu_page == "words":
             return [
                 ("up", "Back to the menu", ""),
-                ("guesses", f"Word guesses: {'on' if self.settings['claude_guesses'] else 'off'}",
+                ("guesses", f"Word guesses: {'on' if self.settings['word_guesses'] else 'off'}",
                  "Haiku, or your own API below, guesses the next word"),
                 ("gapi", "Word-guess API", "guesses come from Claude Haiku"
                  if not self.settings["guess_use_api"] else "guesses come from your own server"),
@@ -4049,7 +4077,7 @@ class App:
                  "a space fixes the gold word; B right after undoes it"),
             ]
         st = self.settings
-        words = ", ".join([f"guesses {'on' if st['claude_guesses'] else 'off'}",
+        words = ", ".join([f"guesses {'on' if st['word_guesses'] else 'off'}",
                            f"autocorrect {'on' if st['autocorrect'] else 'off'}"])
         return [
             ("back", "Back to the keyboard" if self.menu_return == "compose"
@@ -4105,7 +4133,7 @@ class App:
                 self.state = "chat"
                 self.say("New chat", "ok")
             else:
-                self.say("Stop Claude first (B).")
+                self.say("Stop the agent first (B).")
         elif key == "effort":
             n = (EFFORTS.index(a.effort) + 1) % len(EFFORTS)
             a.effort = EFFORTS[n]
@@ -4116,7 +4144,7 @@ class App:
             a.auto_commands = not a.auto_commands
             self.sync_allow_all()
         elif key == "guesses":
-            self.settings["claude_guesses"] = not self.settings["claude_guesses"]
+            self.settings["word_guesses"] = not self.settings["word_guesses"]
             self.save_settings()
         elif key == "gapi":
             self.open_guessapi()
@@ -4213,7 +4241,12 @@ class App:
         if i.hit("b", "start", "select", "menu"):
             self.save_settings()
             self.apply_api_settings()
-            if self.api_kind == "guess":       # back to the word-guessing submenu
+            if self.agent is None:            # opened from the setup screen
+                if self.try_start_agent():
+                    self.snd.play("ok")
+                    return
+                self.state = "setup"
+            elif self.api_kind == "guess":    # back to the word-guessing submenu
                 self.menu_page = "words"
                 self.menu_sel = 2
                 self.state = "menu"
@@ -4227,6 +4260,8 @@ class App:
                 self.settings[name] = not self.settings[name]
                 self.save_settings()
                 self.apply_api_settings()
+                if self.agent is None:
+                    self.try_start_agent()
             elif name.endswith("_model") and self.settings[name.rsplit("_", 1)[0] + "_url"]:
                 self.open_gmodels()
             else:
@@ -4276,6 +4311,8 @@ class App:
         self.gapi_edit = None
         self.save_settings()
         self.apply_api_settings()
+        if self.agent is None:
+            self.try_start_agent()
         self.snd.play("ok")
 
     def open_gmodels(self):
@@ -4367,7 +4404,9 @@ class App:
                 color = C_DIM
             else:
                 value = "(not set)"
-                color = C_TEXT if self.settings[kind + "_use_api"] else C_DIM
+                # the key matters for Claude and a server of your own alike
+                color = C_TEXT if name.endswith("_key") \
+                    or self.settings[kind + "_use_api"] else C_DIM
             self.text(label, 13, C_TEXT if on or editing else C_DIM2,
                       (r.x + 12, r.y + 4), bold=on or editing)
             shown = on_off if name.endswith("_use_api") else value
@@ -4420,38 +4459,38 @@ class App:
     def handle_setup(self):
         i = self.input
         if i.hit("a", "start"):
-            if self.start_agent():
-                self.snd.play("ok")
-            else:
-                self.say("Still no API key found.")
+            if not self.start_agent():
+                self.open_capi()           # nothing to start with: set it up here
         if i.hit("select", "b"):
             self.running = False
 
     def draw_setup(self):
         self.chrome("Setup")
         x = 28
-        self.text("Add your Claude API key", 22, C_TEXT, (x, 60), bold=True)
+        self.text("No API configured yet", 22, C_TEXT, (x, 60), bold=True)
         lines = [
-            "Pocket Coder talks to Claude over the Internet and needs",
-            "an API key from platform.claude.com. Put it on the handheld",
-            "over SSH (or copy the file in with the network share):",
+            "Pocket Coder needs an API to code with: Claude, or an",
+            "OpenAI-compatible server of your own (LM Studio, Ollama,",
+            "vLLM, ...). A opens the Coding API screen to set one up.",
         ]
         for n, line in enumerate(lines):
             self.text(line, 14, C_TEXT2, (x, 100 + n * 21))
-        box = pygame.Rect(x - 6, 172, W - 2 * x + 12, 76)
+        box = pygame.Rect(x - 6, 172, W - 2 * x + 12, 88)
         pygame.draw.rect(self.screen, C_PANEL, box, border_radius=10)
-        cmds = [f"mkdir -p {self.config_dir}",
+        cmds = ["With Claude, put its key on the handheld over SSH:",
+                f"mkdir -p {self.config_dir}",
                 f"cat > {self.config_dir}/api_key",
                 "(paste the key, Enter, then Ctrl+D)"]
         for n, line in enumerate(cmds):
             self.text(ellipsize(self.font(13, mono=True), line, box.w - 24), 13,
-                      C_GOLD if n < 2 else C_DIM, (box.x + 12, box.y + 10 + n * 20), mono=True)
+                      C_GOLD if 1 <= n < 3 else C_DIM, (box.x + 12, box.y + 10 + n * 20),
+                      mono=True)
         more = [
             "Or, from your computer: ./pocketcoder/deploy.sh --install-key",
-            "with ANTHROPIC_API_KEY set. Wi-Fi must be on to chat.",
+            "with ANTHROPIC_API_KEY set. A server of your own needs no key.",
             "",
-            "Usage is billed to that key: the top bar shows what this",
-            "chat has cost so far.",
+            "With Claude, usage is billed to that key: the top bar shows",
+            "what this chat has cost so far. A server of your own doesn't.",
         ]
         for n, line in enumerate(more):
             self.text(line, 14, C_DIM, (x, 266 + n * 21))

@@ -5,6 +5,7 @@
 #   ./pocketcoder/deploy.sh                  # over SSH to root@knulli.local
 #   ./pocketcoder/deploy.sh --adb            # over USB with adb instead
 #   ./pocketcoder/deploy.sh --install-key    # ...and copies $ANTHROPIC_API_KEY over
+#                                            # (only needed when coding runs on Claude)
 #   KNULLI_HOST=root@192.168.0.192 ./pocketcoder/deploy.sh
 #
 # SSH uses your key if the device has it; otherwise, if sshpass is installed and
@@ -65,7 +66,7 @@ PY
 if [ -s /userdata/system/.pocketcoder/api_key ]; then
   echo "   API key: present"
 else
-  echo "   API key: missing (run deploy.sh --install-key, or see the app's setup screen)"
+  echo "   API key: missing (only needed for Claude: run deploy.sh --install-key, or set one in the app's Coding API screen)"
 fi
 
 SCRATCH=$(mktemp -d)
