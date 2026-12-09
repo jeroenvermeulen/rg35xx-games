@@ -47,6 +47,16 @@ def press(app, *buttons):
     app.draw()
 
 
+def type_keys(app, text="", backspace=False):
+    """Feed real keyboard input (typed text / backspace) into the app."""
+    app.input.typed = text
+    app.input.backspace = backspace
+    app.handle_input()
+    app.input.typed = ""
+    app.input.backspace = False
+    app.draw()
+
+
 # ------------------------------------------------------------- generator ----
 class GeneratorTest(unittest.TestCase):
     def test_committed_samples_match_the_generator(self):
@@ -354,6 +364,85 @@ class AppTest(unittest.TestCase):
         self.assertEqual(self.app.query, "")
         press(self.app, "b")
         self.assertEqual(self.app.state, "home")
+
+    def test_home_list_navigation(self):
+        n = len(self.app.home_items())
+        self.app.home.sel = n // 2
+        press(self.app, "up")                    # one item up
+        self.assertEqual(self.app.home.sel, n // 2 - 1)
+        press(self.app, "stick_down")            # the stick acts like the d-pad
+        self.assertEqual(self.app.home.sel, n // 2)
+        press(self.app, "l1")                    # page jump to the top
+        self.assertEqual(self.app.home.sel, 0)
+        press(self.app, "r1")                    # page jump to the bottom
+        self.assertEqual(self.app.home.sel, n - 1)
+
+    def test_keyboard_cursor_navigation(self):
+        self.app.state = "keyboard"
+        self.app.kb = [1, 2]                     # row 1, column 2
+        press(self.app, "up")                    # row 0
+        self.assertEqual(self.app.kb, [0, 2])
+        press(self.app, "left")                  # column 1
+        self.assertEqual(self.app.kb, [0, 1])
+        press(self.app, "stick_right")           # column 2
+        self.assertEqual(self.app.kb, [0, 2])
+        press(self.app, "down")                  # back to row 1
+        self.assertEqual(self.app.kb, [1, 2])
+
+    def test_physical_typing_and_backspace(self):
+        self.app.state = "keyboard"
+        self.app.query = ""
+        type_keys(self.app, "ab")                # a real keyboard types into the query
+        self.assertEqual(self.app.query, "ab")
+        type_keys(self.app, backspace=True)      # and backspace deletes
+        self.assertEqual(self.app.query, "a")
+
+    def test_quit_combo(self):
+        inp = self.app.input
+        inp.held, inp.pressed = {"select"}, {"start"}
+        self.assertTrue(inp.quit_combo())
+        inp.held, inp.pressed = {"start"}, {"menu"}
+        self.assertTrue(inp.quit_combo())
+        inp.held, inp.pressed = set(), {"start"}
+        self.assertFalse(inp.quit_combo())
+        inp.held, inp.pressed = {"select"}, set()
+        self.assertFalse(inp.quit_combo())
+        inp.held, inp.pressed = set(), set()
+
+    @needs_libxmp
+    def test_player_l1_r1_change_song(self):
+        self.app.play_entry_list(self.app.entries, 0)
+        self.assertEqual(self.app.state, "player")
+        first = self.app.player.module.path
+        press(self.app, "r1")                    # next song
+        self.assertNotEqual(self.app.player.module.path, first)
+        press(self.app, "l1")                    # previous song
+        self.assertEqual(self.app.player.module.path, first)
+
+    @needs_libxmp
+    def test_player_channel_select_mute_solo(self):
+        self.app.play_file(str(SAMPLES / "pocket_overture.mod"))
+        chn = self.app.player.module.chn
+        self.assertEqual(self.app.sel_ch, 0)
+        press(self.app, "down")                  # next channel
+        self.assertEqual(self.app.sel_ch, 1)
+        press(self.app, "up")                    # back to channel 0
+        self.assertEqual(self.app.sel_ch, 0)
+        press(self.app, "x")                     # mute the selected channel
+        self.assertEqual(self.app.player.muted, {0})
+        press(self.app, "y")                     # solo it: everyone else is muted
+        self.assertEqual(self.app.player.muted, {i for i in range(chn) if i != 0})
+
+    @needs_libxmp
+    def test_player_left_right_seek(self):
+        self.app.play_file(str(SAMPLES / "pocket_overture.mod"))
+        orders = len(self.app.player.module.orders)
+        self.app.out.advance(self.app.player, 1.0)      # render a snapshot to seek from
+        snap = self.app.player.current()
+        self.assertIsNotNone(snap)
+        press(self.app, "right")                   # one pattern forward
+        self.app.out.advance(self.app.player, 0.5)
+        self.assertEqual(self.app.player.current().pos, min(snap.pos + 1, orders - 1))
 
     def test_playing_without_libxmp_is_not_fatal(self):
         if LIB:

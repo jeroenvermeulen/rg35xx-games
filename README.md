@@ -12,6 +12,8 @@ Small games and tools for the Anbernic RG35XX-2024 running [Knulli](https://knul
 
 Everything installs under Knulli's **Pygame** system, ROM Shelf, Pocket Coder and Teletekst included.
 
+Every app takes `--help` (or `-h`) and prints its command line options.
+
 ## Setting up a computer
 
 The games, their `--windowed` and `--screenshot` modes, and the tests need pygame. Make a virtualenv in `.venv` with the same Python and pygame as the handheld (Python 3.12, pygame 2.5.2):

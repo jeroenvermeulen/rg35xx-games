@@ -15,6 +15,7 @@ Controls                     handheld            keyboard
   quit immediately           Select + Start      Backspace + Enter
 
 Command line (for testing on a PC):
+  --help                show this help and exit
   --windowed            run in a window instead of fullscreen
   --headless            no video/audio output
   --frames N            stop after N frames
@@ -1743,6 +1744,10 @@ class Game:
 
 
 def main(argv):
+    if "--help" in argv or "-h" in argv:
+        print(__doc__.strip())
+        return
+
     def opt(name, default=None):
         if name in argv:
             i = argv.index(name)

@@ -4,6 +4,7 @@
     teletekst.pygame [--windowed] [--page N]
     teletekst.pygame --screenshot FILE [--page N] [--offline]
 
+  --help             show this help and exit
   --windowed         run in a window instead of fullscreen
   --page N           start on page N (default 100)
   --screenshot FILE  render the page to FILE (a PNG, for the menu) and exit,
@@ -537,6 +538,10 @@ def screenshot(path, page="100", offline=False):
 
 
 def main(argv):
+    if "--help" in argv or "-h" in argv:
+        print(__doc__.strip())
+        return
+
     def opt(name, default=None):
         if name in argv:
             i = argv.index(name)

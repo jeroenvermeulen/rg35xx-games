@@ -1,7 +1,9 @@
 """Tests for ROM Shelf. Run: python3 -m unittest discover -s tests -v
 
 The app is a .pygame file, so it is loaded by path instead of imported."""
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import sys
@@ -2493,6 +2495,18 @@ class CommandLineTests(unittest.TestCase):
         self.assertIsNone(args.source)                 # the one used last time
         self.assertEqual(args.roms, rs.DEFAULT_ROMS)
         self.assertFalse(args.headless)
+
+
+class HelpTest(unittest.TestCase):
+    def test_help_prints_usage_and_exits(self):
+        buf = io.StringIO()
+        with self.assertRaises(SystemExit):  # argparse exits after --help
+            with contextlib.redirect_stdout(buf):
+                rs.parse_args(["--help"])
+        out = buf.getvalue()
+        self.assertIn("--windowed", out)
+        self.assertIn("--screenshot", out)
+        self.assertIn("--offline", out)
 
 
 if __name__ == "__main__":

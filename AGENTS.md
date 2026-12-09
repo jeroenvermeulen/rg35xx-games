@@ -92,6 +92,14 @@ looked like before an on-device edit, which helps when you merge. Don't read or
 copy anything else from `/userdata/system/.pocketcoder`: the `api_key` file there
 holds the user's Claude API key.
 
+## Every app supports --help
+
+Every app in this repo must accept `--help` (or `-h`): print the module
+docstring, which lists all command line options, and exit before opening a
+window or starting audio. When you add or change a command line option, add
+it to the app's docstring too, so `--help` stays complete. New apps follow
+the same pattern from the start.
+
 ## Reaching the device
 
 The RG35XX-2024 runs Knulli. Use adb when it's plugged in over USB. SSH needs a

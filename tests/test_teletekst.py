@@ -1,7 +1,9 @@
 """Tests for Teletekst. Run: python3 -m unittest discover -s tests -v
 
 The app is a .pygame file, so it is loaded by path instead of imported."""
+import contextlib
 import importlib.util
+import io
 import sys
 import tempfile
 import unittest
@@ -77,6 +79,17 @@ class ScreenshotTest(unittest.TestCase):
         for page in ("99", "900", "abc"):
             with self.assertRaises(SystemExit):
                 tt.main(["--screenshot", self.png, "--page", page])
+
+
+class HelpTest(unittest.TestCase):
+    def test_help_prints_usage_and_exits(self):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            tt.main(["--help"])
+        out = buf.getvalue()
+        self.assertIn("--windowed", out)
+        self.assertIn("--screenshot", out)
+        self.assertIn("--offline", out)
 
 
 if __name__ == "__main__":

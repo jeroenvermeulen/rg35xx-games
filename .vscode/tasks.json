@@ -38,6 +38,36 @@
             "problemMatcher": []
         },
         {
+            "label": "Amber: windowed",
+            "type": "shell",
+            "command": ".venv/bin/python amber/amber.pygame --windowed",
+            "problemMatcher": []
+        },
+        {
+            "label": "Pocket Coder: windowed",
+            "type": "shell",
+            "command": ".venv/bin/python pocketcoder/pocketcoder.pygame --windowed",
+            "problemMatcher": []
+        },
+        {
+            "label": "ROM Shelf: windowed",
+            "type": "shell",
+            "command": ".venv/bin/python romshelf/romshelf.pygame --windowed",
+            "problemMatcher": []
+        },
+        {
+            "label": "Teletekst: windowed",
+            "type": "shell",
+            "command": ".venv/bin/python teletekst/teletekst.pygame --windowed",
+            "problemMatcher": []
+        },
+        {
+            "label": "Retro Trivia: windowed (no --windowed flag; opens a screen-sized window)",
+            "type": "shell",
+            "command": ".venv/bin/python retrotrivia/retrotrivia.pygame",
+            "problemMatcher": []
+        },
+        {
             "label": "Deploy: knulli.local",
             "type": "shell",
             "command": "SSHPASS=\"$(cat ~/.config/knulli/sshpass)\" KNULLI_HOST=root@knulli.local ./deploy.sh",
