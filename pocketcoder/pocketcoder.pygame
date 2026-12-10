@@ -2589,6 +2589,7 @@ class Draft:
         self.guesses = lambda before, after: None
         self.ver = 0                  # changes with every edit
         self.bar_cache = None
+        self.bar_ai = False
         self.auto_space = None        # the cursor, right after a space a pick added
         self.undo = None              # (start, word as typed, cursor) after an autocorrect
         self.spaced = None            # the cursor, right after a space the user typed
@@ -2755,6 +2756,7 @@ class Draft:
         after = self.text[self.cursor:]
         spot = self.text[:a if a is not None else self.cursor]
         claude = tuple(self.guesses(spot, after) or ())
+        self.bar_ai = bool(claude)
         key = (self.ver, self.cursor, shift, caps, self.words.ver, self.autocorrect, claude)
         if self.bar_cache and self.bar_cache[0] == key:
             return self.bar_cache[1]
@@ -4049,6 +4051,7 @@ class App:
         # suggestion bar: best word in the middle; Y takes it
         kb = self.kb
         slots = self.bar_slots()
+        fallback = not self.field.bar_ai
         for n, (rect, slot) in enumerate(zip(kb.bar_rects(), slots)):
             best = n == 1 and slot is not None
             kind = slot.kind if slot else None
@@ -4059,8 +4062,11 @@ class App:
                 pygame.draw.rect(s, C_SEL if best else C_PANEL, rect, border_radius=8)
                 if kind == "fix":                  # a space will put this in
                     pygame.draw.rect(s, C_GOLD, rect, 1, border_radius=8)
-                color = (C_GOLD if kind == "fix" else C_DIM if kind == "keep" else
-                         C_ACCENT if kind == "phrase" else C_TEXT if best else C_TEXT2)
+                if fallback and kind in ("word", "next"):
+                    color = C_DIM if best else C_DIM2
+                else:
+                    color = (C_GOLD if kind == "fix" else C_DIM if kind == "keep" else
+                             C_ACCENT if kind == "phrase" else C_TEXT if best else C_TEXT2)
             if slot is None:
                 continue
             room = rect.w - 16
