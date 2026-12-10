@@ -52,6 +52,7 @@ space, Y switches capitals, L1 / R1 pick a quick prompt, Start sends and
 Select goes back (the draft is kept). The bar above the keys suggests up to
 three words, the best in the middle: ways to finish the word you're typing,
 or, after a space, a full stop or at the start, a guess at the next word.
+The thinner bar above it holds two multi-word guesses at the next words.
 Y (Tab on a desktop keyboard) takes the middle one, or move up past the
 number row and pick one with A; Y switches capitals only when the bar is
 empty. Suggestions learn the words you send and the chat's words; between
@@ -1964,9 +1965,12 @@ SYMBOLS = [
                                ("==", 1.6)],
     [("SHIFT", 1.5), ("abc", 1.5), ("SPACE", 4), ("DEL", 1.5), ("SEND", 1.5)],
 ]
-KB_X, KB_Y, KB_W, KB_KH, KB_GAP = 16, 206, 608, 40, 5
+KB_X, KB_Y, KB_W, KB_KH, KB_GAP = 16, 228, 608, 40, 5
 BAR_H = 30                      # the word suggestion bar, just above the keys
+BAR2_H = 26                     # the multi-word suggestion bar, above that one
 BAR_SLOTS = 3
+BAR2_SLOTS = 2                  # phrase slots: two guesses at the next words
+PHRASE_SLOTS = 2                # word guesses that count as multi-word
 SHIFT_TWICE = 0.5               # SHIFT pressed twice this quickly locks capitals
 
 
@@ -2008,10 +2012,12 @@ class Keyboard:
         return SYMBOLS if self.symbols else LETTERS
 
     @staticmethod
-    def bar_rects():
-        w = (KB_W - KB_GAP * (BAR_SLOTS - 1)) / BAR_SLOTS
-        return [pygame.Rect(round(KB_X + n * (w + KB_GAP)), KB_Y - BAR_H - 6, round(w), BAR_H)
-                for n in range(BAR_SLOTS)]
+    def bar_rects(n_slots=BAR_SLOTS, bar_h=BAR_H):
+        """One of the bars above the keys: its slots, left to right."""
+        w = (KB_W - KB_GAP * (n_slots - 1)) / n_slots
+        y = KB_Y - BAR_H - 6 - (BAR2_H + 6 if n_slots == BAR2_SLOTS else 0)
+        return [pygame.Rect(round(KB_X + n * (w + KB_GAP)), y, round(w), bar_h)
+                for n in range(n_slots)]
 
     def rects(self):
         out = []
@@ -2045,23 +2051,26 @@ class Keyboard:
         return key
 
     def move(self, dx, dy):
-        rows = [self.bar_rects()] + self.rects()       # rows[r + 1] is row r
-        here = rows[self.row + 1]
+        rows = [self.bar_rects(BAR2_SLOTS), self.bar_rects()] + self.rects()
+        here = rows[self.row + 2]
         col = min(self.col, len(here) - 1)
         if dx:
             col = (col + dx) % len(here)
         if dy:
-            new = clamp(self.row + dy, -1, len(rows) - 2)
+            new = clamp(self.row + dy, -2, len(rows) - 3)
             if new != self.row:
                 cx = here[col].centerx
-                there = rows[new + 1]
+                there = rows[new + 2]
                 col = min(range(len(there)), key=lambda i: abs(there[i].centerx - cx))
                 self.row = new
         self.col = col
 
     def press(self, now=None):
-        """What the highlighted key does: a character, an action name, or
-        ("pick", slot) for a slot of the suggestion bar."""
+        """What the highlighted key does: a character, an action name,
+        ("pick", slot) for a slot of the word bar, or ("pick2", slot) for one
+        of the multi-word bar above it."""
+        if self.row == -1:
+            return ("pick2", clamp(self.col, 0, BAR2_SLOTS - 1))
         if self.row < 0:
             return ("pick", clamp(self.col, 0, BAR_SLOTS - 1))
         key = self.key()
@@ -2610,6 +2619,33 @@ class Suggester:
         text = max(found.values())[1]
         return match_case(typed, text) if typed else text
 
+    def phrases(self, context, typed="", n=PHRASE_SLOTS):
+        """Up to n multi-word guesses for what comes after `context` (`typed` is
+        the start of the first), best first. Unlike `phrase`, it keeps the
+        shorter phrases too, so the bar has a run of them to offer."""
+        toks = ["^"] + [w.lower() for w in context]
+        p = typed.lower()
+        found, texts = {}, {}
+        for s, i, k in self.matches(toks):
+            if k < 3 and toks[-2] in PHRASE_STOP and toks[-1] in PHRASE_STOP:
+                continue
+            raw, stoks, spans = self.sents[s]
+            j = i + 1                     # the phrase's first word
+            if p and not stoks[j].startswith(p):
+                continue
+            for last in range(j + 1, min(len(stoks) - 1, j + self.PHRASE_WORDS - 1) + 1):
+                a = spans[j - 1][1]
+                text = raw[a:] if last == len(stoks) - 1 else raw[a:spans[last - 1][2]]
+                text = " ".join(text.split())
+                if len(words_in(text)) < 2:
+                    continue
+                found[text.lower()] = found.get(text.lower(), 0.0) + k * self.fresh(s)
+                texts[text.lower()] = text
+        if not found:
+            return []
+        best = sorted(found, key=lambda t: (-found[t], len(t.split()), t))[:n]
+        return unique(match_case(typed, texts[t]) for t in best)
+
     # ---------------------------------------------------------- lookup
     def next_scores(self, context):
         """How well each word fits after `context`, the words of the sentence
@@ -2954,11 +2990,14 @@ class Draft:
         """The suggestion bar's three slots, left to right, as Picks or None.
         The best is in the middle (Y takes it), as on a phone:
 
-        - finishing a word: [2nd, best, 3rd, 4th], or [phrase] on the right when
-          the words before it were sent before; when the word would be fixed:
+        - finishing a word: [2nd, best, 3rd], or the guesser's next-word guess
+          after the word on the right; when the word would be fixed:
           ["as typed", fix, other];
         - between words: the same with next-word guesses, the guesser's first.
-        """
+
+        `bars()` returns the word bar's three picks and, above it, the
+        multi-word bar's two: longer phrases than the word bar's right slot,
+        or the guesser's next-word guesses that are more than one word."""
         a = self.word_start()
         after = self.text[self.cursor:]
         spot = self.text[:a if a is not None else self.cursor]
@@ -2967,11 +3006,22 @@ class Draft:
         key = (self.ver, self.cursor, shift, caps, self.words.ver, self.autocorrect, claude)
         if self.bar_cache and self.bar_cache[0] == key:
             return self.bar_cache[1]
-        slots = self._bar(a, list(claude), shift, caps)
-        self.bar_cache = (key, slots)
+        slots, multi = self._bar(a, list(claude), shift, caps)
+        self.bar_cache = (key, slots, multi)
         return slots
 
+    def bars(self, shift=False, caps=False):
+        """(the word bar's three picks, the multi-word bar's two)."""
+        slots = self.bar(shift, caps)
+        multi = self.bar_cache[2] if self.bar_cache else [None] * BAR2_SLOTS
+        return slots, multi
+
     def _bar(self, a, claude, shift, caps):
+        def cap(phrase):
+            if not phrase:
+                return phrase
+            return phrase.upper() if caps else phrase[0].upper() + phrase[1:] if shift else phrase
+
         if a is not None:
             typed = self.text[a:self.cursor]
             context = self.sentence_words(a)
@@ -2983,30 +3033,27 @@ class Draft:
             if f:
                 rest = [w for w in words if w.lower() != f[2].lower()]
                 return [Pick(typed, "keep"), Pick(f[2], "fix"),
-                        Pick(rest[0], "word") if rest else None]
+                        Pick(rest[0], "word") if rest else None], [None] * BAR2_SLOTS
             kind = "word"
-            phrase = self.words.phrase(context, typed)
+            multi = [Pick(w, "phrase") for w in
+                     unique(self.words.phrases(context, typed) + claude)
+                     if len(w.split()) > 1][:BAR2_SLOTS]
         else:
             nxt = self.next_word()
             if nxt is None:
-                return [None] * BAR_SLOTS
+                return [None] * BAR_SLOTS, [None] * BAR2_SLOTS
             context = nxt[0]
             words = unique(claude + self.words.predict(context))
             kind = "next"
-            phrase = self.words.phrase(context)
-            if caps:
-                words = [w.upper() for w in words]
-                phrase = phrase and phrase.upper()
-            elif shift:
-                words = [w[0].upper() + w[1:] for w in words]
-                phrase = phrase and phrase[0].upper() + phrase[1:]
+            phrases = [w for w in unique(self.words.phrases(context) + claude)
+                       if len(w.split()) > 1]
+            multi = [Pick(cap(w), "phrase") for w in phrases[:BAR2_SLOTS]]
+            words = [cap(w) for w in words]
         picks = [Pick(w, kind) for w in words[:BAR_SLOTS]]
-        if phrase and phrase.lower() not in {w.lower() for w in words[:BAR_SLOTS - 1]}:
-            picks = picks[:BAR_SLOTS - 1] + [Pick(phrase, "phrase")]
         picks += [None] * (BAR_SLOTS - len(picks))
         if picks[0] is None and picks[2] is not None:
             picks[0], picks[2] = picks[2], None         # never an empty middle slot
-        return [picks[1], picks[0], picks[2]]
+        return [picks[1], picks[0], picks[2]], multi
 
     def pick(self, slot):
         """Put a bar slot in place of the word being typed (or, between words,
@@ -4171,16 +4218,17 @@ class App:
         self.edited()
 
     def bar_slots(self):
-        """The bar's slots. While the bar is highlighted they stay as they are
-        until the draft changes, so a guess from the API or the word list
-        finishing loading can't swap the word under the highlight just as A is
-        pressed. Once the highlight leaves the bar, it catches up."""
+        """The bars' slots: (the word bar's three, the multi-word bar's two).
+        While a bar is highlighted they stay as they are until the draft
+        changes, so a guess from the API or the word list finishing loading
+        can't swap the word under the highlight just as A is pressed. Once the
+        highlight leaves both bars, it catches up."""
         spot = (self.field.ver, self.field.cursor, self.kb.shift, self.kb.caps)
         if self.kb.row < 0 and self.bar_shown and self.bar_shown[0] == spot:
             return self.bar_shown[1]
-        slots = self.field.bar(self.kb.shift, self.kb.caps)
-        self.bar_shown = (spot, slots)
-        return slots
+        slots, multi = self.field.bars(self.kb.shift, self.kb.caps)
+        self.bar_shown = (spot, (slots, multi))
+        return slots, multi
 
     def maybe_guess(self):
         """Once the cursor has rested between words for a moment, ask the
@@ -4238,8 +4286,8 @@ class App:
                 self.snd.play("move")
         if i.hit("a"):
             out = kb.press()
-            if isinstance(out, tuple):                     # a slot of the bar
-                self.pick(self.bar_slots()[out[1]])
+            if isinstance(out, tuple):                     # a slot of a bar
+                self.pick(self.bar_slots()[0 if out[0] == "pick" else 1][out[1]])
             elif out == "DEL":
                 self.backspace()
                 self.snd.play("back")
@@ -4256,7 +4304,7 @@ class App:
             f.type(" ")
             self.edited()
         if i.hit("y", "tab"):
-            best = self.bar_slots()[1]
+            best = self.bar_slots()[0][1]
             if best:
                 self.pick(best)
             elif i.hit("y"):
@@ -4324,10 +4372,25 @@ class App:
             label, color = "your last messages and ready-made prompts", C_DIM2
         self.text(ellipsize(self.font(13), label, chip.w - 110), 13, color,
                   chip.center, "center")
-        # suggestion bar: best word in the middle; Y takes it
+        # the bars: best word in the middle; Y takes it, the bar above them
+        # offers the next words as phrases
         kb = self.kb
-        slots = self.bar_slots()
+        slots, multi = self.bar_slots()
         fallback = not self.field.bar_ai
+        for n, (rect, slot) in enumerate(zip(kb.bar_rects(BAR2_SLOTS, BAR2_H), multi)):
+            if kb.row < 0 and kb.col == n:
+                pygame.draw.rect(s, C_ACCENT, rect.inflate(4, 4), border_radius=9)
+                color = C_INK
+            else:
+                pygame.draw.rect(s, C_PANEL, rect, border_radius=8)
+                color = C_DIM if fallback else C_ACCENT
+            if slot is None:
+                pygame.draw.rect(s, C_LINE, rect, 1, border_radius=8)
+                continue
+            label = ellipsize(self.font(13), slot.text, rect.w - 12)
+            self.text(label, 13, color, rect.center, "center")
+            if not fallback and self.font(13).size(label) >= rect.w - 14:
+                pygame.draw.rect(s, C_LINE, rect, 1, border_radius=8)
         for n, (rect, slot) in enumerate(zip(kb.bar_rects(), slots)):
             best = n == 1 and slot is not None
             kind = slot.kind if slot else None
