@@ -965,7 +965,7 @@ class AppTests(unittest.TestCase):
 
     def test_every_screen_draws(self):
         for screen in ("chat", "compose", "approve", "menu", "settings", "setup",
-                       "guessapi", "capi", "gmodes"):
+                       "guessapi", "capi", "gmodes", "gproviders"):
             app = self.app()
             app.setup_demo(screen)
             app.draw()
@@ -992,21 +992,61 @@ class AppTests(unittest.TestCase):
         (self.d.cfg / "api_key").unlink()
         app = self.app()
         self.assertEqual(app.state, "setup")
-        app.settings["code_key"] = "sk-own"      # Claude's key in the field
+        app.settings["claude_key"] = "sk-own"      # Claude's key in the field
         self.assertTrue(app.start_agent())
         self.assertEqual(app.state, "chat")
         self.assertEqual(app.agent.api.key, "sk-own")
-        self.assertIsNone(app.guesser)          # no key for the guesses
+        self.assertIsNotNone(app.guesser)          # the key is shared: guesses too
+        self.assertIsNone(app.guesser.custom_model)
 
-    def test_the_guess_key_field_is_used_for_claude_too(self):
+    def test_the_claude_key_field_is_used_for_claude(self):
         app = self.app()
-        app.settings["guess_key"] = "sk-guess"
+        app.settings["claude_key"] = "sk-claude"
         app.configure_guesser()
         self.assertIsNone(app.guesser.custom_model)     # Claude Haiku
-        self.assertEqual(app.guesser.key, "sk-guess")   # the field, not the file
-        app.settings["guess_key"] = ""
+        self.assertEqual(app.guesser.key, "sk-claude")  # the field, not the file
+        app.settings["claude_key"] = ""
         app.configure_guesser()
         self.assertEqual(app.guesser.key, "sk-secret")  # back to the api_key file
+
+    def test_each_screen_keeps_its_own_model_per_provider(self):
+        app = self.app()
+        app.settings["guess_claude_model"] = "claude-haiku-4-5"
+        app.settings["code_claude_model"] = "claude-opus-4-5"
+        app.configure_guesser()
+        self.assertEqual(app.guesser.model, "claude-haiku-4-5")
+        app.retarget_agent()
+        self.assertEqual(app.agent.model, "claude-opus-4-5")
+
+    def test_the_openai_provider_needs_its_key(self):
+        app = self.app()
+        app.settings["code_provider"] = "openai"
+        self.assertFalse(app.provider_ready("openai"))
+        app.retarget_agent()
+        self.assertIs(type(app.agent.api), pc.Api)      # keeps Claude until ready
+        app.settings["openai_key"] = "sk-openai"
+        self.assertTrue(app.provider_ready("openai"))
+        app.retarget_agent()
+        self.assertIs(type(app.agent.api), pc.OpenAiApi)
+        self.assertEqual(app.agent.api.url, pc.OPENAI_URL)
+        self.assertEqual(app.agent.price, (0.0, 0.0, 0.0, 0.0))
+
+    def test_the_old_settings_migrate_to_providers(self):
+        (self.d.cfg / "settings.json").write_text(json.dumps({
+            "guess_use_api": True, "guess_url": "http://127.0.0.1:8000/v1",
+            "guess_key": "sk-guess", "guess_model": "qwen2.5-coder-7b",
+            "code_key": "sk-claude", "code_model": "claude-opus-4-5"}))
+        app = self.app()
+        self.assertEqual(app.settings["guess_provider"], "custom1")
+        self.assertEqual(app.settings["custom1_url"], "http://127.0.0.1:8000/v1")
+        self.assertEqual(app.settings["custom1_key"], "sk-guess")
+        self.assertEqual(app.settings["guess_custom1_model"], "qwen2.5-coder-7b")
+        self.assertEqual(app.settings["code_provider"], "claude")
+        self.assertEqual(app.settings["claude_key"], "sk-claude")
+        self.assertEqual(app.settings["code_claude_model"], "claude-opus-4-5")
+        self.assertEqual(app.guesser.custom_model, "qwen2.5-coder-7b")
+        self.assertIs(type(app.agent.api), pc.Api)
+        self.assertEqual(app.agent.api.key, "sk-claude")
 
     def test_the_old_claude_guesses_switch_migrates(self):
         (self.d.cfg / "settings.json").write_text('{"claude_guesses": false}')
@@ -1119,14 +1159,15 @@ class AppTests(unittest.TestCase):
 
     def test_the_guess_api_settings_survive_a_restart(self):
         app = self.app()
-        app.settings["guess_url"] = "http://127.0.0.1:8000/v1"
-        app.settings["guess_key"] = "sk-own"
-        app.settings["guess_model"] = "qwen2.5-coder-7b"
+        app.settings["guess_provider"] = "custom1"
+        app.settings["custom1_url"] = "http://127.0.0.1:8000/v1"
+        app.settings["custom1_key"] = "sk-own"
+        app.settings["guess_custom1_model"] = "qwen2.5-coder-7b"
         app.save_settings()
         again = self.app()
-        self.assertEqual(again.settings["guess_url"], "http://127.0.0.1:8000/v1")
-        self.assertEqual(again.settings["guess_key"], "sk-own")
-        self.assertEqual(again.settings["guess_model"], "qwen2.5-coder-7b")
+        self.assertEqual(again.settings["custom1_url"], "http://127.0.0.1:8000/v1")
+        self.assertEqual(again.settings["custom1_key"], "sk-own")
+        self.assertEqual(again.settings["guess_custom1_model"], "qwen2.5-coder-7b")
         self.assertEqual(again.guesser.custom_model, "qwen2.5-coder-7b")
         self.assertEqual(again.guesser.url, "http://127.0.0.1:8000/v1")
 
@@ -1134,13 +1175,21 @@ class AppTests(unittest.TestCase):
         app = self.app()
         self.assertIsNone(app.guesser.custom_model)     # Claude Haiku by default
         app.open_guessapi()
-        app.gapi_edit, app.gapi_buf = "guess_url", " http://127.0.0.1:8000/v1 "
-        app.gapi_done()
-        self.assertEqual(app.settings["guess_url"], "http://127.0.0.1:8000/v1")
-        self.assertIsNone(app.guesser.custom_model)     # not yet: the switch is off
-        app.gapi_sel = [n for n, _ in app.api_fields()].index("guess_use_api")
+        app.gapi_sel = 0                                # the Provider row
         app.input.pressed = {"a"}
-        app.handle_guessapi()                           # "Use custom API" on
+        app.handle_guessapi()                           # the provider picker opens
+        self.assertEqual(app.state, "gproviders")
+        app.input.pressed = {"down"}
+        app.handle_gproviders()
+        app.input.pressed = {"down"}
+        app.handle_gproviders()                         # Custom 1
+        app.input.pressed = {"a"}
+        app.handle_gproviders()
+        self.assertEqual(app.state, "guessapi")
+        self.assertIn("custom1_url", [n for n, _ in app.api_fields()])
+        app.gapi_edit, app.gapi_buf = "custom1_url", " http://127.0.0.1:8000/v1 "
+        app.gapi_done()
+        self.assertEqual(app.settings["custom1_url"], "http://127.0.0.1:8000/v1")
         self.assertIsNotNone(app.guesser.custom_model)  # now the own server
         app.save_settings()
         self.assertEqual(self.app().guesser.url, "http://127.0.0.1:8000/v1")
@@ -1159,13 +1208,13 @@ class AppTests(unittest.TestCase):
 
     def test_the_coding_api_settings_survive_a_restart(self):
         app = self.app()
-        app.settings["code_use_api"] = True
-        app.settings["code_url"] = "http://127.0.0.1:8000/v1"
-        app.settings["code_key"] = "sk-own"
-        app.settings["code_model"] = "qwen2.5-coder-7b"
+        app.settings["code_provider"] = "custom1"
+        app.settings["custom1_url"] = "http://127.0.0.1:8000/v1"
+        app.settings["custom1_key"] = "sk-own"
+        app.settings["code_custom1_model"] = "qwen2.5-coder-7b"
         app.save_settings()
         again = self.app()
-        self.assertEqual(again.settings["code_url"], "http://127.0.0.1:8000/v1")
+        self.assertEqual(again.settings["custom1_url"], "http://127.0.0.1:8000/v1")
         api = again.agent.api
         self.assertIs(type(api), pc.OpenAiApi)
         self.assertEqual(api.url, "http://127.0.0.1:8000/v1")
@@ -1177,13 +1226,20 @@ class AppTests(unittest.TestCase):
         app = self.app()
         self.assertIs(type(app.agent.api), pc.Api)      # Claude by default
         app.open_capi()
-        app.gapi_edit, app.gapi_buf = "code_url", " http://127.0.0.1:8000/v1 "
-        app.gapi_done()
-        self.assertEqual(app.settings["code_url"], "http://127.0.0.1:8000/v1")
-        self.assertIs(type(app.agent.api), pc.Api)      # not yet: the switch is off
-        app.gapi_sel = [n for n, _ in app.api_fields()].index("code_use_api")
+        app.gapi_sel = 0                                # the Provider row
         app.input.pressed = {"a"}
-        app.handle_capi()                               # "Use custom API" on
+        app.handle_capi()                               # the provider picker opens
+        self.assertEqual(app.state, "gproviders")
+        app.input.pressed = {"down"}
+        app.handle_gproviders()
+        app.input.pressed = {"down"}
+        app.handle_gproviders()                         # Custom 1
+        app.input.pressed = {"a"}
+        app.handle_gproviders()
+        self.assertEqual(app.settings["code_provider"], "custom1")
+        app.gapi_edit, app.gapi_buf = "custom1_url", " http://127.0.0.1:8000/v1 "
+        app.gapi_done()
+        self.assertEqual(app.settings["custom1_url"], "http://127.0.0.1:8000/v1")
         self.assertIs(type(app.agent.api), pc.OpenAiApi)
         self.assertEqual(app.agent.price, (0.0, 0.0, 0.0, 0.0))
         app.save_settings()
@@ -1193,9 +1249,9 @@ class AppTests(unittest.TestCase):
         (self.d.cfg / "api_key").unlink()
         app = self.app()
         self.assertEqual(app.state, "setup")
-        app.settings["code_use_api"] = True
-        app.settings["code_url"] = "http://127.0.0.1:8000/v1"
-        app.settings["code_model"] = "qwen2.5-coder-7b"
+        app.settings["code_provider"] = "custom1"
+        app.settings["custom1_url"] = "http://127.0.0.1:8000/v1"
+        app.settings["code_custom1_model"] = "qwen2.5-coder-7b"
         self.assertTrue(app.start_agent())
         self.assertEqual(app.state, "chat")
         self.assertIs(type(app.agent.api), pc.OpenAiApi)

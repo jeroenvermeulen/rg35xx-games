@@ -13,12 +13,13 @@ with A (or B to say no). Answers stream in on the screen as they are written.
 
 The agent talks to a language model over HTTPS with Python's standard library,
 so nothing has to be installed on the device. Coding runs on Claude
-(https://api.anthropic.com) or on an OpenAI-compatible server of your own
-(LM Studio, Ollama, vLLM, ...); the Settings screen's Coding API picks one,
-and its API key field holds the key for either. Word guesses work the same
-way (Settings: Word-guess API): Claude Haiku, or a server of your own. With Claude it needs
-Wi-Fi and an API key, in the API screen's key field or in
-/userdata/system/.pocketcoder/api_key (or ANTHROPIC_API_KEY in the
+(https://api.anthropic.com), on OpenAI (https://api.openai.com), or on an
+OpenAI-compatible server of your own (LM Studio, Ollama, vLLM, ...); the
+Settings screen's Coding API picks the provider, and every provider keeps
+its own key and model, so switching is one pick. Word guesses work the same
+way (Settings: Word-guess API), with a model of their own per provider.
+With Claude it needs Wi-Fi and an API key, in the API screen's key field or
+in /userdata/system/.pocketcoder/api_key (or ANTHROPIC_API_KEY in the
 environment); a server of your own needs no key file. The menu's Settings
 screen holds every setting: effort, the approval switches, word guesses
 and autocorrect, and both API screens.
@@ -55,11 +56,11 @@ Y (Tab on a desktop keyboard) takes the middle one, or move up past the
 number row and pick one with A; Y switches capitals only when the bar is
 empty. Suggestions learn the words you send and the chat's words; between
 words a word guesser also guesses from the whole draft (Settings: Word
-guesses). Word guesses run on Claude Haiku or on a server of your own
-(Settings: Word-guess API), and the Settings screen's Coding API does the
-same for the coding
-itself: Claude, or an OpenAI-compatible server of your own (LM Studio,
-Ollama, vLLM, ...) answers the agent, and then no Anthropic key is needed.
+guesses). Word guesses run on the provider you pick (Settings: Word-guess
+API), and the Settings screen's Coding API does the same for the coding
+itself: Claude, OpenAI, or an OpenAI-compatible server of your own
+(LM Studio, Ollama, vLLM, ...) answers the agent, and then no Anthropic key
+is needed.
 
 Command line:
   --help                show this help and exit
@@ -67,14 +68,15 @@ Command line:
   --headless            no video/audio output (for testing)
   --screenshot FILE     render a screen to FILE and exit
   --screen NAME         screen for --screenshot: chat, compose, approve, menu,
-                        settings, setup, guessapi, capi, gmodes
+                        settings, setup, guessapi, capi, gmodes, gproviders
   --demo                fill the screens with demo data
   --workspace DIR       folder the agent may change, where commands run (default
                         /userdata/roms/pygame)
   --read-root DIR       folder the agent may read (default /userdata)
   --config DIR          key, saved chat and backups (default
                         /userdata/system/.pocketcoder)
-  --api-url URL         OpenAI-compatible server for coding (default: Claude)
+  --api-url URL         Claude's messages endpoint for coding
+                        (default: https://api.anthropic.com/v1/messages)
   --frames N            stop after N frames (headless smoke test)
 """
 import bisect
@@ -124,6 +126,14 @@ GUESS_MODEL = "claude-haiku-5-5"
 GUESS_PRICE = (0.10, 0.50, 0.125, 0.01)
 GUESS_PAUSE = 0.35             # seconds the cursor rests between words before asking
 GUESS_CONTEXT = 6000           # characters of the latest chat sent along
+# The providers the API screens offer: Claude and OpenAI by key, and five slots
+# for OpenAI-compatible servers of your own (LM Studio, Ollama, vLLM, ...).
+PROVIDERS = ("claude", "openai", "custom1", "custom2", "custom3", "custom4", "custom5")
+PROVIDER_NAMES = {"claude": "Claude", "openai": "OpenAI", "custom1": "Custom 1",
+                  "custom2": "Custom 2", "custom3": "Custom 3", "custom4": "Custom 4",
+                  "custom5": "Custom 5"}
+CUSTOM_PROVIDERS = tuple(p for p in PROVIDERS if p.startswith("custom"))
+OPENAI_URL = "https://api.openai.com/v1"
 
 CMD_TIMEOUT = 60
 OUTPUT_LIMIT = 12000           # characters of tool output sent back to Claude
@@ -1254,13 +1264,14 @@ class Agent:
     """The conversation and the tool loop; runs in a worker thread."""
 
     def __init__(self, api, transcript, workspace, read_root, config_dir,
-                 effort=DEFAULT_EFFORT):
+                 effort=DEFAULT_EFFORT, model=MODEL):
         self.api = api
         self.transcript = transcript
         self.workspace = workspace
         self.read_root = read_root
         self.config_dir = config_dir
         self.effort = effort
+        self.model = model
         self.messages = []
         self.cost = 0.0
         self.price = PRICE               # the app zeroes this on your own server
@@ -1427,7 +1438,7 @@ class Agent:
     # ---------------------------------------------------------- loop
     def body(self):
         body = {
-            "model": MODEL,
+            "model": self.model,
             "max_tokens": MAX_TOKENS,
             "stream": True,
             "system": self.system,
@@ -2879,9 +2890,10 @@ class Guesser:
     key or bad request stops it."""
 
     def __init__(self, key, url=API_URL, on_cost=None, on_stop=None, timeout=10,
-                 custom_model=None):
+                 custom_model=None, model=None):
         self.key = key
         self.custom_model = custom_model    # set: an OpenAI-compatible server
+        self.model = model or GUESS_MODEL   # Claude's guess model; empty: Haiku
         self.on_stop = on_stop or (lambda reason: None)
         self.url = url
         self.timeout = timeout
@@ -2939,14 +2951,13 @@ class Guesser:
                 self.results.clear()
             self.results[(before, after)] = words
 
-    @staticmethod
-    def body(before, after, context):
+    def body(self, before, after, context):
         content = [{"type": "text", "text": guess_draft(before, after)}]
         if context.strip():             # the chat changes less often: cache it
             content.insert(0, {"type": "text", "text": f"<chat>\n{context}\n</chat>",
                                "cache_control": {"type": "ephemeral"}})
         return {
-            "model": GUESS_MODEL,
+            "model": self.model,
             "max_tokens": 64,
             "system": GUESS_PROMPT,
             "thinking": {"type": "disabled"},     # accepted at low effort; keeps it quick
@@ -3162,14 +3173,19 @@ class App:
                                background=not headless)
         self.settings = {"word_guesses": True, "autocorrect": True, "auto_edits": False,
                          "auto_commands": False,
-                         "guess_use_api": False,
-                         "guess_url": "", "guess_key": "", "guess_model": "",
-                         "code_use_api": False,
-                         "code_url": "", "code_key": "", "code_model": ""}
+                         "guess_provider": "claude", "code_provider": "claude"}
+        for prov in PROVIDERS:                 # one key per provider, shared by
+            self.settings[prov + "_key"] = ""  # both API screens
+        for prov in CUSTOM_PROVIDERS:
+            self.settings[prov + "_url"] = ""
+        for kind in ("guess", "code"):         # a model per screen per provider
+            for prov in PROVIDERS:
+                self.settings[kind + "_" + prov + "_model"] = ""
         self.api_kind = "guess"              # the API screen open: "guess" or "code"
         self.gapi_sel = 0                    # the guess/coding API screen
         self.gapi_edit = None                # field being typed, or None
         self.gapi_buf = ""                   # the field's text while typing
+        self.gprov_sel = 0                   # the provider picker's selection
         self.gmodels = None                  # models the guess server offers
         self.gmodels_err = ""
         self.gmodel_sel = 0
@@ -3188,15 +3204,14 @@ class App:
 
     def start_agent(self):
         self.key = read_key(self.config_dir)
-        url = self.settings["code_url"].strip()
-        # coding needs a key (Claude, in the field or the api_key file) or a
-        # server of your own, which needs no key
-        if not (self.settings["code_use_api"] and url) \
-                and not (self.settings["code_key"].strip() or self.key):
+        # coding needs a provider that's ready: Claude or OpenAI need a key,
+        # a custom server needs its URL (which needs no key)
+        if not self.provider_ready(self.settings["code_provider"]):
             self.state = "setup"
             return False
         self.agent = Agent(self.make_api(), self.transcript, self.workspace,
-                           self.read_root, self.config_dir)
+                           self.read_root, self.config_dir,
+                           model=self.provider_model("code", "claude") or MODEL)
         self.set_price()
         self.agent.load()
         self.agent.auto_edits = self.settings["auto_edits"]
@@ -3217,22 +3232,45 @@ class App:
         return False
 
     def make_api(self):
-        """The agent's API: Claude, or an OpenAI-compatible server of your own."""
-        url = self.settings["code_url"].strip()
-        if self.settings["code_use_api"] and url:
-            return OpenAiApi(self.settings["code_key"].strip(), url,
-                             self.settings["code_model"].strip() or "default")
-        return Api(self.api_key("code"), self.api_url)
+        """The agent's API: the coding provider — Claude, OpenAI, or a custom
+        server."""
+        prov = self.settings["code_provider"]
+        if prov == "claude":
+            return Api(self.provider_key("claude"), self.api_url)
+        return OpenAiApi(self.provider_key(prov), self.provider_url(prov),
+                         self.provider_model("code", prov) or "default")
 
-    def api_key(self, kind):
-        """The key for guesses or coding: the API screen's key field, or the
-        api_key file (or ANTHROPIC_API_KEY) of installs that have one."""
-        return self.settings[kind + "_key"].strip() or self.key
+    def provider_url(self, prov):
+        """Where the provider's requests go: Claude's endpoint (or --api-url),
+        OpenAI's, or the custom server's URL."""
+        if prov == "openai":
+            return OPENAI_URL
+        if prov.startswith("custom"):
+            return self.settings[prov + "_url"]
+        return self.api_url
+
+    def provider_key(self, prov):
+        """The provider's key, shared by both API screens; Claude's may also
+        come from the api_key file (or ANTHROPIC_API_KEY)."""
+        if prov == "claude":
+            return self.settings["claude_key"] or self.key
+        return self.settings[prov + "_key"]
+
+    def provider_model(self, kind, prov):
+        """This screen's model for the provider ("" = the provider's default)."""
+        return self.settings[kind + "_" + prov + "_model"]
+
+    def provider_ready(self, prov):
+        """Claude and OpenAI need a key; a custom server needs its URL, and
+        your own server needs no key."""
+        if prov.startswith("custom"):
+            return bool(self.settings[prov + "_url"])
+        return bool(self.provider_key(prov))
 
     def set_price(self):
-        """Your own server is not billed per token; Claude is."""
-        self.agent.price = (0.0, 0.0, 0.0, 0.0) \
-            if self.settings["code_use_api"] and self.settings["code_url"].strip() else PRICE
+        """Claude is billed per token; OpenAI and your own server are not tracked."""
+        self.agent.price = PRICE if self.settings["code_provider"] == "claude" \
+            else (0.0, 0.0, 0.0, 0.0)
 
     def retarget_agent(self):
         """The Coding API settings changed: point the agent at them."""
@@ -3242,7 +3280,14 @@ class App:
         if a.running:
             self.say("Stop the agent first (B).")
             return
+        prov = self.settings["code_provider"]
+        if not self.provider_ready(prov):     # keep the old API until it is set up
+            self.say(f"{PROVIDER_NAMES[prov]} needs "
+                     + ("a server URL." if prov.startswith("custom") else "an API key."))
+            return
         a.api = self.make_api()
+        if prov == "claude":
+            a.model = self.provider_model("code", "claude") or MODEL
         self.set_price()
 
     def apply_api_settings(self):
@@ -3253,19 +3298,23 @@ class App:
             self.retarget_agent()
 
     def configure_guesser(self):
-        """Word guesses from Claude Haiku, or from an OpenAI-compatible server
-        of your own (menu: Word-guess API). Claude with no key anywhere: no
-        guesses."""
+        """Word guesses from the Word-guess API's provider: Claude Haiku,
+        OpenAI, or a server of your own, each with this screen's model. A
+        provider that isn't ready yet: no guesses."""
         def stopped(why):
             log(self.config_dir, "Word guesses stopped: " + why)
-        url = self.settings["guess_url"].strip()
-        if self.settings["guess_use_api"] and url:
-            self.guesser = Guesser(self.settings["guess_key"].strip(), url=url,
-                                   on_stop=stopped, custom_model=self.settings["guess_model"])
+        prov = self.settings["guess_provider"]
+        if not self.provider_ready(prov):
+            self.guesser = None
+            return
+        if prov == "claude":
+            self.guesser = Guesser(self.provider_key(prov), self.api_url,
+                                   on_cost=self.add_guess_cost, on_stop=stopped,
+                                   model=self.provider_model("guess", prov) or None)
         else:
-            key = self.api_key("guess")
-            self.guesser = Guesser(key, self.api_url, on_cost=self.add_guess_cost,
-                                   on_stop=stopped) if key else None
+            self.guesser = Guesser(self.provider_key(prov), self.provider_url(prov),
+                                   on_stop=stopped,
+                                   custom_model=self.provider_model("guess", prov))
 
     def add_guess_cost(self, dollars):
         if self.agent:
@@ -3284,11 +3333,32 @@ class App:
                     self.settings[name] = saved.strip()
         except (OSError, ValueError, AttributeError):
             pass
-        # older installs: a filled URL meant the custom API was in use
-        if not self.settings["guess_use_api"] and self.settings["guess_url"]:
-            self.settings["guess_use_api"] = True
-        if not self.settings["code_use_api"] and self.settings["code_url"]:
-            self.settings["code_use_api"] = True
+        # older installs: "Use custom API" with a server became Custom 1, with
+        # its URL, key and model; a Claude key or model in the old fields stays
+        claude_key = self.settings["claude_key"]
+        custom_key = self.settings["custom1_key"]
+        for kind in ("code", "guess"):
+            url = data.get(kind + "_url")
+            url = url.strip() if isinstance(url, str) else ""
+            old_key = data.get(kind + "_key")
+            old_key = old_key.strip() if isinstance(old_key, str) else ""
+            old_model = data.get(kind + "_model")
+            old_model = old_model.strip() if isinstance(old_model, str) else ""
+            if url:
+                self.settings[kind + "_provider"] = "custom1"
+                self.settings["custom1_url"] = url
+                custom_key = custom_key or old_key
+                if old_model:
+                    self.settings[kind + "_custom1_model"] = old_model
+                continue
+            claude_key = claude_key or old_key
+            if old_model:
+                self.settings[kind + "_claude_model"] = old_model
+        self.settings["claude_key"] = claude_key
+        self.settings["custom1_key"] = custom_key
+        for kind in ("guess", "code"):
+            if self.settings[kind + "_provider"] not in PROVIDERS:
+                self.settings[kind + "_provider"] = "claude"
         # older installs: claude_guesses is word_guesses now
         if "word_guesses" not in data and isinstance(data.get("claude_guesses"), bool):
             self.settings["word_guesses"] = data["claude_guesses"]
@@ -4125,13 +4195,13 @@ class App:
             ("commands", f"Allow all commands: {'on' if a and a.auto_commands else 'off'}",
              "skip the approval card for commands"),
             ("guesses", f"Word guesses: {'on' if st['word_guesses'] else 'off'}",
-             "Haiku, or your own API below, guesses the next word"),
+             "the Word-guess API's provider guesses the next word"),
             ("autocorrect", f"Autocorrect: {'on' if st['autocorrect'] else 'off'}",
              "a space fixes the gold word; B right after undoes it"),
-            ("gapi", "Word-guess API", "guesses come from Claude Haiku"
-             if not st["guess_use_api"] else "guesses come from your own server"),
-            ("capi", "Coding API", "coding runs on Claude"
-             if not st["code_use_api"] else "coding runs on your own server"),
+            ("gapi", "Word-guess API",
+             f"guesses come from {PROVIDER_NAMES[st['guess_provider']]}"),
+            ("capi", "Coding API",
+             f"coding runs on {PROVIDER_NAMES[st['code_provider']]}"),
         ]
 
     def open_settings(self):
@@ -4228,15 +4298,17 @@ class App:
         self.footer([("A", "choose"), ("B", "back")])
 
     # ------------------------------------------------- guess and coding API
-    GAPI_FIELDS = (("guess_use_api", "Use custom API"),
-                   ("guess_url", "Server URL"), ("guess_key", "API key"),
-                   ("guess_model", "Model"))
-    CAPI_FIELDS = (("code_use_api", "Use custom API"),
-                   ("code_url", "Server URL"), ("code_key", "API key"),
-                   ("code_model", "Model"))
-
     def api_fields(self):
-        return self.GAPI_FIELDS if self.api_kind == "guess" else self.CAPI_FIELDS
+        """The rows of the API screen: the provider, its server URL (custom
+        providers only), its key, and this screen's model for it."""
+        kind = self.api_kind
+        prov = self.settings[kind + "_provider"]
+        fields = [(kind + "_provider", "Provider")]
+        if prov.startswith("custom"):
+            fields.append((prov + "_url", "Server URL"))
+        fields.append((prov + "_key", "API key"))
+        fields.append((kind + "_" + prov + "_model", "Model"))
+        return fields
 
     def api_state(self):
         return "guessapi" if self.api_kind == "guess" else "capi"
@@ -4290,13 +4362,12 @@ class App:
             return
         if i.hit("a"):
             name = self.api_fields()[self.gapi_sel][0]
-            if name.endswith("_use_api"):
-                self.settings[name] = not self.settings[name]
-                self.save_settings()
-                self.apply_api_settings()
-                if self.agent is None:
-                    self.try_start_agent()
-            elif name.endswith("_model") and self.settings[name.rsplit("_", 1)[0] + "_url"]:
+            kind = self.api_kind
+            prov = self.settings[kind + "_provider"]
+            if name == kind + "_provider":
+                self.open_providers()
+            elif name.endswith("_model") and prov.startswith("custom") \
+                    and self.settings[prov + "_url"]:
                 self.open_gmodels()
             else:
                 self.gapi_edit = name
@@ -4349,11 +4420,70 @@ class App:
             self.try_start_agent()
         self.snd.play("ok")
 
+    def open_providers(self):
+        """Pick the provider this screen runs on."""
+        self.gprov_sel = PROVIDERS.index(self.settings[self.api_kind + "_provider"])
+        self.gapi_edit = None
+        self.state = "gproviders"
+        self.snd.play("ok")
+
+    def handle_gproviders(self):
+        i = self.input
+        if i.hit("up"):
+            self.gprov_sel = (self.gprov_sel - 1) % len(PROVIDERS)
+            self.snd.play("move")
+        if i.hit("down"):
+            self.gprov_sel = (self.gprov_sel + 1) % len(PROVIDERS)
+            self.snd.play("move")
+        if i.hit("a"):
+            self.settings[self.api_kind + "_provider"] = PROVIDERS[self.gprov_sel]
+            self.save_settings()
+            self.apply_api_settings()
+            if self.agent is None:            # opened from the setup screen
+                self.try_start_agent()
+            self.gapi_sel = 0
+            self.state = self.api_state()
+            self.snd.play("ok")
+        if i.hit("b", "select", "menu"):
+            self.state = self.api_state()
+            self.snd.play("back")
+
+    def provider_hint(self, prov):
+        """One line under a provider's name in the picker."""
+        if prov == "claude":
+            return "api.anthropic.com"
+        if prov == "openai":
+            return "api.openai.com"
+        return self.settings[prov + "_url"] or "(no server URL yet)"
+
+    def draw_gproviders(self):
+        kind = self.api_kind
+        title = "Word guesses / provider" if kind == "guess" else "Coding API / provider"
+        self.chrome(title)
+        s = self.screen
+        rect = pygame.Rect(110, TOP_H + 12, W - 220, H - FOOT_H - TOP_H - 32)
+        pygame.draw.rect(s, C_PANEL, rect, border_radius=14)
+        pygame.draw.rect(s, C_LINE, rect, 1, border_radius=14)
+        self.text("Provider", 12, C_DIM, (rect.x + 20, rect.y + 14), bold=True)
+        mono = self.font(12, mono=True)
+        for n, prov in enumerate(PROVIDERS):
+            r = pygame.Rect(rect.x + 10, rect.y + 32 + n * 38, rect.w - 20, 34)
+            sel = n == self.gprov_sel
+            if sel:
+                pygame.draw.rect(s, C_SEL, r, border_radius=8)
+                pygame.draw.rect(s, C_ACCENT, r, 2, border_radius=8)
+            mark = "  ←" if prov == self.settings[kind + "_provider"] else ""
+            self.text(ellipsize(self.font(14), PROVIDER_NAMES[prov] + mark, r.w - 16),
+                      14, C_TEXT if sel else C_TEXT2, (r.x + 10, r.y + 2))
+            self.text(ellipsize(mono, self.provider_hint(prov), r.w - 16), 12,
+                      C_DIM, (r.x + 10, r.y + 19), mono=True)
+        self.footer([("A", "choose"), ("B", "back")])
+
     def open_gmodels(self):
         """Offer the models the server lists (GET /models)."""
-        kind = self.api_kind
-        url = self.settings[kind + "_url"]
-        key = self.settings[kind + "_key"]
+        prov = self.settings[self.api_kind + "_provider"]
+        url = self.provider_url(prov)
+        key = self.provider_key(prov)
         self.state = "gmodes"
         self.gmodels = None
         self.gmodels_err = ""
@@ -4372,6 +4502,8 @@ class App:
     def handle_gmodes(self):
         i = self.input
         kind = self.api_kind
+        prov = self.settings[kind + "_provider"]
+        field = kind + "_" + prov + "_model"
         models = self.gmodels or []
         if i.hit("up") and models:
             self.gmodel_sel = (self.gmodel_sel - 1) % len(models)
@@ -4381,17 +4513,17 @@ class App:
             self.snd.play("move")
         if i.hit("a"):
             if models:
-                self.settings[kind + "_model"] = models[self.gmodel_sel]
-                self.gapi_sel = 2
+                self.settings[field] = models[self.gmodel_sel]
+                self.gapi_sel = len(self.api_fields()) - 1
                 self.save_settings()
                 self.apply_api_settings()
                 self.state = self.api_state()
                 self.snd.play("ok")
             elif self.gmodels is not None:     # nothing to pick: type it by hand
                 self.state = self.api_state()
-                self.gapi_sel = 2
-                self.gapi_edit = kind + "_model"
-                self.gapi_buf = self.settings[kind + "_model"]
+                self.gapi_sel = len(self.api_fields()) - 1
+                self.gapi_edit = field
+                self.gapi_buf = self.settings[field]
                 self.snd.play("back")
         if i.hit("b", "select", "menu"):
             self.state = self.api_state()
@@ -4399,54 +4531,36 @@ class App:
 
     def draw_guessapi(self):
         self.draw_apiscreen("Word guesses",
-                            "Guesses come from Claude Haiku, or from your own server:",
-                            "(empty: Claude Haiku)")
+                            "Guesses come from this provider, with its own key and model:")
 
     def draw_capi(self):
         self.draw_apiscreen("Coding API",
-                            "Coding runs on Claude, or on your own server:",
-                            "(empty: Claude)")
+                            "Coding runs on this provider, with its own key and model:")
 
-    def draw_apiscreen(self, title, note, empty_url):
+    def draw_apiscreen(self, title, note):
         self.chrome(title)
         s = self.screen
-        box = pygame.Rect(16, TOP_H + 10, W - 32, 188)
+        kind = self.api_kind
+        prov = self.settings[kind + "_provider"]
+        fields = self.api_fields()
+        box = pygame.Rect(16, TOP_H + 10, W - 32, 36 + len(fields) * 38)
         pygame.draw.rect(s, C_PANEL, box, border_radius=12)
         pygame.draw.rect(s, C_LINE, box, 1, border_radius=12)
         self.text(note, 13, C_DIM2, (box.x + 14, box.y + 12))
         mono = self.font(14, mono=True)
-        kind = self.api_kind
-        for n, (name, label) in enumerate(self.api_fields()):
+        for n, (name, label) in enumerate(fields):
             r = pygame.Rect(box.x + 10, box.y + 32 + n * 38, box.w - 20, 34)
             on = n == self.gapi_sel and not self.gapi_edit
             editing = self.gapi_edit == name
             if on or editing:
                 pygame.draw.rect(s, C_SEL, r, border_radius=9)
                 pygame.draw.rect(s, C_ACCENT, r, 2, border_radius=9)
-            if name.endswith("_use_api"):
-                value = ""
-                on_off = "on" if self.settings[name] else "off"
-                color = C_ADD if self.settings[name] else C_TEXT
-            elif self.settings[name]:
-                value = self.gapi_buf if editing else self.settings[name]
-                color = C_TEXT
-            elif name == kind + "_url":
-                value = empty_url
-                color = C_TEXT if self.settings[kind + "_use_api"] else C_DIM
-            elif name.endswith("_model") and self.settings[kind + "_url"]:
-                value = "(pick from the server)"
-                color = C_DIM
-            else:
-                value = "(not set)"
-                # the key matters for Claude and a server of your own alike
-                color = C_TEXT if name.endswith("_key") \
-                    or self.settings[kind + "_use_api"] else C_DIM
+            value, color = self.api_value(name, prov, kind, editing)
+            shown = value + ("▏" if editing and int(time.time() * 2) % 2 == 0 else "")
             self.text(label, 13, C_TEXT if on or editing else C_DIM2,
                       (r.x + 12, r.y + 4), bold=on or editing)
-            shown = on_off if name.endswith("_use_api") else value
-            shown += "▏" if editing and int(time.time() * 2) % 2 == 0 else ""
             self.text(ellipsize(mono, shown, r.w - 24), 14, color,
-                      (r.x + 12, r.y + 19), mono=not name.endswith("_use_api"))
+                      (r.x + 12, r.y + 19), mono=name != kind + "_provider")
         if self.gapi_edit:
             self.draw_keys()
             self.footer([("A", "type"), ("B", "delete"), ("X", "space"),
@@ -4454,8 +4568,33 @@ class App:
         else:
             self.footer([("A", "open"), ("B", "back"), ("START", "save & back")])
 
+    def api_value(self, name, prov, kind, editing):
+        """(text, color) of one API screen row: the provider's name, the field's
+        value, or what an empty field means."""
+        if editing:
+            return self.gapi_buf, C_TEXT
+        if name == kind + "_provider":
+            return PROVIDER_NAMES[prov], C_ACCENT
+        value = self.settings[name]
+        if value:
+            return value, C_TEXT
+        if name == prov + "_url":
+            return "(not set)", C_GOLD                 # a custom server needs its URL
+        if name == prov + "_key":
+            if prov == "claude" and self.key:
+                return "(api_key file)", C_TEXT
+            return "(not set)", C_GOLD if prov == "openai" else C_DIM
+        if prov == "claude":
+            return "(empty: " + (GUESS_MODEL if kind == "guess" else MODEL) + ")", C_DIM
+        if prov == "openai":
+            return "(not set)", C_GOLD
+        if self.settings[prov + "_url"]:
+            return "(pick from the server)", C_DIM
+        return "(not set)", C_DIM
+
     def draw_gmodes(self):
         kind = self.api_kind
+        prov = self.settings[kind + "_provider"]
         title = "Word guesses / models" if kind == "guess" else "Coding API / models"
         self.chrome(title)
         s = self.screen
@@ -4464,7 +4603,7 @@ class App:
         pygame.draw.rect(s, C_LINE, rect, 1, border_radius=14)
         models = self.gmodels
         if models is None and not self.gmodels_err:
-            self.text("Loading models from " + self.settings[kind + "_url"], 14, C_TEXT2,
+            self.text("Loading models from " + self.provider_url(prov), 14, C_TEXT2,
                       rect.center, "center")
         elif self.gmodels_err or not models:
             reason = self.gmodels_err or "The server lists no models."
@@ -4473,7 +4612,7 @@ class App:
             self.text("A: type the model name by hand", 13, C_DIM2,
                       (rect.x + 16, rect.y + 42))
         else:
-            self.text(ellipsize(self.font(12), self.settings[kind + "_url"], rect.w - 32),
+            self.text(ellipsize(self.font(12), self.provider_url(prov), rect.w - 32),
                       12, C_DIM, (rect.x + 16, rect.y + 10))
             start = clamp(self.gmodel_sel - 3, 0, max(0, len(models) - 8))
             mono = self.font(14, mono=True)
@@ -4483,7 +4622,7 @@ class App:
                 if sel:
                     pygame.draw.rect(s, C_SEL, r, border_radius=8)
                     pygame.draw.rect(s, C_ACCENT, r, 2, border_radius=8)
-                mark = "  ←" if model == self.settings[kind + "_model"] else ""
+                mark = "  ←" if model == self.settings[kind + "_" + prov + "_model"] else ""
                 self.text(ellipsize(mono, model + mark, r.w - 16), 14,
                           C_TEXT if sel else C_TEXT2, (r.x + 10, r.centery), "midleft",
                           mono=True)
@@ -4503,9 +4642,9 @@ class App:
         x = 28
         self.text("No API configured yet", 22, C_TEXT, (x, 60), bold=True)
         lines = [
-            "Pocket Coder needs an API to code with: Claude, or an",
-            "OpenAI-compatible server of your own (LM Studio, Ollama,",
-            "vLLM, ...). A opens the Coding API screen to set one up.",
+            "Pocket Coder needs a provider to code with: Claude,",
+            "OpenAI, or a server of your own (Custom 1-5). A opens the",
+            "Coding API screen to pick one and set its key and model.",
         ]
         for n, line in enumerate(lines):
             self.text(line, 14, C_TEXT2, (x, 100 + n * 21))
@@ -4549,14 +4688,18 @@ class App:
             self.set_draft("Also make the paddle a bit smaller on later lev")
             self.kb.row, self.kb.col = 2, 4
         if screen in ("guessapi", "gmodes"):
-            self.settings["guess_url"] = "http://127.0.0.1:8000/v1"
-            self.settings["guess_key"] = "sk-demo-key"
-            self.settings["guess_model"] = "qwen2.5-coder-7b"
+            self.settings["guess_provider"] = "custom1"
+            self.settings["custom1_url"] = "http://127.0.0.1:8000/v1"
+            self.settings["custom1_key"] = "sk-demo-key"
+            self.settings["guess_custom1_model"] = "qwen2.5-coder-7b"
         if screen == "capi":
             self.api_kind = "code"
-            self.settings["code_url"] = "http://127.0.0.1:8000/v1"
-            self.settings["code_key"] = "sk-demo-key"
-            self.settings["code_model"] = "qwen2.5-coder-7b"
+            self.settings["code_provider"] = "custom1"
+            self.settings["custom1_url"] = "http://127.0.0.1:8000/v1"
+            self.settings["custom1_key"] = "sk-demo-key"
+            self.settings["code_custom1_model"] = "qwen2.5-coder-7b"
+        if screen == "gproviders":
+            self.gprov_sel = 1
         if screen == "gmodes":
             self.gmodels = ["qwen2.5-coder-7b", "qwen2.5-coder-3b-instruct",
                             "llama-3.1-8b-instruct", "mistral-7b-instruct"]
