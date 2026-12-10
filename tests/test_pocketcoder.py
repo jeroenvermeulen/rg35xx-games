@@ -85,6 +85,41 @@ def openai_sse(chunks):
     return "".join(out).encode()
 
 
+def responses_sse(events):
+    """The SSE bytes of an OpenAI /responses stream made of `events`."""
+    return "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n"
+                   for e in events).encode()
+
+
+def responses_call(n, call_id, name, args):
+    """The /responses events of one function call, its arguments in two deltas."""
+    half = len(args) // 2
+    item = {"type": "function_call", "id": f"fc_{n}", "call_id": call_id, "name": name,
+            "arguments": ""}
+    return [{"type": "response.output_item.added", "output_index": n, "item": item},
+            {"type": "response.function_call_arguments.delta", "output_index": n,
+             "delta": args[:half]},
+            {"type": "response.function_call_arguments.delta", "output_index": n,
+             "delta": args[half:]},
+            {"type": "response.output_item.done", "output_index": n,
+             "item": dict(item, arguments=args)}]
+
+
+def responses_text(n, *parts):
+    item = {"type": "message", "id": f"msg_{n}", "role": "assistant", "content": []}
+    return ([{"type": "response.output_item.added", "output_index": n, "item": item}]
+            + [{"type": "response.output_text.delta", "output_index": n,
+                "content_index": 0, "delta": p} for p in parts]
+            + [{"type": "response.output_item.done", "output_index": n, "item": item}])
+
+
+def responses_done(status="completed", reason=None):
+    resp = {"status": status, "usage": {"input_tokens": 10, "output_tokens": 2}}
+    if reason:
+        resp["incomplete_details"] = {"reason": reason}
+    return {"type": "response." + status, "response": resp}
+
+
 def openai_chunk(delta=None, finish=None, usage=None):
     """One chunk of an OpenAI chat-completions stream."""
     chunk = {"id": "chatcmpl-1", "object": "chat.completion.chunk", "created": 0,
@@ -144,8 +179,8 @@ class FakeApi:
                     self.end_headers()
                     self.wfile.write(data)
                     return
-                if kind == "openai":                # an OpenAI-compatible stream
-                    data = openai_sse(payload)
+                if kind in ("openai", "responses"):   # an OpenAI stream
+                    data = (openai_sse if kind == "openai" else responses_sse)(payload)
                     self.send_response(200)
                     self.send_header("content-type", "text/event-stream")
                     self.send_header("content-length", str(len(data)))
@@ -692,6 +727,92 @@ class AgentTests(unittest.TestCase):
                          ["user", "tool", "assistant"])
         self.assertEqual(agent.cost, 0.0)
 
+    def openai_agent(self, script, effort="medium"):
+        self.fake = FakeApi(script)
+        tr = pc.Transcript()
+        agent = pc.Agent(pc.ResponsesApi("sk-openai", self.fake.url, "gpt-5.6"),
+                         tr, str(self.d.ws), str(self.d.base), str(self.d.cfg),
+                         effort=effort)
+        agent.price = (0.0, 0.0, 0.0, 0.0)
+        return agent, tr
+
+    def test_the_agent_loop_runs_on_openais_responses_api(self):
+        agent, tr = self.openai_agent([
+            ("responses", responses_call(0, "call_1", "bash", '{"command": "ls neonbricks"}')
+             + [responses_done()]),
+            ("responses", responses_text(0, "There is ", "one game.") + [responses_done()])])
+        asked = run_agent(agent, "What is here?")
+        self.assertEqual(asked, [])                 # ls runs without asking
+        r1, r2 = self.fake.requests
+        h = {k.lower(): v for k, v in r1["headers"].items()}
+        self.assertEqual(h["authorization"], "Bearer sk-openai")
+        b = r1["body"]
+        self.assertEqual(b["model"], "gpt-5.6")
+        self.assertTrue(b["stream"])
+        self.assertFalse(b["store"])
+        self.assertEqual(b["reasoning"], {"effort": "medium"})   # the Effort setting
+        self.assertEqual(b["max_output_tokens"], pc.MAX_TOKENS)
+        self.assertIn("Pocket Coder", b["instructions"])
+        self.assertEqual(len(b["input"]), 1)
+        self.assertEqual(b["input"][0]["role"], "user")
+        self.assertTrue(b["input"][0]["content"].endswith("What is here?"))
+        tool = b["tools"][0]
+        self.assertEqual((tool["type"], tool["name"]), ("function", "bash"))
+        self.assertIn("parameters", tool)
+        for field in ("messages", "system", "thinking", "output_config", "max_tokens"):
+            self.assertNotIn(field, b)
+        # the second request replays the call and its output, in that order
+        call, out = r2["body"]["input"][1:3]
+        self.assertEqual(call, {"type": "function_call", "call_id": "call_1",
+                                "name": "bash", "arguments": '{"command": "ls neonbricks"}'})
+        self.assertEqual(out["type"], "function_call_output")
+        self.assertEqual(out["call_id"], "call_1")
+        self.assertIn("neonbricks.pygame", out["output"])
+        items, _ = tr.snapshot()
+        self.assertEqual([i["kind"] for i in items], ["user", "tool", "assistant"])
+        self.assertEqual(items[-1]["text"], "There is one game.")
+
+    def test_a_refused_effort_becomes_the_nearest_the_model_offers(self):
+        refused = ("status", (400, {"message": "Unsupported value: 'reasoning.effort' does "
+                                    "not support 'xhigh' with this model. Supported values "
+                                    "are: 'low', 'medium', and 'high'."}))
+        answer = ("responses", responses_text(0, "ok") + [responses_done()])
+        agent, tr = self.openai_agent([refused, answer, answer], effort="xhigh")
+        run_agent(agent, "hi")
+        self.assertEqual(self.fake.requests[1]["body"]["reasoning"], {"effort": "high"})
+        run_agent(agent, "again")                       # remembered: asked once
+        self.assertEqual(len(self.fake.requests), 3)
+        self.assertEqual(self.fake.requests[2]["body"]["reasoning"], {"effort": "high"})
+        self.assertEqual(tr.snapshot()[0][-1]["text"], "ok")
+
+    def test_a_model_without_reasoning_gets_no_reasoning_field(self):
+        refused = ("status", (400, {"message": "Unsupported parameter: 'reasoning.effort' "
+                                    "is not supported with this model."}))
+        agent, tr = self.openai_agent([refused, ("responses", responses_text(0, "ok")
+                                                 + [responses_done()])])
+        run_agent(agent, "hi")
+        self.assertNotIn("reasoning", self.fake.requests[1]["body"])
+        self.assertEqual(tr.snapshot()[0][-1]["text"], "ok")
+
+    def test_a_failed_response_is_reported(self):
+        agent, tr = self.openai_agent([("responses", [
+            {"type": "response.failed",
+             "response": {"error": {"code": "invalid_prompt", "message": "Nope."}}}])])
+        run_agent(agent, "hi")
+        items, _ = tr.snapshot()
+        self.assertEqual(items[-1]["kind"], "error")
+        self.assertIn("Nope.", items[-1]["text"])
+
+    def test_an_answer_cut_off_at_the_limit_says_so(self):
+        agent, _ = self.openai_agent([("responses", responses_text(0, "long")
+                                       + [responses_done("incomplete", "max_output_tokens")])])
+        run_agent(agent, "hi")
+        self.assertEqual(agent.messages[-1]["role"], "assistant")
+        events = list(pc.responses_events(responses_sse(
+            responses_text(0, "x") + [responses_done("incomplete", "max_output_tokens")]
+        ).splitlines(keepends=True), "m"))
+        self.assertEqual(events[-2][1]["delta"]["stop_reason"], "max_tokens")
+
     def test_command_runs_after_approval_without_screen_or_key(self):
         agent, _ = self.agent([
             ("events", message([{"type": "tool_use", "id": "t1", "name": "bash", "input": {
@@ -1147,7 +1268,7 @@ class AppTests(unittest.TestCase):
         app.settings["openai_key"] = "sk-openai"
         self.assertTrue(app.provider_ready("openai"))
         app.retarget_agent()
-        self.assertIs(type(app.agent.api), pc.OpenAiApi)
+        self.assertIs(type(app.agent.api), pc.ResponsesApi)     # OpenAI: /responses
         self.assertEqual(app.agent.api.url, pc.OPENAI_URL)
         self.assertEqual(app.agent.price, (0.0, 0.0, 0.0, 0.0))
 

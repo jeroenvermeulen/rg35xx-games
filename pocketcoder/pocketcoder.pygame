@@ -887,10 +887,7 @@ class OpenAiApi(Api):
         return guess_endpoint(self.url)
 
     def stream(self, body, builder):
-        req = openai_request(body, self.model)
-        if self.url.rstrip("/") == OPENAI_URL:      # its reasoning models refuse max_tokens
-            req["max_completion_tokens"] = req.pop("max_tokens")
-        return super().stream(req, builder)
+        return super().stream(openai_request(body, self.model), builder)
 
     def headers(self, body):
         headers = {"content-type": "application/json", "user-agent": UA,
@@ -908,6 +905,207 @@ class OpenAiApi(Api):
             return ApiError("Secure connection failed. Check the date and time in "
                             "Knulli's system settings.")
         return ApiError(f"Can't reach {self.url}. Is the server running?", retry=True)
+
+
+# ---------------------------------------------------- OpenAI's Responses API --
+# OpenAI's newer models refuse function tools on /chat/completions unless they
+# don't reason at all, so the agent talks to OpenAI itself through /responses.
+REASONING_LEVELS = ("none", "minimal", "low", "medium", "high", "xhigh")
+
+
+def responses_request(body, model, effort=None):
+    """An Anthropic Messages body as an OpenAI /responses request. Thinking
+    blocks and the Anthropic-only fields are dropped, tool_use blocks become
+    function_call items and tool_result blocks function_call_output items.
+    `effort`: the reasoning effort; None: send no reasoning field."""
+    items = []
+    for msg in body.get("messages") or []:
+        role = msg.get("role")
+        content = msg.get("content")
+        if isinstance(content, str):
+            items.append({"role": role, "content": content})
+            continue
+        text, calls, results = [], [], []
+        for block in content or []:
+            kind = block.get("type")
+            if kind == "text":
+                text.append(block.get("text", ""))
+            elif kind == "tool_use":
+                calls.append({"type": "function_call",
+                              "call_id": block.get("id") or f"call_{len(calls)}",
+                              "name": block.get("name", ""),
+                              "arguments": json.dumps(block.get("input") or {})})
+            elif kind == "tool_result":
+                out = block.get("content")
+                if isinstance(out, list):
+                    out = "\n".join(b.get("text", "") for b in out if isinstance(b, dict))
+                results.append({"type": "function_call_output",
+                                "call_id": block.get("tool_use_id") or "",
+                                "output": "" if out is None else str(out)})
+        if role == "assistant":
+            if text:
+                items.append({"role": "assistant", "content": "\n".join(text)})
+            items.extend(calls)
+        else:
+            items.extend(results)               # answers right after their calls
+            if text:
+                items.append({"role": "user", "content": "\n".join(text)})
+    req = {"model": model, "input": items, "stream": True, "store": False}
+    system = body.get("system")
+    if isinstance(system, str) and system.strip():
+        req["instructions"] = system
+    if body.get("max_tokens"):
+        req["max_output_tokens"] = body["max_tokens"]
+    if effort:
+        req["reasoning"] = {"effort": effort}
+    if body.get("tools"):
+        req["tools"] = [{"type": "function", **openai_tool(t)["function"]}
+                        for t in body["tools"]]
+    return req
+
+
+def responses_events(lines, model):
+    """Anthropic-shaped (event, data) pairs from an OpenAI /responses stream,
+    so MessageBuilder can't tell the difference."""
+    started = False
+    blocks = {}             # (output_index, "text" | "think" | "call") -> block index
+    args_seen = set()       # calls whose arguments came as deltas
+    next_index = [0]
+    called = False
+
+    def begin():
+        nonlocal started
+        if started:
+            return []
+        started = True
+        return [("message_start", {"type": "message_start", "message": {
+            "id": "msg_openai", "type": "message", "role": "assistant",
+            "model": model, "content": [], "stop_reason": None, "usage": {}}})]
+
+    def start(key, block):
+        i = next_index[0]
+        next_index[0] += 1
+        blocks[key] = i
+        return ("content_block_start", {"type": "content_block_start", "index": i,
+                                        "content_block": block})
+
+    def delta(key, d):
+        return ("content_block_delta", {"type": "content_block_delta",
+                                        "index": blocks[key], "delta": d})
+
+    def close(n):
+        for key in [k for k in blocks if k[0] == n]:
+            yield ("content_block_stop", {"type": "content_block_stop",
+                                          "index": blocks.pop(key)})
+
+    for _event, data in parse_sse(lines):
+        kind = data.get("type") or _event or ""
+        n = data.get("output_index", 0)
+        if kind == "response.output_text.delta" and data.get("delta"):
+            yield from begin()
+            if (n, "text") not in blocks:
+                yield start((n, "text"), {"type": "text", "text": ""})
+            yield delta((n, "text"), {"type": "text_delta", "text": data["delta"]})
+        elif kind in ("response.reasoning_summary_text.delta",
+                      "response.reasoning_text.delta") and data.get("delta"):
+            yield from begin()
+            if (n, "think") not in blocks:
+                yield start((n, "think"), {"type": "thinking", "thinking": "",
+                                           "signature": ""})
+            yield delta((n, "think"), {"type": "thinking_delta",
+                                       "thinking": data["delta"]})
+        elif kind == "response.output_item.added":
+            item = data.get("item") or {}
+            if item.get("type") == "function_call":
+                yield from begin()
+                called = True
+                yield start((n, "call"), {"type": "tool_use",
+                                          "id": item.get("call_id") or f"call_{n}",
+                                          "name": item.get("name") or "", "input": {}})
+        elif kind == "response.function_call_arguments.delta" and data.get("delta"):
+            if (n, "call") in blocks:
+                args_seen.add(n)
+                yield delta((n, "call"), {"type": "input_json_delta",
+                                          "partial_json": data["delta"]})
+        elif kind == "response.output_item.done":
+            item = data.get("item") or {}
+            if (n, "call") in blocks and n not in args_seen and item.get("arguments"):
+                yield delta((n, "call"), {"type": "input_json_delta",
+                                          "partial_json": item["arguments"]})
+            yield from close(n)
+        elif kind in ("response.completed", "response.incomplete"):
+            yield from begin()
+            for key in list(blocks):
+                yield ("content_block_stop", {"type": "content_block_stop",
+                                              "index": blocks.pop(key)})
+            resp = data.get("response") or {}
+            why = (resp.get("incomplete_details") or {}).get("reason")
+            stop = ("max_tokens" if why == "max_output_tokens"
+                    else "refusal" if why == "content_filter"
+                    else "tool_use" if called else "end_turn")
+            u = resp.get("usage") or {}
+            usage = {"input_tokens": u.get("input_tokens") or 0,
+                     "output_tokens": u.get("output_tokens") or 0}
+            yield ("message_delta", {"type": "message_delta",
+                                     "delta": {"stop_reason": stop}, "usage": usage})
+            yield ("message_stop", {"type": "message_stop"})
+            return
+        elif kind in ("response.failed", "error"):
+            err = (data.get("response") or {}).get("error") or data.get("error") or data
+            code = str(err.get("code") or "")
+            raise ApiError(f"OpenAI: {err.get('message') or code or 'the request failed'}",
+                           retry=code in ("server_error", "rate_limit_exceeded"))
+
+
+class ResponsesApi(OpenAiApi):
+    """The agent against OpenAI itself (menu: Coding API), through /responses,
+    with the reasoning effort from the Effort setting. A model that refuses
+    that effort gets the nearest one it offers; one that doesn't reason gets
+    none. What a model refused is remembered for the next requests."""
+
+    def __init__(self, key, url, model, timeout=300):
+        super().__init__(key, url, model, timeout)
+        self.effort_for = {}            # asked effort -> what the model takes (None: none)
+        self.no_max = False             # the model refused max_output_tokens
+
+    def endpoint(self, body):
+        return self.url.rstrip("/") + "/responses"
+
+    def stream(self, body, builder):
+        asked = (body.get("output_config") or {}).get("effort") or DEFAULT_EFFORT
+        for attempt in range(4):
+            effort = self.effort_for.get(asked, asked)
+            req = responses_request(body, self.model, effort)
+            if self.no_max:
+                req.pop("max_output_tokens", None)
+            try:
+                return Api.stream(self, req, builder)
+            except ApiError as e:
+                if e.status != 400 or attempt == 3 or not self.adapt(asked, effort, str(e)):
+                    raise
+
+    def adapt(self, asked, effort, msg):
+        """A 400 about the reasoning effort or the output limit: change it for
+        this request and the next ones. False: the refusal is about something
+        else."""
+        m = msg.lower()
+        if "max_output_tokens" in m and not self.no_max:
+            self.no_max = True
+            return True
+        if "reasoning" not in m or effort is None:
+            return False
+        offered = m.split("supported values", 1)[1] if "supported values" in m else ""
+        levels = [lv for lv in REASONING_LEVELS if f"'{lv}'" in offered and lv != effort]
+        if levels:                      # the nearest it offers; on a tie, the lower one
+            want = REASONING_LEVELS.index(effort)
+            self.effort_for[asked] = min(levels,
+                                         key=lambda lv: abs(REASONING_LEVELS.index(lv) - want))
+        else:                           # it takes no reasoning at all
+            self.effort_for[asked] = None
+        return True
+
+    def events(self, resp):
+        return responses_events(resp, self.model)
 
 
 # ---------------------------------------------------------------- transcript -
@@ -3333,6 +3531,9 @@ class App:
         prov = self.settings["code_provider"]
         if prov == "claude":
             return Api(self.provider_key("claude"), self.api_url)
+        if prov == "openai":
+            return ResponsesApi(self.provider_key(prov), self.provider_url(prov),
+                                self.provider_model("code", prov) or "default")
         return OpenAiApi(self.provider_key(prov), self.provider_url(prov),
                          self.provider_model("code", prov) or "default")
 
