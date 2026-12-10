@@ -102,6 +102,7 @@ class FakeApi:
     def __init__(self, script):
         self.script = list(script)
         self.requests = []
+        self.gets = []
         fake = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -109,6 +110,7 @@ class FakeApi:
                 pass
 
             def do_GET(self):
+                fake.gets.append({"headers": dict(self.headers), "path": self.path})
                 data = json.dumps({"data": [{"id": "qwen2.5-coder-7b"},
                                             {"id": "llama-3.1-8b"}]}).encode()
                 self.send_response(200)
@@ -927,6 +929,17 @@ class GuesserTests(unittest.TestCase):
                          ["qwen2.5-coder-7b", "llama-3.1-8b"])
         self.assertEqual(self.fake.requests, [])       # a GET, not a POST
 
+    def test_fetch_claude_models_reads_the_models_beside_the_messages_endpoint(self):
+        self.fake = FakeApi([])
+        self.assertEqual(pc.fetch_claude_models(self.fake.url, "sk-claude"),
+                         ["qwen2.5-coder-7b", "llama-3.1-8b"])
+        self.assertEqual(self.fake.gets[0]["path"], "/v1/models")
+        h = {k.lower(): v for k, v in self.fake.gets[0]["headers"].items()}
+        self.assertEqual(h["x-api-key"], "sk-claude")
+        self.assertEqual(h["anthropic-version"], pc.API_VERSION)
+        self.assertNotIn("authorization", h)
+        self.assertEqual(self.fake.requests, [])       # a GET, not a POST
+
     def test_runs_in_the_background_and_stops_on_a_bad_key(self):
         g = self.guesser([guess_reply("speed faster")])
         g.want("make it ", "", "")
@@ -1030,6 +1043,30 @@ class AppTests(unittest.TestCase):
         self.assertIs(type(app.agent.api), pc.OpenAiApi)
         self.assertEqual(app.agent.api.url, pc.OPENAI_URL)
         self.assertEqual(app.agent.price, (0.0, 0.0, 0.0, 0.0))
+
+    def test_the_model_row_offers_the_providers_models(self):
+        app = self.app()
+        app.settings["claude_key"] = "sk-claude"
+        app.open_capi()
+        app.gapi_sel = [n for n, (name, _) in enumerate(app.api_fields())
+                        if name == "code_claude_model"][0]
+        app.input.pressed = {"a"}
+        app.handle_capi()
+        self.assertEqual(app.state, "gmodes")
+        app.input.pressed = {"b"}
+        app.handle_gmodes()
+        self.assertEqual(app.state, "capi")
+
+    def test_without_a_key_the_model_row_is_typed_by_hand(self):
+        (self.d.cfg / "api_key").unlink()
+        app = self.app()
+        app.open_capi()
+        app.gapi_sel = [n for n, (name, _) in enumerate(app.api_fields())
+                        if name == "code_claude_model"][0]
+        app.input.pressed = {"a"}
+        app.handle_capi()
+        self.assertEqual(app.state, "capi")
+        self.assertEqual(app.gapi_edit, "code_claude_model")
 
     def test_the_old_settings_migrate_to_providers(self):
         (self.d.cfg / "settings.json").write_text(json.dumps({
@@ -1170,6 +1207,13 @@ class AppTests(unittest.TestCase):
         self.assertEqual(again.settings["guess_custom1_model"], "qwen2.5-coder-7b")
         self.assertEqual(again.guesser.custom_model, "qwen2.5-coder-7b")
         self.assertEqual(again.guesser.url, "http://127.0.0.1:8000/v1")
+
+    def test_settings_are_saved_as_formatted_json(self):
+        app = self.app()
+        app.save_settings()
+        text = (self.d.cfg / "settings.json").read_text()
+        self.assertIn('\n  "claude_key"', text)        # indented, one key per line
+        self.assertEqual(json.loads(text), app.settings)
 
     def test_typing_a_url_by_hand_switches_the_guesser_over(self):
         app = self.app()

@@ -2854,21 +2854,8 @@ def guess_endpoint(url):
     return url.rstrip("/") + "/chat/completions"
 
 
-def fetch_models(url, key="", timeout=6):
-    """Model ids an OpenAI-compatible server offers (GET /models). Raises ApiError."""
-    headers = {"user-agent": UA}
-    if key:
-        headers["authorization"] = "Bearer " + key
-    try:
-        req = urllib.request.Request(url.rstrip("/") + "/models", headers=headers)
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8", "replace"))
-    except urllib.error.HTTPError as e:
-        raise Api.http_error(e, {}) from None
-    except urllib.error.URLError as e:
-        raise ApiError(f"Can't reach {url}. Is the server running?", retry=True) from None
-    except (OSError, ValueError) as e:
-        raise ApiError(f"The model list failed ({type(e).__name__}).", retry=True) from None
+def model_ids(data):
+    """Model ids from a /models reply: strings, or objects with an id or name."""
     items = data.get("data") if isinstance(data, dict) else data
     ids = []
     for m in items or []:
@@ -2877,6 +2864,44 @@ def fetch_models(url, key="", timeout=6):
         elif isinstance(m, dict):
             ids.append(m.get("id") or m.get("name") or "")
     return [i for i in ids if i]
+
+
+def fetch_models(url, key="", timeout=6):
+    """Model ids an OpenAI-compatible server offers (GET /models). Raises ApiError."""
+    headers = {"user-agent": UA}
+    if key:
+        headers["authorization"] = "Bearer " + key
+    ctx = ssl_context() if url.startswith("https") else None
+    try:
+        req = urllib.request.Request(url.rstrip("/") + "/models", headers=headers)
+        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        raise Api.http_error(e, {}) from None
+    except urllib.error.URLError as e:
+        raise ApiError(f"Can't reach {url}. Is the server running?", retry=True) from None
+    except (OSError, ValueError) as e:
+        raise ApiError(f"The model list failed ({type(e).__name__}).", retry=True) from None
+    return model_ids(data)
+
+
+def fetch_claude_models(api_url, key, timeout=6):
+    """Model ids Claude's API offers: GET /models beside the messages endpoint.
+    Raises ApiError."""
+    url = api_url.rsplit("/", 1)[0] + "/models"
+    headers = {"x-api-key": key, "anthropic-version": API_VERSION, "user-agent": UA}
+    ctx = ssl_context() if url.startswith("https") else None
+    try:
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        raise Api.http_error(e, {}) from None
+    except urllib.error.URLError as e:
+        raise Api.net_error(e.reason) from None
+    except (OSError, ValueError) as e:
+        raise ApiError(f"The model list failed ({type(e).__name__}).", retry=True) from None
+    return model_ids(data)
 
 
 class Guesser:
@@ -3382,7 +3407,7 @@ class App:
             os.makedirs(self.config_dir, exist_ok=True)
             path = os.path.join(self.config_dir, "settings.json")
             with open(path + ".tmp", "w", encoding="utf-8") as f:
-                json.dump(self.settings, f)
+                json.dump(self.settings, f, indent=2)
             os.replace(path + ".tmp", path)
         except OSError:
             pass
@@ -4366,8 +4391,7 @@ class App:
             prov = self.settings[kind + "_provider"]
             if name == kind + "_provider":
                 self.open_providers()
-            elif name.endswith("_model") and prov.startswith("custom") \
-                    and self.settings[prov + "_url"]:
+            elif name.endswith("_model") and self.provider_ready(prov):
                 self.open_gmodels()
             else:
                 self.gapi_edit = name
@@ -4480,7 +4504,8 @@ class App:
         self.footer([("A", "choose"), ("B", "back")])
 
     def open_gmodels(self):
-        """Offer the models the server lists (GET /models)."""
+        """Offer the models the provider lists: Claude's /v1/models, or an
+        OpenAI-compatible server's /models."""
         prov = self.settings[self.api_kind + "_provider"]
         url = self.provider_url(prov)
         key = self.provider_key(prov)
@@ -4491,7 +4516,10 @@ class App:
 
         def work():
             try:
-                self.gmodels = fetch_models(url, key)
+                if prov == "claude":
+                    self.gmodels = fetch_claude_models(self.api_url, key)
+                else:
+                    self.gmodels = fetch_models(url, key)
             except ApiError as e:
                 self.gmodels_err = str(e)
             except Exception as e:                       # never take the app down
@@ -4603,7 +4631,7 @@ class App:
         pygame.draw.rect(s, C_LINE, rect, 1, border_radius=14)
         models = self.gmodels
         if models is None and not self.gmodels_err:
-            self.text("Loading models from " + self.provider_url(prov), 14, C_TEXT2,
+            self.text("Loading models from " + self.provider_hint(prov), 14, C_TEXT2,
                       rect.center, "center")
         elif self.gmodels_err or not models:
             reason = self.gmodels_err or "The server lists no models."
@@ -4612,7 +4640,7 @@ class App:
             self.text("A: type the model name by hand", 13, C_DIM2,
                       (rect.x + 16, rect.y + 42))
         else:
-            self.text(ellipsize(self.font(12), self.provider_url(prov), rect.w - 32),
+            self.text(ellipsize(self.font(12), self.provider_hint(prov), rect.w - 32),
                       12, C_DIM, (rect.x + 16, rect.y + 10))
             start = clamp(self.gmodel_sel - 3, 0, max(0, len(models) - 8))
             mono = self.font(14, mono=True)
