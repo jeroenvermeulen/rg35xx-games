@@ -766,6 +766,20 @@ class AgentTests(unittest.TestCase):
         self.assertIn("out of credits", items[-1]["text"])
         self.assertIn("platform.claude.com", items[-1]["text"])
 
+    def test_openai_out_of_quota_is_not_a_rate_limit(self):
+        # OpenAI answers 429 insufficient_quota when the account has no credits
+        agent, tr = self.agent([("status", (429, {
+            "type": "insufficient_quota", "code": "insufficient_quota",
+            "message": "You exceeded your current quota, please check your plan and "
+                       "billing details."}))])
+        run_agent(agent, "hi")
+        self.assertEqual(len(self.fake.requests), 1)          # not retried
+        items, _ = tr.snapshot()
+        self.assertEqual(items[-1]["kind"], "error")
+        self.assertIn("no credits", items[-1]["text"])
+        self.assertIn("platform.openai.com", items[-1]["text"])
+        self.assertNotIn("Rate limited", items[-1]["text"])
+
     def test_stop_while_streaming(self):
         agent, tr = self.agent([
             ("stall", message([{"type": "text", "text": "a long answer"}])[:3]),
@@ -975,6 +989,16 @@ class GuesserTests(unittest.TestCase):
         for field in ("max_tokens", "temperature", "chat_template_kwargs"):
             self.assertNotIn(field, b)
 
+    def test_no_quota_stops_the_guesses_instead_of_waiting(self):
+        g = self.openai_guesser([("status", (429, {
+            "type": "insufficient_quota",
+            "message": "You exceeded your current quota, please check your plan and "
+                       "billing details."}))])
+        with self.assertRaises(pc.ApiError) as cm:
+            g.ask("x ", "", "")
+        self.assertFalse(cm.exception.retry)
+        self.assertIn("no credits", str(cm.exception))
+
     def test_an_unrelated_bad_request_still_stops_the_guesses(self):
         self.fake = FakeApi([("status", (400, {"message": "The model 'gpt-x' does not "
                                                "exist"}))])
@@ -1048,6 +1072,16 @@ class AppTests(unittest.TestCase):
         return pc.App(pygame.Surface((pc.W, pc.H)), headless=True, workspace=str(self.d.ws),
                       read_root=str(self.d.base), config_dir=str(self.d.cfg),
                       api_url="http://127.0.0.1:9/v1/messages")
+
+    def test_a_stopped_guesser_says_why_on_screen(self):
+        app = self.app()
+        app.settings["openai_key"] = "sk-openai"
+        app.settings["guess_provider"] = "openai"
+        app.configure_guesser()
+        app.guesser.on_stop("This API key's account has no credits left (429). For "
+                            "OpenAI, add credits at platform.openai.com under Billing.")
+        self.assertIn("Word guesses stopped", app.toast[0])
+        app.draw()                          # a long reason wraps instead of overflowing
 
     def test_every_screen_draws(self):
         for screen in ("chat", "compose", "approve", "menu", "settings", "setup",

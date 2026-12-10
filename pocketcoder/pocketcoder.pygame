@@ -662,6 +662,12 @@ class Api:
             field = next((f for f in ("fallbacks", "cache_control", "display")
                           if f in str(msg) and (f in body or f == "display")), None)
             return ApiError(f"Bad request: {msg}", status, field=field)
+        if status == 429 and "quota" in str(msg).lower():
+            # OpenAI's insufficient_quota: no credits, so waiting won't help
+            return ApiError("This API key's account has no credits left (429). For "
+                            "OpenAI, add credits at platform.openai.com under Billing "
+                            "(a ChatGPT plan doesn't include API usage).",
+                            status, billing=True)
         if status == 429:
             wait = float(e.headers.get("retry-after") or 10)
             return ApiError("Rate limited; trying again shortly.", status, True, wait)
@@ -3391,8 +3397,9 @@ class App:
         """Word guesses from the Word-guess API's provider: Claude Haiku,
         OpenAI, or a server of your own, each with this screen's model. A
         provider that isn't ready yet: no guesses."""
-        def stopped(why):
+        def stopped(why):                     # runs on the guesser's thread
             log(self.config_dir, "Word guesses stopped: " + why)
+            self.toast = ("Word guesses stopped: " + why, time.time() + 8)
         prov = self.settings["guess_provider"]
         if not self.provider_ready(prov):
             self.guesser = None
@@ -3595,11 +3602,16 @@ class App:
             self.toast = None
             return
         f = self.font(13)
-        w = f.size(msg)[0] + 36
-        rect = pygame.Rect((W - w) // 2, H - FOOT_H - STATUS_H - 44, w, 34)
+        lines = wrap(f, msg, W - 76)[:5]            # a long reason gets more lines
+        w = max(f.size(line)[0] for line in lines) + 36
+        lh = f.get_linesize()
+        h = 34 + lh * (len(lines) - 1)
+        rect = pygame.Rect((W - w) // 2, H - FOOT_H - STATUS_H - 10 - h, w, h)
         pygame.draw.rect(self.screen, C_PANEL2, rect, border_radius=10)
         pygame.draw.rect(self.screen, C_ACCENT2, rect, 1, border_radius=10)
-        self.text(msg, 13, C_TEXT, rect.center, "center")
+        top = rect.centery - lh * (len(lines) - 1) / 2
+        for n, line in enumerate(lines):
+            self.text(line, 13, C_TEXT, (rect.centerx, round(top + n * lh)), "center")
 
     def say(self, msg, sound="error"):
         self.toast = (msg, time.time() + 3.5)
