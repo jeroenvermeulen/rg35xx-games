@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
 
@@ -909,6 +910,78 @@ class GuesserTests(unittest.TestCase):
         self.assertIn("<before_cursor>Make the </before_cursor>", b["messages"][1]["content"])
         # Qwen3-style models think by default; the guesses must not
         self.assertEqual(b["chat_template_kwargs"], {"enable_thinking": False})
+
+    def openai_guesser(self, script, model="gpt-5-nano"):
+        self.fake = FakeApi(script)
+        patch = mock.patch.object(pc, "OPENAI_URL", self.fake.url)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return pc.Guesser("sk-openai", self.fake.url, custom_model=model)
+
+    def test_openai_gets_a_request_its_reasoning_models_accept(self):
+        g = self.openai_guesser([("json", {"choices": [{"message": {"content": "ball"}}]})])
+        self.assertEqual(g.ask("Make the ", "", ""), ["ball"])
+        b = self.fake.requests[0]["body"]
+        self.assertEqual(b["max_completion_tokens"], 64)
+        self.assertEqual(b["reasoning_effort"], "none")
+        for field in ("max_tokens", "temperature", "chat_template_kwargs"):
+            self.assertNotIn(field, b)
+
+    def test_a_refused_reasoning_effort_steps_to_what_the_model_offers(self):
+        refused = ("status", (400, {"message": "Unsupported value: 'reasoning_effort' does "
+                                    "not support 'none' with this model. Supported values "
+                                    "are: 'minimal', 'low', 'medium', and 'high'.",
+                                    "type": "invalid_request_error"}))
+        ok = ("json", {"choices": [{"message": {"content": "paddle"}}]})
+        g = self.openai_guesser([refused, ok, ok])
+        self.assertEqual(g.ask("Make the ", "", ""), ["paddle"])
+        self.assertEqual(self.fake.requests[1]["body"]["reasoning_effort"], "minimal")
+        g.ask("Make a ", "", "")              # remembered: no second refusal
+        self.assertEqual(len(self.fake.requests), 3)
+        self.assertEqual(self.fake.requests[2]["body"]["reasoning_effort"], "minimal")
+
+    def test_a_model_that_only_reasons_low_gets_room_to_answer(self):
+        refused = ("status", (400, {"message": "Unsupported value: 'reasoning_effort' does "
+                                    "not support 'none' with this model. Supported values "
+                                    "are: 'low', 'medium', and 'high'."}))
+        g = self.openai_guesser([refused, ("json", {"choices": [{"message": {"content": "a"}}]})])
+        g.ask("x ", "", "")
+        b = self.fake.requests[1]["body"]
+        self.assertEqual(b["reasoning_effort"], "low")
+        self.assertEqual(b["max_completion_tokens"], 1024)
+
+    def test_a_model_without_reasoning_gets_no_reasoning_effort(self):
+        refused = ("status", (400, {"message": "Unrecognized request argument supplied: "
+                                    "reasoning_effort"}))
+        g = self.openai_guesser([refused, ("json", {"choices": [{"message": {"content": "a"}}]})],
+                                model="gpt-4.1-nano")
+        self.assertEqual(g.ask("x ", "", ""), ["a"])
+        self.assertNotIn("reasoning_effort", self.fake.requests[1]["body"])
+
+    def test_a_custom_server_that_refuses_fields_gets_them_changed(self):
+        self.fake = FakeApi([
+            ("status", (400, {"message": "Unsupported parameter: 'max_tokens' is not "
+                              "supported with this model. Use 'max_completion_tokens' "
+                              "instead."})),
+            ("status", (400, {"message": "Unsupported value: 'temperature' does not "
+                              "support 0 with this model."})),
+            ("status", (400, {"message": "Unrecognized request argument supplied: "
+                              "chat_template_kwargs"})),
+            ("json", {"choices": [{"message": {"content": "ball"}}]})])
+        g = pc.Guesser("", self.fake.url, custom_model="m")
+        self.assertEqual(g.ask("x ", "", ""), ["ball"])
+        b = self.fake.requests[3]["body"]
+        self.assertEqual(b["max_completion_tokens"], 64)
+        for field in ("max_tokens", "temperature", "chat_template_kwargs"):
+            self.assertNotIn(field, b)
+
+    def test_an_unrelated_bad_request_still_stops_the_guesses(self):
+        self.fake = FakeApi([("status", (400, {"message": "The model 'gpt-x' does not "
+                                               "exist"}))])
+        g = pc.Guesser("", self.fake.url, custom_model="gpt-x")
+        with self.assertRaises(pc.ApiError):
+            g.ask("x ", "", "")
+        self.assertEqual(len(self.fake.requests), 1)
 
     def test_junk_from_a_small_model_never_reaches_the_bar(self):
         # a base model answered with Korean; that is dropped, the good words stay

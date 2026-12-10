@@ -881,7 +881,10 @@ class OpenAiApi(Api):
         return guess_endpoint(self.url)
 
     def stream(self, body, builder):
-        return super().stream(openai_request(body, self.model), builder)
+        req = openai_request(body, self.model)
+        if self.url.rstrip("/") == OPENAI_URL:      # its reasoning models refuse max_tokens
+            req["max_completion_tokens"] = req.pop("max_tokens")
+        return super().stream(req, builder)
 
     def headers(self, body):
         headers = {"content-type": "application/json", "user-agent": UA,
@@ -2933,6 +2936,7 @@ class Guesser:
         self.failures = 0
         self.quiet_until = 0.0
         self.stopped = ""                 # why it gave up, if it did
+        self.openai_fixes = {}            # field: value (None: leave out) a server asked for
 
     def get(self, before, after):
         return self.results.get((before, after))
@@ -3020,32 +3024,91 @@ class Guesser:
                         if b.get("type") == "text")
         return self.words_from(text)
 
-    def ask_openai(self, before, after):
-        """Guesses from an OpenAI-compatible server (/chat/completions)."""
+    def openai_body(self, before, after):
+        """The /chat/completions request for a guess, with the changes earlier
+        refusals asked for (openai_fixes)."""
         body = {"model": self.custom_model or "default",
-                "max_tokens": 64,
-                "temperature": 0,
-                # Qwen3-style models think by default and would spend the whole
-                # reply on reasoning; servers that don't know the field ignore it.
-                "chat_template_kwargs": {"enable_thinking": False},
                 "messages": [{"role": "system", "content": GUESS_PROMPT},
                              {"role": "user", "content": guess_draft(before, after)}]}
+        if self.url.rstrip("/") == OPENAI_URL:
+            # OpenAI's reasoning models refuse max_tokens and any temperature
+            # but the default, and OpenAI refuses fields it doesn't know.
+            # Reasoning would eat the 64 tokens: ask for as little as there is.
+            body["max_completion_tokens"] = 64
+            body["reasoning_effort"] = "none"
+        else:
+            body["max_tokens"] = 64
+            body["temperature"] = 0
+            # Qwen3-style models think by default and would spend the whole
+            # reply on reasoning; servers that don't know the field ignore it.
+            body["chat_template_kwargs"] = {"enable_thinking": False}
+        for field, value in self.openai_fixes.items():
+            if field in body:
+                if value is None:
+                    del body[field]
+                else:
+                    body[field] = value
+        return body
+
+    def adapt(self, body, msg):
+        """A 400 that names one of the guess request's optional fields: change
+        that field, in this request and the ones after it. False: the refusal
+        is about something else."""
+        m = msg.lower()
+        fixes = {}
+        if "reasoning_effort" in body and "reasoning_effort" in m:
+            # "Supported values are: 'low', 'medium', and 'high'": the least
+            # reasoning it offers; no such list: the model takes no effort at all
+            offered = m.split("supported values", 1)[1] if "supported values" in m else ""
+            level = next((lv for lv in ("none", "minimal", "low") if f"'{lv}'" in offered),
+                         None)
+            fixes["reasoning_effort"] = level
+            if level == "low":              # it will reason: leave room for the answer
+                for field in ("max_completion_tokens", "max_tokens"):
+                    if field in body:
+                        fixes[field] = 1024
+        elif "max_tokens" in body and "max_completion_tokens" in m:
+            fixes["max_completion_tokens"] = body["max_tokens"]
+            fixes["max_tokens"] = None
+        elif "temperature" in body and "temperature" in m:
+            fixes["temperature"] = None
+        elif "chat_template_kwargs" in body and "chat_template_kwargs" in m:
+            fixes["chat_template_kwargs"] = None
+        before = dict(body)
+        for field, value in fixes.items():
+            self.openai_fixes[field] = value
+            if value is None:
+                body.pop(field, None)
+            else:
+                body[field] = value
+        return body != before               # unchanged: asking again won't help
+
+    def ask_openai(self, before, after):
+        """Guesses from an OpenAI-compatible server (/chat/completions). A
+        refused optional field is changed and the guess asked again."""
+        body = self.openai_body(before, after)
         headers = {"content-type": "application/json", "user-agent": UA}
         if self.key:
             headers["authorization"] = "Bearer " + self.key
-        req = urllib.request.Request(guess_endpoint(self.url),
-                                     data=json.dumps(body).encode("utf-8"),
-                                     method="POST", headers=headers)
-        try:
-            with urllib.request.urlopen(req, timeout=self.timeout, context=self.ctx) as resp:
-                data = json.loads(resp.read().decode("utf-8", "replace"))
-        except urllib.error.HTTPError as e:
-            raise Api.http_error(e, body) from None
-        except urllib.error.URLError as e:
-            raise ApiError(f"Can't reach {self.url}. Is the server running?",
-                           retry=True) from None
-        except (OSError, ValueError) as e:
-            raise ApiError(f"Guess failed ({type(e).__name__}).", retry=True) from None
+        for attempt in range(5):
+            req = urllib.request.Request(guess_endpoint(self.url),
+                                         data=json.dumps(body).encode("utf-8"),
+                                         method="POST", headers=headers)
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout,
+                                            context=self.ctx) as resp:
+                    data = json.loads(resp.read().decode("utf-8", "replace"))
+                break
+            except urllib.error.HTTPError as e:
+                err = Api.http_error(e, body)
+                if err.status == 400 and attempt < 4 and self.adapt(body, str(err)):
+                    continue
+                raise err from None
+            except urllib.error.URLError as e:
+                raise ApiError(f"Can't reach {self.url}. Is the server running?",
+                               retry=True) from None
+            except (OSError, ValueError) as e:
+                raise ApiError(f"Guess failed ({type(e).__name__}).", retry=True) from None
         choices = data.get("choices") or []
         text = (choices[0].get("message") or {}).get("content") if choices else ""
         return self.words_from(text or "")
