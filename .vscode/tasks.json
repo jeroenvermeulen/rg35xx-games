@@ -46,7 +46,7 @@
         {
             "label": "Pocket Coder: windowed",
             "type": "shell",
-            "command": ".venv/bin/python pocketcoder/pocketcoder.pygame --windowed",
+            "command": ".venv/bin/python pocketcoder/pocketcoder.pygame --windowed --config ~/.pocketcoder --workspace ~/repos/ai/rg35xx-games --read-root ~",
             "problemMatcher": []
         },
         {
