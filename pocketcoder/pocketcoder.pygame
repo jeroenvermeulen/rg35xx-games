@@ -198,6 +198,7 @@ C_BG2 = (21, 13, 36)
 C_BAR = (7, 8, 18)
 C_PANEL = (21, 23, 44)
 C_PANEL2 = (33, 36, 66)
+C_KEYBG = (14, 15, 30)         # keys and suggestion boxes
 C_SEL = (14, 50, 74)
 C_USER = (24, 30, 58)
 C_LINE = (52, 50, 90)
@@ -1510,6 +1511,7 @@ class Agent:
             self_path=SELF_PATH,
             headless=os.path.join(os.path.dirname(SELF_PATH), "headless.py"))
         self.chat_path = os.path.join(config_dir, "chat.json")
+        self.past_dir = os.path.join(config_dir, "chats")   # the past chats
 
     # ---------------------------------------------------------- state
     def save(self):
@@ -1548,6 +1550,10 @@ class Agent:
     def new_chat(self):
         if self.running:
             return False
+        if self.messages:
+            self.save()
+        self.archive()
+        self.prune_past()
         self.messages = []
         self.cost = 0.0
         self.last_input = 0
@@ -1557,6 +1563,83 @@ class Agent:
             os.remove(self.chat_path)
         except OSError:
             pass
+        return True
+
+    # ---------------------------------------------------------- past chats
+    PAST_MAX = 10
+
+    def archive(self):
+        """Move chat.json among the past chats, if it holds a conversation."""
+        try:
+            with open(self.chat_path, encoding="utf-8") as f:
+                data = json.load(f)
+            if not data.get("messages"):
+                return
+            os.makedirs(self.past_dir, exist_ok=True)
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            dest, n = os.path.join(self.past_dir, stamp + ".json"), 1
+            while os.path.exists(dest):
+                dest, n = os.path.join(self.past_dir, f"{stamp}-{n}.json"), n + 1
+            os.replace(self.chat_path, dest)
+        except (OSError, ValueError, AttributeError):
+            pass
+
+    def past_files(self):
+        """The past chat files, oldest first (by when they were last saved)."""
+        out = []
+        try:
+            for name in os.listdir(self.past_dir):
+                if name.endswith(".json"):
+                    path = os.path.join(self.past_dir, name)
+                    out.append((os.path.getmtime(path), name, path))
+        except OSError:
+            pass
+        return [path for _, _, path in sorted(out)]
+
+    def prune_past(self):
+        for path in self.past_files()[:-self.PAST_MAX]:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
+    def past_chats(self):
+        """The past chats, newest first: path, title, time and message count."""
+        self.prune_past()
+        out = []
+        for path in reversed(self.past_files()):
+            try:
+                with open(path, encoding="utf-8") as f:
+                    data = json.load(f)
+                when = os.path.getmtime(path)
+            except (OSError, ValueError):
+                continue
+            if data.get("model") != MODEL or not isinstance(data.get("messages"), list):
+                continue
+            users = [i.get("text", "") for i in data.get("items") or []
+                     if isinstance(i, dict) and i.get("kind") == "user"]
+            title = " ".join((users[0] if users else "(no messages)").split())
+            out.append({"path": path, "title": title, "when": when, "count": len(users)})
+        return out
+
+    def open_past(self, path):
+        """Continue a past chat; the current one becomes a past chat."""
+        if self.running:
+            return False
+        if self.messages:
+            self.save()
+        self.archive()
+        try:
+            os.replace(path, self.chat_path)
+        except OSError:
+            return False
+        self.prune_past()
+        self.messages = []
+        self.cost = 0.0
+        self.last_input = 0
+        self.tools.backed_up.clear()
+        self.transcript.clear()
+        self.load()
         return True
 
     def inventory(self):
@@ -2012,7 +2095,7 @@ SYMBOLS = [
                                ("==", 1.6)],
     [("SHIFT", 1.5), ("abc", 1.5), ("SPACE", 4), ("DEL", 1.5), ("SEND", 1.5)],
 ]
-KB_X, KB_Y, KB_W, KB_KH, KB_GAP = 16, 228, 608, 40, 5
+KB_X, KB_Y, KB_W, KB_KH, KB_GAP = 4, 253, 632, 35, 5
 BAR_H = 30                      # the word suggestion bar, just above the keys
 BAR2_H = 26                     # the multi-word suggestion bar, above that one
 BAR_SLOTS = 3
@@ -2068,9 +2151,10 @@ class Keyboard:
     @staticmethod
     def bar_rects(n_slots=BAR_SLOTS, bar_h=BAR_H):
         """One of the bars above the keys: its slots, left to right."""
-        w = (KB_W - KB_GAP * (n_slots - 1)) / n_slots
+        gap = 2                    # a 2 pixel space between the suggestions
+        w = (KB_W - gap * (n_slots - 1)) / n_slots
         y = KB_Y - BAR_H - 6 - (BAR2_H + 6 if n_slots == BAR2_SLOTS else 0)
-        return [pygame.Rect(round(KB_X + n * (w + KB_GAP)), y, round(w), bar_h)
+        return [pygame.Rect(round(KB_X + n * (w + gap)), y, round(w), bar_h)
                 for n in range(n_slots)]
 
     def rects(self):
@@ -3083,6 +3167,7 @@ class Draft:
             words = unique([match_case(typed, w) for w in claude
                             if w.lower().startswith(p) and len(w) > len(typed)]
                            + self.words.suggest(typed, 4, context))
+            words = [w for w in words if len(w.split()) == 1]   # one word per slot
             f = self.fix()
             if f:
                 rest = [w for w in words if w.lower() != f[2].lower()]
@@ -3097,7 +3182,8 @@ class Draft:
             if nxt is None:
                 return [None] * BAR_SLOTS, [None] * BAR2_SLOTS
             context = nxt[0]
-            words = unique(claude + self.words.predict(context))
+            words = [w for w in unique(claude + self.words.predict(context))
+                     if len(w.split()) == 1]                    # one word per slot
             kind = "next"
             phrases = [w for w in unique(self.words.phrases(context) + claude)
                        if len(w.split()) > 1]
@@ -3843,12 +3929,24 @@ class App:
         w = self.glyph_width(key)
         if key in ("A", "B", "X", "Y"):
             pygame.draw.circle(self.screen, C_KEY, (x + 9, cy), 9)
-            self.text(key, 11, C_INK, (x + 9, cy + 1), "center", bold=True)
+            self.ink_center(key, 11, pygame.Rect(x, cy - 9, 18, 18))
         else:
             rect = pygame.Rect(x, cy - 9, w, 18)
             pygame.draw.rect(self.screen, C_KEY, rect, border_radius=9)
-            self.text(key, 10, C_INK, rect.center, "center", bold=True)
+            self.ink_center(key, 10, rect)
         return w
+
+    def ink_center(self, key, size, box):
+        """Blit bold `key` so its visible letters (not the font box) are centred in `box`."""
+        ckey = ("ink", key, size)
+        hit = self.texts.get(ckey)
+        if hit is None:
+            surf = self.font(size, True).render(str(key), True, C_INK)
+            hit = (surf, surf.get_bounding_rect())
+            self.texts[ckey] = hit
+        surf, ink = hit
+        self.screen.blit(surf, (box.x + (box.w - ink.w) // 2 - ink.x,
+                                box.y + (box.h - ink.h) // 2 - ink.y))
 
     def hints(self, hints, x, cy, right=W - 12):
         for key, label in hints:
@@ -3859,9 +3957,8 @@ class App:
             x = self.text(label, 12, C_DIM, (x, cy), "midleft").right + 14
         return x
 
-    def footer(self, hints):
-        pygame.draw.rect(self.screen, C_BAR, (0, H - FOOT_H, W, FOOT_H))
-        pygame.draw.line(self.screen, C_LINE, (0, H - FOOT_H), (W, H - FOOT_H))
+    def footer(self, hints, bar=C_BAR):
+        pygame.draw.rect(self.screen, bar, (0, H - FOOT_H, W, FOOT_H))
         self.hints(hints, 12, H - FOOT_H // 2)
 
     def logo(self, x, y):
@@ -3872,13 +3969,15 @@ class App:
         pygame.draw.polygon(s, C_INK, [(x + 4, y + 4), (x + 8, y + 8), (x + 4, y + 12)])
         pygame.draw.rect(s, C_INK, (x + 10, y + 10, 6, 2))
 
-    def chrome(self, crumb=""):
+    def chrome(self, crumb="", bar=C_BAR, black=False):
         s = self.screen
-        if self.bg is None:
-            self.bg = self.make_background()
-        s.blit(self.bg, (0, 0))
-        pygame.draw.rect(s, C_BAR, (0, 0, W, TOP_H))
-        pygame.draw.line(s, C_LINE, (0, TOP_H), (W, TOP_H))
+        if black:
+            s.fill((0, 0, 0))
+        else:
+            if self.bg is None:
+                self.bg = self.make_background()
+            s.blit(self.bg, (0, 0))
+        pygame.draw.rect(s, bar, (0, 0, W, TOP_H))
         self.logo(12, 8)
         x = self.text("POCKET CODER", 15, C_TEXT, (40, TOP_H // 2), "midleft", bold=True).right
         edge = W - 12
@@ -4254,7 +4353,7 @@ class App:
         self.guess_context = chat[-GUESS_CONTEXT:]
 
     def draw_chat(self):
-        self.chrome("Chat")
+        self.chrome("Chat", bar=(0, 0, 0))
         rows = self.all_rows()
         if not rows:
             self.draw_empty()
@@ -4263,10 +4362,10 @@ class App:
         self.draw_status()
         if self.agent.running:
             self.footer([("B", "stop"), ("L1", "page up"), ("R1", "page down"),
-                         ("X", "newest"), ("MENU", "menu")])
+                         ("X", "newest"), ("MENU", "menu")], bar=(0, 0, 0))
         else:
             self.footer([("A", "write"), ("L1", "page up"), ("R1", "page down"),
-                         ("X", "newest"), ("MENU", "menu")])
+                         ("X", "newest"), ("MENU", "menu")], bar=(0, 0, 0))
 
     def draw_empty(self):
         cx = W // 2
@@ -4471,20 +4570,27 @@ class App:
             self.snd.play("ok")
 
     def draw_compose(self):
-        self.chrome("Message")
+        # the crumb carries the quick prompt's place and, near the limit, the length
+        prompts = self.quick_prompts()
+        crumb = "Message"
+        if self.quick >= 0 and prompts:
+            crumb += f"  ·  prompt {self.quick % len(prompts) + 1}/{len(prompts)}"
+        if len(self.draft) >= MAX_DRAFT * 0.9:
+            crumb += f"  ·  {len(self.draft)}/{MAX_DRAFT}"
+        self.chrome(crumb, black=True)
         s = self.screen
-        box = pygame.Rect(16, TOP_H + 8, W - 32, 90)
-        pygame.draw.rect(s, C_PANEL, box, border_radius=12)
-        pygame.draw.rect(s, C_ACCENT if self.draft else C_LINE, box, 2 if self.draft else 1,
-                         border_radius=12)
+        lines = 6
+        box = pygame.Rect(KB_X, TOP_H + 8, KB_W, 132)
+        pygame.draw.rect(s, C_PANEL, box, border_radius=10)
+        pygame.draw.rect(s, C_LINE, box, 1, border_radius=10)
         f = self.font(15)
         if self.draft:
             spans = wrap_spans(f, self.draft, box.w - 28)
             at = next(n for n, (_, end) in enumerate(spans) if self.cursor <= end)
-            # scroll the 4 visible lines only as far as needed to show the cursor
-            top = clamp(self.draft_top, at - 3, at)
-            self.draft_top = top = clamp(top, 0, max(0, len(spans) - 4))
-            for n, (a, b) in enumerate(spans[top:top + 4]):
+            # scroll the visible lines only as far as needed to show the cursor
+            top = clamp(self.draft_top, at - (lines - 1), at)
+            self.draft_top = top = clamp(top, 0, max(0, len(spans) - lines))
+            for n, (a, b) in enumerate(spans[top:top + lines]):
                 self.text(self.draft[a:b], 15, C_TEXT, (box.x + 14, box.y + 8 + n * 20))
             if int((time.time() - self.blink_at) * 2) % 2 == 0:
                 a = spans[at][0]
@@ -4492,71 +4598,52 @@ class App:
                 pygame.draw.rect(s, C_ACCENT, (cx, box.y + 10 + (at - top) * 20, 2, 17))
         else:
             self.text("Ask something...", 15, C_DIM2, (box.x + 14, box.y + 10))
-            self.text("L1 / R1: an earlier message or a ready-made prompt", 13, C_DIM2,
-                      (box.x + 14, box.y + 34))
-        self.text(f"{len(self.draft)}/{MAX_DRAFT}", 11, C_DIM2, (box.right - 10, box.bottom - 6),
-                  "bottomright")
-        # quick prompt chip
-        prompts = self.quick_prompts()
-        chip = pygame.Rect(16, box.bottom + 6, W - 32, 26)
-        pygame.draw.rect(s, C_PANEL2, chip, border_radius=13)
-        self.glyph("L1", chip.x + 6, chip.centery)
-        r1w = self.glyph_width("R1")
-        self.glyph("R1", chip.right - 6 - r1w, chip.centery)
-        if self.quick >= 0 and prompts:
-            label, color = prompts[self.quick % len(prompts)], C_TEXT2
-        else:
-            label, color = "your last messages and ready-made prompts", C_DIM2
-        self.text(ellipsize(self.font(13), label, chip.w - 110), 13, color,
-                  chip.center, "center")
-        # the bars: best word in the middle; Y takes it, the bar above them
-        # offers the next words as phrases
+            self.text("L1 / R1  earlier messages and ready-made prompts", 12, C_DIM2,
+                      (box.x + 14, box.bottom - 10), "bottomleft")
+        # the bars: best word in the middle; Y takes it, the thin line above
+        # offers the next words as phrases, each in its own box
         kb = self.kb
         slots, multi = self.bar_slots()
         fallback = not self.field.bar_ai
-        for n, (rect, slot) in enumerate(zip(kb.bar_rects(BAR2_SLOTS, BAR2_H), multi)):
+        rects2 = kb.bar_rects(BAR2_SLOTS, BAR2_H)
+        for rect in rects2:                                        # a box per phrase
+            pygame.draw.rect(s, C_KEYBG, rect, border_radius=8)
+        for n, (rect, slot) in enumerate(zip(rects2, multi)):
             if kb.row == -2 and kb.col == n:
                 pygame.draw.rect(s, C_ACCENT, rect.inflate(4, 4), border_radius=9)
                 color = C_INK
             else:
-                pygame.draw.rect(s, C_PANEL, rect, border_radius=8)
-                color = C_DIM if fallback else C_ACCENT
+                color = C_DIM if fallback else scale_col(C_ACCENT, 0.8)
             if slot is None:
-                pygame.draw.rect(s, C_LINE, rect, 1, border_radius=8)
                 continue
             label = ellipsize(self.font(13), slot.text, rect.w - 12)
             self.text(label, 13, color, rect.center, "center")
-            if not fallback and self.font(13).size(label)[0] >= rect.w - 14:
-                pygame.draw.rect(s, C_LINE, rect, 1, border_radius=8)
-        for n, (rect, slot) in enumerate(zip(kb.bar_rects(), slots)):
+        rects = kb.bar_rects()
+        for rect in rects:                                         # a box per word
+            pygame.draw.rect(s, C_KEYBG, rect, border_radius=8)
+        for n, (rect, slot) in enumerate(zip(rects, slots)):
             best = n == 1 and slot is not None
             kind = slot.kind if slot else None
             if kb.row == -1 and kb.col == n:
                 pygame.draw.rect(s, C_ACCENT, rect.inflate(4, 4), border_radius=9)
                 color = C_INK
             else:
-                pygame.draw.rect(s, C_SEL if best else C_PANEL, rect, border_radius=8)
-                if kind == "fix":                  # a space will put this in
-                    pygame.draw.rect(s, C_GOLD, rect, 1, border_radius=8)
+                if best:
+                    pygame.draw.rect(s, C_SEL, rect, border_radius=8)
                 if fallback and kind in ("word", "next"):
                     color = C_DIM if best else C_DIM2
-                else:
+                else:              # gold: a space will put this fix in
                     color = (C_GOLD if kind == "fix" else C_DIM if kind == "keep" else
-                             C_ACCENT if kind == "phrase" else C_TEXT if best else C_TEXT2)
+                             C_TEXT if best else C_TEXT2)
             if slot is None:
                 continue
-            room = rect.w - 16
-            if best:
-                self.glyph("Y", rect.x + 8, rect.centery)
-                room -= 2 * (self.glyph_width("Y") + 6)
             label = f'"{slot.text}"' if kind == "keep" else slot.text
-            self.text(ellipsize(self.font(15, best), label, room), 15, color, rect.center,
-                      "center", bold=best)
+            self.text(ellipsize(self.font(15, best), label, rect.w - 16), 15, color,
+                      rect.center, "center", bold=best)
         # keys
         self.draw_keys()
         self.footer([("A", "type"), ("B", "delete"), ("X", "space"),
-                     ("Y", "word" if slots[1] else "shift"),
-                     ("L2/R2", "cursor"), ("START", "send"), ("SELECT", "back")])
+                     ("Y", "word" if slots[1] else "shift"), ("START", "send")])
 
     def draw_keys(self):
         """The on-screen keys (no suggestion bar), as the compose screen shows
@@ -4576,7 +4663,7 @@ class App:
                     fill = (C_SEL if key == "SEND" else
                             scale_col(C_GOLD, 0.6) if key == "SHIFT" and kb.caps else
                             scale_col(C_GOLD, 0.35) if key == "SHIFT" and kb.shift else
-                            C_PANEL2 if special else C_PANEL)
+                            C_KEYBG)
                     pygame.draw.rect(s, fill, rect, border_radius=8)
                     color = C_DIM if special else C_TEXT2
                 label = kb.label(key)
@@ -4646,10 +4733,16 @@ class App:
 
     # ---------------------------------------------------------- menu
     def menu_items(self):
-        return [
-            ("back", "Back to the keyboard" if self.menu_return == "compose"
-             else "Back to the chat", ""),
-            ("new", "New chat", "forget this conversation"),
+        items = [
+            ("back", "Back to the keyboard", "keep writing your message")
+            if self.menu_return == "compose" else
+            ("back", "Back to the chat", "read the conversation"),
+        ]
+        if self.menu_return != "compose":
+            items.append(("write", "Write a message", "open the message screen"))
+        return items + [
+            ("new", "New chat", "this one goes to the past chats"),
+            ("past", "Past chats", f"the last {Agent.PAST_MAX}, to continue one"),
             ("settings", "Settings", "effort, approvals, word guesses, APIs"),
             ("quit", "Quit", "the chat is saved"),
         ]
@@ -4673,6 +4766,13 @@ class App:
             return
         if key == "back":
             self.state = self.menu_return
+        elif key == "write":
+            if a.running:
+                self.say("The agent is still working. B stops it.")
+                self.state = "chat"
+            else:
+                self.open_compose()
+            return
         elif key == "new":
             if a.new_chat():
                 self.scroll = 0
@@ -4684,9 +4784,68 @@ class App:
         elif key == "settings":
             self.open_settings()
             return
+        elif key == "past":
+            if a.running:
+                self.say("Stop the agent first (B).")
+                return
+            self.past = a.past_chats()
+            self.past_sel = 0
+            self.state = "past"
         elif key == "quit":
             self.running = False
         self.snd.play("ok")
+
+    # ---------------------------------------------------------- past chats
+    def handle_past(self):
+        i = self.input
+        if i.hit("b", "select", "menu"):
+            self.state = "menu"
+            self.menu_sel = [k for k, _, _ in self.menu_items()].index("past")
+            self.snd.play("back")
+            return
+        if not self.past:
+            return
+        if i.hit("up"):
+            self.past_sel = (self.past_sel - 1) % len(self.past)
+            self.snd.play("move")
+        if i.hit("down"):
+            self.past_sel = (self.past_sel + 1) % len(self.past)
+            self.snd.play("move")
+        if i.hit("a"):
+            if self.agent.open_past(self.past[self.past_sel]["path"]):
+                self.scroll = 0
+                self.rows_cache.clear()
+                self.refresh_words()
+                self.state = "chat"
+                self.say("Chat continued", "ok")
+            else:
+                self.say("Could not open that chat.")
+
+    def draw_past(self):
+        self.chrome("Past chats")
+        s = self.screen
+        if not self.past:
+            self.text("No past chats yet. New chat in the menu keeps this one here.",
+                      14, C_DIM, (W // 2, H // 2), "center")
+            self.footer([("B", "back")])
+            return
+        pitch = min(40, (H - FOOT_H - TOP_H - 60) // len(self.past))
+        box = pygame.Rect(16, TOP_H + 10, W - 32, 34 + len(self.past) * pitch + 6)
+        pygame.draw.rect(s, C_PANEL, box, border_radius=12)
+        pygame.draw.rect(s, C_LINE, box, 1, border_radius=12)
+        self.text("A continues a chat; this one is kept too", 13, C_DIM2,
+                  (box.x + 14, box.y + 10))
+        for n, chat in enumerate(self.past):
+            r = pygame.Rect(box.x + 10, box.y + 30 + n * pitch, box.w - 20, pitch - 4)
+            if n == self.past_sel:
+                pygame.draw.rect(s, C_SEL, r, border_radius=9)
+                pygame.draw.rect(s, C_ACCENT, r, 2, border_radius=9)
+            self.text(ellipsize(self.font(15, True), chat["title"], r.w - 28), 15, C_TEXT,
+                      (r.x + 14, r.y + 3), bold=True)
+            sub = time.strftime("%d %b %H:%M", time.localtime(chat["when"]))
+            sub += f"  ·  {chat['count']} message" + ("" if chat["count"] == 1 else "s")
+            self.text(sub, 12, C_DIM, (r.x + 14, r.y + pitch // 2))
+        self.footer([("A", "continue"), ("B", "back")])
 
     # ------------------------------------------------------------ settings
     def settings_items(self):
