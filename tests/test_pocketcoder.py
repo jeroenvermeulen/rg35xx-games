@@ -603,6 +603,30 @@ class SelfEditTests(unittest.TestCase):
         self.assertFalse(err, text)
         self.assertIn("FPS = 60", self.me.read_text())
 
+    def test_own_code_must_survive_the_headless_test(self):
+        headless = self.d.ws / "pocketcoder" / "headless.py"
+        headless.write_text("import sys\nsys.exit(1)\n")   # the edit crashes when it runs
+        before = self.me.read_text()
+        text, err, _ = self.edit(path=str(self.me), command="str_replace",
+                                 old_str="FPS = 30", new_str="FPS = 60")
+        self.assertTrue(err, text)
+        self.assertIn("headless test", text)
+        self.assertEqual(self.me.read_text(), before)
+        headless.write_text("import sys\nsys.exit(0)\n")   # the edit runs fine
+        text, err, _ = self.edit(path=str(self.me), command="str_replace",
+                                 old_str="FPS = 30", new_str="FPS = 60")
+        self.assertFalse(err, text)
+        self.assertIn("FPS = 60", self.me.read_text())
+
+    def test_smoke_test_runs_a_game_headless(self):
+        (self.d.ws / "pocketcoder" / "headless.py").write_text(
+            (ROOT / "pocketcoder" / "headless.py").read_text())
+        headless = str(self.d.ws / "pocketcoder" / "headless.py")
+        game_dir = str(self.d.ws / "pocketcoder")
+        self.assertTrue(pc.smoke_test("print('hello')\n", str(self.d.cfg), game_dir, headless))
+        self.assertFalse(pc.smoke_test("raise ValueError('boom')\n", str(self.d.cfg),
+                                       game_dir, headless))
+
     def test_other_files_may_be_broken_on_the_way(self):
         text, err, _ = self.edit(command="str_replace", path=str(self.shelf),
                                  old_str="PAGE = 20", new_str="PAGE = = 20")
@@ -1601,13 +1625,24 @@ class KeyboardTests(unittest.TestCase):
         self.assertEqual(kb.key(), "p")
         kb.move(1, 0)
         self.assertEqual(kb.key(), "q")
-        kb.row, kb.col = 0, 10              # top right: up is the bar's right slot
+        kb.row, kb.col = 0, 10              # top right: up is the word bar's right slot
         kb.move(0, -1)
         self.assertEqual((kb.row, kb.col), (-1, 2))
-        kb.move(0, -1)                      # nothing above the bar
-        self.assertEqual(kb.row, -1)
+        kb.move(0, -1)                      # above it: the multi-word bar
+        self.assertEqual((kb.row, kb.col), (-2, 1))
+        kb.move(0, -1)                      # nothing above that
+        self.assertEqual(kb.row, -2)
         kb.move(1, 0)
         self.assertEqual(kb.col, 0)         # the bar wraps too
+
+    def test_press_maps_the_two_bars(self):
+        kb = pc.Keyboard()
+        kb.row, kb.col = -1, 2              # the word bar
+        self.assertEqual(kb.press(), ("pick", 2))
+        kb.row, kb.col = -2, 0              # the multi-word bar above it
+        self.assertEqual(kb.press(), ("pick2", 0))
+        kb.row, kb.col = -2, 5              # clamped to the bar's slots
+        self.assertEqual(kb.press(), ("pick2", 1))
 
     def test_shift_is_for_one_letter_and_twice_locks_capitals(self):
         kb = pc.Keyboard()
@@ -1725,7 +1760,7 @@ class KeyboardTests(unittest.TestCase):
         app = self.app()
         app.state = "compose"
         app.set_draft("make it harder on later lev")
-        slots = app.bar_slots()
+        slots = app.bar_slots()[0]
         best = slots[1].text
         self.assertTrue(best.startswith("lev"))
         self.assertEqual(slots[1].kind, "word")
@@ -1761,7 +1796,7 @@ class KeyboardTests(unittest.TestCase):
         app.set_draft("lev")
         kb = app.kb
         kb.row, kb.col = -1, 1              # the middle slot: the best word
-        best = app.bar_slots()[1].text
+        best = app.bar_slots()[0][1].text
         app.input.pressed = {"a"}
         app.handle_compose()
         self.assertEqual(app.draft, best + " ")
@@ -1875,8 +1910,8 @@ class KeyboardTests(unittest.TestCase):
         app = self.app()
         app.set_draft("make the ")
         app.kb.shift = True
-        self.assertEqual(app.bar_slots()[1].text, "Game")
-        app.pick(app.bar_slots()[1])
+        self.assertEqual(app.bar_slots()[0][1].text, "Game")
+        app.pick(app.bar_slots()[0][1])
         self.assertEqual(app.draft, "make the Game ")
         self.assertFalse(app.kb.shift)
 
@@ -1886,26 +1921,35 @@ class KeyboardTests(unittest.TestCase):
         w.learn("Make the paddle a little bit smaller.")
         d = pc.Draft(w)
         d.set("Please make the ")
-        slots = d.bar()
-        self.assertEqual((slots[2].text, slots[2].kind), ("paddle a little bit", "phrase"))
+        slots, multi = d.bars()
+        self.assertEqual([(s.text, s.kind) for s in multi],
+                         [("paddle a", "phrase"), ("paddle a little", "phrase")])
         self.assertEqual(slots[1].text, "paddle")      # and the next word fits it
-        d.pick(slots[2])
-        self.assertEqual(d.text, "Please make the paddle a little bit ")
-        self.assertEqual(d.bar()[1].text, "smaller")
+        d.pick(multi[1])
+        self.assertEqual(d.text, "Please make the paddle a little ")
+        self.assertEqual(d.bar()[1].text, "bit")
         d.set("Now shrink the paddle ")     # two words are enough
-        self.assertEqual(d.bar()[2].text, "a little bit smaller.")
+        self.assertEqual(d.bars()[1][0].text, "a little")
         d.set("Make the pa")                # the start of the phrase's first word
-        self.assertEqual(d.bar()[2].text, "paddle a little bit")
-        d.pick(d.bar()[2])
-        self.assertEqual(d.text, "Make the paddle a little bit ")
+        self.assertEqual(d.bars()[1][0].text, "paddle a")
+        d.pick(d.bars()[1][0])
+        self.assertEqual(d.text, "Make the paddle a ")
         d.set("Make the ba")
-        self.assertNotEqual(d.bar()[2].kind if d.bar()[2] else None, "phrase")
+        self.assertEqual(d.bars()[1], [None, None])
         w.learn("Get rid of the ball now.")
         d.set("I think of the ")            # "of the" is too common to mean anything
-        self.assertNotEqual(d.bar()[2].kind if d.bar()[2] else None, "phrase")
+        self.assertEqual(d.bars()[1], [None, None])
         loaded = pc.Suggester(str(self.d.cfg / "words.json"))
         self.assertEqual(loaded.phrase(["now", "shrink", "the", "paddle"]),
                          "a little bit smaller.")
+
+    def test_the_multi_word_bar_always_has_two_slots(self):
+        d = self.draft("make the ")
+        slots, multi = d.bars()
+        self.assertEqual(len(slots), pc.BAR_SLOTS)
+        self.assertEqual(len(multi), pc.BAR2_SLOTS)
+        d.set("zzz qqq")                    # nothing to suggest at all
+        self.assertEqual(d.bars()[1], [None, None])
 
     def test_sent_messages_are_quick_prompts(self):
         app = self.app()
@@ -1966,12 +2010,12 @@ class KeyboardTests(unittest.TestCase):
             end = time.time() + 5
             while app.guesser.get("make the ", "") is None and time.time() < end:
                 time.sleep(0.01)
-            self.assertEqual(texts(app.bar_slots()), ["game", "speed lives", "same"])
+            self.assertEqual(texts(app.bar_slots()[0]), ["game", "speed lives", "same"])
             app.field.type("s")             # they still count for the word being typed
-            self.assertEqual(app.bar_slots()[1].text, "speed lives")
+            self.assertEqual(app.bar_slots()[0][1].text, "speed lives")
             app.settings["word_guesses"] = False
             app.set_draft("make the ")
-            self.assertEqual(app.bar_slots()[1].text, "game")
+            self.assertEqual(app.bar_slots()[0][1].text, "game")
             app.set_draft("make the lev")   # finishing a word: never asks
             app.handle_compose()
             app.guess_since -= 1
@@ -1988,17 +2032,17 @@ class KeyboardTests(unittest.TestCase):
         app.guesser = pc.Guesser("k", "http://127.0.0.1:9")
         app.kb.row, app.kb.col = -1, 1      # on the bar's middle slot
         shown = app.bar_slots()
-        self.assertEqual(shown[1].text, "game")
+        self.assertEqual(shown[0][1].text, "game")
         app.guesser.results[("make the ", "")] = ["speed", "lives"]   # a late guess
         self.assertEqual(app.bar_slots(), shown)
         app.input.pressed = {"a"}
         app.handle_compose()
         self.assertEqual(app.draft, "make the game ")   # what was on screen
         app.set_draft("make the ")          # the draft changed: the guess shows up
-        self.assertEqual(app.bar_slots()[1].text, "speed")
+        self.assertEqual(app.bar_slots()[0][1].text, "speed")
         app.kb.row = 0                      # off the bar it follows along too
         app.guesser.results[("make the ", "")] = ["lives"]
-        self.assertEqual(app.bar_slots()[1].text, "lives")
+        self.assertEqual(app.bar_slots()[0][1].text, "lives")
 
     def test_compose_draws_every_kind_of_slot(self):
         app = self.app()
@@ -2011,6 +2055,17 @@ class KeyboardTests(unittest.TestCase):
         app.kb.row, app.kb.col = -1, 0
         app.draw()
 
+    def test_compose_draws_the_bars_with_api_guesses(self):
+        app = self.app()
+        app.state = "compose"
+        app.set_draft("make the ")
+        app.guesser = pc.Guesser("k", "http://127.0.0.1:9")
+        app.guesser.results[("make the ", "")] = ["speed lives"]
+        app.kb.row, app.kb.col = -2, 0      # on the multi-word bar
+        app.draw()
+        app.kb.row, app.kb.col = -1, 1      # on the word bar's best slot
+        app.draw()
+
     @unittest.skipUnless(os.path.exists(REAL_WORDS_FILE), "no words.txt; see make_wordlist")
     def test_autocorrect_with_the_shipped_word_list(self):
         w = pc.Suggester(words_file=REAL_WORDS_FILE)
@@ -2019,6 +2074,77 @@ class KeyboardTests(unittest.TestCase):
         self.assertEqual(w.correction("realy"), "really")
         for typed in ("fit", "pygame", "its", "well", "id", "ill", "lets", "sprite"):
             self.assertIsNone(w.correction(typed), typed)
+
+
+class FallbackTests(unittest.TestCase):
+    """The fallback version of Pocket Coder's own code, and the error screen."""
+
+    @classmethod
+    def setUpClass(cls):
+        pygame.font.init()
+
+    def setUp(self):
+        self.d = Dirs()
+
+    def tearDown(self):
+        self.d.cleanup()
+
+    def app(self):
+        return pc.App(pygame.Surface((pc.W, pc.H)), headless=True, workspace=str(self.d.ws),
+                      read_root=str(self.d.base), config_dir=str(self.d.cfg),
+                      api_url="http://127.0.0.1:9/v1/messages")
+
+    def test_ensure_fallback_saves_a_version_that_passes_the_smoke_test(self):
+        app = self.app()
+        (self.d.cfg / "headless.py").write_text("import sys\n")
+        src = self.d.cfg / "version.pygame"
+        src.write_text("FPS = 30\n")
+        fb = Path(app.fallback_path())
+        with mock.patch.object(pc, "SELF_PATH", str(src)), \
+                mock.patch.object(pc, "smoke_test", return_value=True) as smoke:
+            app.ensure_fallback()
+        self.assertEqual(fb.read_text(), "FPS = 30\n")
+        smoke.assert_called_once_with("FPS = 30\n", str(self.d.cfg), str(self.d.cfg),
+                                      str(self.d.cfg / "headless.py"))
+        src.write_text("FPS = 60\n")
+        app.ensure_fallback()                        # fresh: not refreshed again
+        self.assertEqual(fb.read_text(), "FPS = 30\n")
+        old = time.time() - pc.FALLBACK_AGE - 1
+        os.utime(fb, (old, old))
+        with mock.patch.object(pc, "smoke_test", return_value=False):
+            app.ensure_fallback()                    # a version that fails stays out
+        self.assertEqual(fb.read_text(), "FPS = 30\n")
+
+    def test_restore_fallback_copies_it_over_and_restarts(self):
+        app = self.app()
+        fb = Path(app.fallback_path())
+        fb.parent.mkdir()
+        fb.write_text("FPS = 15\n")
+        src = self.d.cfg / "version.pygame"
+        src.write_text("FPS = 30\n")
+        with mock.patch.object(pc, "SELF_PATH", str(src)), \
+                mock.patch.object(pc.os, "execv") as execv:
+            app.restore_fallback()
+        self.assertEqual(src.read_text(), "FPS = 15\n")
+        execv.assert_called_once()
+        (backup,) = (self.d.cfg / "backups").rglob("pocketcoder.pygame")
+        self.assertEqual(backup.read_text(), "FPS = 30\n")
+
+    def test_restore_without_a_fallback_says_so(self):
+        app = self.app()
+        app.restore_fallback()
+        self.assertIn("No fallback", app.toast[0])
+
+    def test_repeated_failures_lead_to_the_error_screen(self):
+        app = self.app()
+        with mock.patch.object(app, "update", side_effect=AttributeError("boom")):
+            app.run(frames=pc.ERR_STREAK + 2)     # an error every frame
+        self.assertEqual(app.state, "error")
+        self.assertIn("AttributeError", app.err_text)
+        app.draw()                          # the error screen draws
+        app.input.pressed = {"start"}
+        app.handle_error()
+        self.assertEqual(app.state, "chat")     # the agent is there: continue
 
 
 class TestHelp(unittest.TestCase):

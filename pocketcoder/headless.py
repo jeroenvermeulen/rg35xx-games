@@ -5,6 +5,7 @@ The display, events, keyboard, mouse, joystick and clock are faked. Time is
 virtual: Clock.tick(fps) advances it by one frame, so runs are fast and repeatable.
 
 usage: python3 headless.py GAME.pygame [-s SECONDS] [-i INPUTS] [--shot T,T..] [-o DIR]
+       [--game-args ARGS]
 
 INPUTS is a comma list of TIME:NAME[:HOLD], times in seconds, HOLD default 0.1.
 NAME is a button (A B X Y L1 R1 L2 R2 SELECT START MENU), a D-pad direction
@@ -12,7 +13,7 @@ NAME is a button (A B X Y L1 R1 L2 R2 SELECT START MENU), a D-pad direction
     -i 1:START,2:DOWN,2.5:A,4:RIGHT:1.5
 Screenshots are PNGs in DIR (default /userdata/system/headless); one is always taken at the end.
 """
-import argparse, ast, os, signal, sys, traceback
+import argparse, ast, os, shlex, signal, sys, traceback
 
 os.environ.setdefault("SDL_AUDIODRIVER", "dummy")
 os.environ["PYGAME_HIDE_SUPPORT_PROMPT"] = "1"
@@ -275,6 +276,7 @@ def main():
     ap.add_argument("--shot", default="", help="screenshot times in seconds, e.g. 1,3.5")
     ap.add_argument("-o", "--out", default="/userdata/system/headless")
     ap.add_argument("--wall", type=int, default=50, help="real-time limit in seconds")
+    ap.add_argument("--game-args", default="", help="arguments for the game itself")
     a = ap.parse_args()
 
     game = os.path.abspath(a.game)
@@ -292,7 +294,7 @@ def main():
     code = compile(tree, game, "exec")
     os.chdir(os.path.dirname(game))
     sys.path.insert(0, os.path.dirname(game))
-    sys.argv = [game]
+    sys.argv = [game] + shlex.split(a.game_args)
     g = {"__name__": "__main__", "__file__": game, "__builtins__": __builtins__,
          "headless_convert_": convert}
     status = 0

@@ -95,6 +95,7 @@ import socket
 import ssl
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -1347,8 +1348,9 @@ class Tools:
         return body
 
     def check_self_edit(self, real, text):
-        """Refuse an edit to Pocket Coder's own code that wouldn't compile: after
-        it Pocket Coder couldn't start again to undo it."""
+        """Refuse an edit to Pocket Coder's own code that wouldn't compile, or
+        that makes Pocket Coder crash when it runs: after it Pocket Coder
+        couldn't start again to undo it."""
         if not self.self_path or real != self.self_path:
             return
         try:
@@ -1359,6 +1361,13 @@ class Tools:
                              f"with this edit it would not compile{where}: "
                              f"{getattr(e, 'msg', None) or e}. Fix the edit and try "
                              "again.") from None
+        game_dir = os.path.dirname(self.self_path)
+        headless = os.path.join(game_dir, "headless.py")
+        if os.path.isfile(headless) and not smoke_test(text, self.config_dir, game_dir,
+                                                       headless):
+            raise ValueError(f"Not changed: {self.rel(real)} is Pocket Coder's own code, and "
+                             "with this edit it crashes when it runs (the headless test "
+                             "fails). Fix the edit and try again.")
 
     def _approve_edit(self, real, title, preview):
         answer = self.ask("edit", title, preview)
@@ -1818,6 +1827,44 @@ def log(config_dir, text):
         pass
 
 
+def smoke_test(text, config_dir, game_dir, headless):
+    """Run `text` as Pocket Coder, headless, through the compose screen and
+    both suggestion bars; True when it gets through without crashing or a UI
+    error. Used before Pocket Coder changes its own code, and before a version
+    becomes the fallback, so neither can be a version that doesn't run."""
+    game = os.path.join(game_dir, "pocketcoder.selfcheck.pygame")
+    cfg = tempfile.mkdtemp(prefix="selfcheck-", dir=config_dir)
+    try:
+        # a config of its own: the demo screen, and a guess provider that is
+        # never ready, so the check never talks to an API and never depends on
+        # the user's keys or settings
+        with open(os.path.join(cfg, "settings.json"), "w", encoding="utf-8") as f:
+            json.dump({"guess_provider": "custom2"}, f)
+        with open(game, "w", encoding="utf-8", errors="surrogateescape") as f:
+            f.write(text)
+        cmd = [sys.executable, headless, game, "-s", str(SMOKE_SECONDS),
+               "-i", SMOKE_INPUTS, "-o", os.path.join(cfg, "shots"), "--wall", "90",
+               "--game-args", f"--demo --screen compose --config {cfg}"]
+        env = dict(os.environ, POCKETCODER_SMOKE="1")
+        if subprocess.run(cmd, capture_output=True, timeout=120, env=env).returncode != 0:
+            return False
+        try:
+            # run() catches UI errors and keeps going, so the exit code alone
+            # is not enough: the smoke log is where they show up
+            with open(os.path.join(cfg, "pocketcoder.log"), encoding="utf-8") as f:
+                return "UI error" not in f.read()
+        except OSError:
+            return True                       # no log: nothing went wrong
+    except (OSError, subprocess.SubprocessError):
+        return False
+    finally:
+        try:
+            os.remove(game)
+        except OSError:
+            pass
+        shutil.rmtree(cfg, ignore_errors=True)
+
+
 def read_key(config_dir):
     key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
     if key:
@@ -1972,6 +2019,11 @@ BAR_SLOTS = 3
 BAR2_SLOTS = 2                  # phrase slots: two guesses at the next words
 PHRASE_SLOTS = 2                # word guesses that count as multi-word
 SHIFT_TWICE = 0.5               # SHIFT pressed twice this quickly locks capitals
+FALLBACK_AGE = 24 * 3600        # the fallback version is at least this old
+ERR_STREAK = 10                 # this many frames failing in a row: error screen
+SMOKE_SECONDS = 6               # how long the headless self-check runs
+SMOKE_INPUTS = ("0.5:A,1.0:UP,1.2:UP,1.4:UP,1.6:UP,1.8:A,2.2:UP,2.4:A,"
+                "2.8:Y,3.2:LEFT,3.4:A,3.8:B,4.2:X,4.6:SELECT")
 
 
 def key_neighbors(rows):
@@ -1992,8 +2044,10 @@ KEY_NEAR = key_neighbors(LETTERS)
 
 class Keyboard:
     """An on-screen keyboard. Left and right wrap around the row; up and down
-    move to the nearest key in the next row. Above the number row is the
-    suggestion bar (row -1): three slots that A picks from, like the keys.
+    move to the nearest key in the next row. Above the number row are two
+    suggestion bars: the word bar (row -1), three slots that A picks from,
+    like the keys, and above it the multi-word bar (row -2), two phrase
+    slots.
 
     SHIFT capitalizes the next letter; pressed twice quickly it locks capitals
     (CAPS) until it is pressed again. The app also turns shift on by itself at
@@ -2069,7 +2123,7 @@ class Keyboard:
         """What the highlighted key does: a character, an action name,
         ("pick", slot) for a slot of the word bar, or ("pick2", slot) for one
         of the multi-word bar above it."""
-        if self.row == -1:
+        if self.row == -2:
             return ("pick2", clamp(self.col, 0, BAR2_SLOTS - 1))
         if self.row < 0:
             return ("pick", clamp(self.col, 0, BAR_SLOTS - 1))
@@ -3013,8 +3067,8 @@ class Draft:
     def bars(self, shift=False, caps=False):
         """(the word bar's three picks, the multi-word bar's two)."""
         slots = self.bar(shift, caps)
-        multi = self.bar_cache[2] if self.bar_cache else [None] * BAR2_SLOTS
-        return slots, multi
+        multi = self.bar_cache[2] if self.bar_cache else []
+        return slots, (list(multi) + [None] * BAR2_SLOTS)[:BAR2_SLOTS]
 
     def _bar(self, a, claude, shift, caps):
         def cap(phrase):
@@ -3507,6 +3561,8 @@ class App:
         self.menu_return = "chat"          # the screen the menu goes back to
         self.set_sel = 0                   # the settings screen's selection
         self.toast = None
+        self.err_streak = 0                 # frames failing in a row
+        self.err_text = ""                  # the last failure's traceback
         self.was_running = False
         self.was_pending = False
         self.games = []
@@ -3542,6 +3598,8 @@ class App:
         self.guess_since = 0.0
         self.guess_context = ""
         self.start_agent()
+        if not headless and not os.environ.get("POCKETCODER_SMOKE"):
+            self.ensure_fallback()          # a version to restore, once a day
 
     def start_agent(self):
         self.key = read_key(self.config_dir)
@@ -4027,8 +4085,15 @@ class App:
                 self.draw()
             except Exception as e:
                 log(self.config_dir, "UI error:\n" + traceback.format_exc())
-                self.state = "chat" if self.agent else "setup"
-                self.say(f"Something went wrong ({type(e).__name__})")
+                self.err_streak += 1
+                self.err_text = traceback.format_exc()
+                if self.err_streak >= ERR_STREAK:
+                    self.state = "error"    # it keeps failing: offer the fallback
+                else:
+                    self.state = "chat" if self.agent else "setup"
+                    self.say(f"Something went wrong ({type(e).__name__})")
+            else:
+                self.err_streak = 0
             if not self.headless:
                 pygame.display.flip()
             n += 1
@@ -4043,6 +4108,78 @@ class App:
             self.agent.save()
             self.sync_allow_all()
         return n
+
+    # ---------------------------------------------------------- fallback
+    def fallback_path(self):
+        """Where the fallback version of Pocket Coder's own code is kept."""
+        return os.path.join(self.config_dir, "fallback", "pocketcoder.pygame")
+
+    def ensure_fallback(self):
+        """Keep a version of Pocket Coder from at least a day ago, to restore
+        when a self-edit breaks the app. The current version must pass the
+        headless test to become the fallback, so the fallback is never a
+        version that doesn't run."""
+        fb = self.fallback_path()
+        try:
+            if os.path.isfile(fb) and time.time() - os.path.getmtime(fb) < FALLBACK_AGE:
+                return
+            game_dir = os.path.dirname(SELF_PATH)
+            headless = os.path.join(game_dir, "headless.py")
+            if not os.path.isfile(headless):
+                return
+            with open(SELF_PATH, encoding="utf-8", errors="surrogateescape") as f:
+                text = f.read()
+            if not smoke_test(text, self.config_dir, game_dir, headless):
+                log(self.config_dir, "fallback not refreshed: the current version "
+                                     "fails the headless test")
+                return
+            os.makedirs(os.path.dirname(fb), exist_ok=True)
+            tmp = fb + ".tmp"
+            shutil.copyfile(SELF_PATH, tmp)
+            os.replace(tmp, fb)
+            log(self.config_dir, "fallback version saved: " + fb)
+        except OSError:
+            pass
+
+    def restore_fallback(self):
+        """Copy the fallback version over Pocket Coder's own file and start it
+        again, so a broken edit can't keep Pocket Coder from working."""
+        fb = self.fallback_path()
+        if not os.path.isfile(fb):
+            self.say("No fallback version saved yet.")
+            return
+        try:
+            dest = os.path.join(self.config_dir, "backups",
+                                time.strftime("%Y%m%d-%H%M%S"), "pocketcoder.pygame")
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            shutil.copyfile(SELF_PATH, dest)      # the broken version, kept
+            shutil.copyfile(fb, SELF_PATH)
+        except OSError as e:
+            self.say("Could not restore: " + str(e))
+            return
+        log(self.config_dir, "restored the fallback version over " + SELF_PATH)
+        try:
+            os.execv(sys.executable, [sys.executable] + sys.argv)
+        except OSError:
+            self.say("Restored, but starting again failed. X tries once more.")
+
+    def draw_error(self):
+        self.chrome("Error")
+        lines = [l for l in self.err_text.strip().split("\n") if l.strip()][-16:]
+        f = self.font(12)
+        y = TOP_H + 12
+        for i, line in enumerate(lines):
+            self.text(ellipsize(f, line, W - 32), 12,
+                      C_ERR if i == len(lines) - 1 else C_DIM2, (16, y))
+            y += 18
+        self.footer([("X", "restore"), ("START", "continue")])
+
+    def handle_error(self):
+        i = self.input
+        if i.hit("x"):
+            self.restore_fallback()
+        elif i.hit("start", "select"):
+            self.state = "chat" if self.agent else "setup"
 
     def update(self):
         a = self.agent
@@ -4378,7 +4515,7 @@ class App:
         slots, multi = self.bar_slots()
         fallback = not self.field.bar_ai
         for n, (rect, slot) in enumerate(zip(kb.bar_rects(BAR2_SLOTS, BAR2_H), multi)):
-            if kb.row < 0 and kb.col == n:
+            if kb.row == -2 and kb.col == n:
                 pygame.draw.rect(s, C_ACCENT, rect.inflate(4, 4), border_radius=9)
                 color = C_INK
             else:
@@ -4389,12 +4526,12 @@ class App:
                 continue
             label = ellipsize(self.font(13), slot.text, rect.w - 12)
             self.text(label, 13, color, rect.center, "center")
-            if not fallback and self.font(13).size(label) >= rect.w - 14:
+            if not fallback and self.font(13).size(label)[0] >= rect.w - 14:
                 pygame.draw.rect(s, C_LINE, rect, 1, border_radius=8)
         for n, (rect, slot) in enumerate(zip(kb.bar_rects(), slots)):
             best = n == 1 and slot is not None
             kind = slot.kind if slot else None
-            if kb.row < 0 and kb.col == n:
+            if kb.row == -1 and kb.col == n:
                 pygame.draw.rect(s, C_ACCENT, rect.inflate(4, 4), border_radius=9)
                 color = C_INK
             else:
