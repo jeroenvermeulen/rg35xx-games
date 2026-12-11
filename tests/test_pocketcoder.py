@@ -2010,9 +2010,10 @@ class KeyboardTests(unittest.TestCase):
             end = time.time() + 5
             while app.guesser.get("make the ", "") is None and time.time() < end:
                 time.sleep(0.01)
-            self.assertEqual(texts(app.bar_slots()[0]), ["game", "speed lives", "same"])
+            self.assertEqual(texts(app.bar_slots()[0]), ["same", "game", "first"])
+            self.assertEqual(texts(app.bar_slots()[1]), ["speed lives", None])
             app.field.type("s")             # they still count for the word being typed
-            self.assertEqual(app.bar_slots()[0][1].text, "speed lives")
+            self.assertEqual(app.bar_slots()[1][0].text, "speed lives")
             app.settings["word_guesses"] = False
             app.set_draft("make the ")
             self.assertEqual(app.bar_slots()[0][1].text, "game")
