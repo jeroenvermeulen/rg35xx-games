@@ -215,7 +215,6 @@ class Dirs:
         self.cfg = base / "system" / ".pocketcoder"
         (self.ws / "neonbricks").mkdir(parents=True)
         self.cfg.mkdir(parents=True)
-        (self.cfg / "api_key").write_text("sk-secret\n")
         self.game = self.ws / "neonbricks" / "neonbricks.pygame"
         self.game.write_text("BALL_SPEED = 5.2\nSPEED_UP = 0.04\nprint('hi')\n")
         (base / "system" / "logs").mkdir()
@@ -452,10 +451,10 @@ class SafetyTests(unittest.TestCase):
     def test_everything_else_asks(self):
         for cmd in ("rm -rf neonbricks", "ls; rm x", "cat a | sh", "echo hi > f",
                     "ls $(pwd)", "python3 game.pygame", "find . -delete",
-                    "find . -exec rm {} +", "cat ../../system/.pocketcoder/api_key",
-                    f"cat {self.cfg}/api_key", f"grep -r sk- {self.d.base}/system",
+                    "find . -exec rm {} +", "cat ../../system/.pocketcoder/settings.json",
+                    f"cat {self.cfg}/settings.json", f"grep -r sk- {self.d.base}/system",
                     "grep -R key /", "/bin/ls", "curl http://example.com", "ls ~",
-                    "cat /userdata/system/.pocket*/api_key", 'grep "$HOME" x',
+                    "cat /userdata/system/.pocket*/settings.json", 'grep "$HOME" x',
                     "grep 'unterminated", "find . -name '*' -delete"):
             self.assertFalse(self.safe(cmd), cmd)
 
@@ -468,12 +467,12 @@ class SafetyTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             t.resolve(str(self.d.base / "system/logs/es.log"), write=True)
         with self.assertRaises(ValueError):
-            t.resolve("../../system/.pocketcoder/api_key")
+            t.resolve("../../system/.pocketcoder/settings.json")
         with self.assertRaises(ValueError):
             t.resolve("/etc/passwd")
         os.symlink(self.cfg, self.d.ws / "sneaky")
         with self.assertRaises(ValueError):
-            t.resolve("sneaky/api_key")
+            t.resolve("sneaky/settings.json")
         os.symlink("/tmp", self.d.ws / "out")
         with self.assertRaises(ValueError):
             t.resolve("out/x.txt", write=True)
@@ -1236,30 +1235,29 @@ class AppTests(unittest.TestCase):
             app.draw()
             app.run(frames=3)
 
-    def test_setup_without_key(self):
-        (self.d.cfg / "api_key").unlink()
+    def test_starts_without_a_key(self):
         app = self.app()
-        self.assertEqual(app.state, "setup")
+        self.assertEqual(app.state, "chat")       # no key needed to start
+        self.assertIsNotNone(app.agent)
         app.draw()
 
-    def test_setup_opens_the_coding_api(self):
-        (self.d.cfg / "api_key").unlink()
+    def test_sending_without_a_provider_opens_the_coding_api(self):
         app = self.app()
-        self.assertEqual(app.state, "setup")
-        app.input.pressed = {"a"}
-        app.handle_setup()
+        app.set_draft("make neonbricks harder")
+        app.send()
         self.assertEqual(app.state, "capi")      # set one up right here
+        self.assertIn("needs an API key", app.toast[0])
+        self.assertEqual(app.draft, "make neonbricks harder")   # the draft waits
         app.input.pressed = {"b"}
         app.handle_capi()
-        self.assertEqual(app.state, "setup")     # still nothing: back to setup
+        self.assertEqual(app.state, "compose")    # back to the message
+        self.assertEqual(app.draft, "make neonbricks harder")
 
     def test_a_coding_key_in_the_field_starts_the_app(self):
-        (self.d.cfg / "api_key").unlink()
         app = self.app()
-        self.assertEqual(app.state, "setup")
+        self.assertEqual(app.state, "chat")
         app.settings["claude_key"] = "sk-own"      # Claude's key in the field
         self.assertTrue(app.start_agent())
-        self.assertEqual(app.state, "chat")
         self.assertEqual(app.agent.api.key, "sk-own")
         self.assertIsNotNone(app.guesser)          # the key is shared: guesses too
         self.assertIsNone(app.guesser.custom_model)
@@ -1269,13 +1267,14 @@ class AppTests(unittest.TestCase):
         app.settings["claude_key"] = "sk-claude"
         app.configure_guesser()
         self.assertIsNone(app.guesser.custom_model)     # Claude Haiku
-        self.assertEqual(app.guesser.key, "sk-claude")  # the field, not the file
+        self.assertEqual(app.guesser.key, "sk-claude")  # the field
         app.settings["claude_key"] = ""
         app.configure_guesser()
-        self.assertEqual(app.guesser.key, "sk-secret")  # back to the api_key file
+        self.assertIsNone(app.guesser)                  # no key: no guesses
 
     def test_each_screen_keeps_its_own_model_per_provider(self):
         app = self.app()
+        app.settings["claude_key"] = "sk-claude"
         app.settings["guess_claude_model"] = "claude-haiku-4-5"
         app.settings["code_claude_model"] = "claude-opus-4-5"
         app.configure_guesser()
@@ -1310,7 +1309,6 @@ class AppTests(unittest.TestCase):
         self.assertEqual(app.state, "capi")
 
     def test_without_a_key_the_model_row_is_typed_by_hand(self):
-        (self.d.cfg / "api_key").unlink()
         app = self.app()
         app.open_capi()
         app.gapi_sel = [n for n, (name, _) in enumerate(app.api_fields())
@@ -1469,6 +1467,8 @@ class AppTests(unittest.TestCase):
 
     def test_typing_a_url_by_hand_switches_the_guesser_over(self):
         app = self.app()
+        app.settings["claude_key"] = "sk-claude"
+        app.configure_guesser()
         self.assertIsNone(app.guesser.custom_model)     # Claude Haiku by default
         app.open_guessapi()
         app.gapi_sel = 0                                # the Provider row
@@ -1542,9 +1542,8 @@ class AppTests(unittest.TestCase):
         self.assertIs(type(self.app().agent.api), pc.OpenAiApi)
 
     def test_the_coding_api_starts_without_an_anthropic_key(self):
-        (self.d.cfg / "api_key").unlink()
         app = self.app()
-        self.assertEqual(app.state, "setup")
+        self.assertEqual(app.state, "chat")
         app.settings["code_provider"] = "custom1"
         app.settings["custom1_url"] = "http://127.0.0.1:8000/v1"
         app.settings["code_custom1_model"] = "qwen2.5-coder-7b"
@@ -1552,6 +1551,32 @@ class AppTests(unittest.TestCase):
         self.assertEqual(app.state, "chat")
         self.assertIs(type(app.agent.api), pc.OpenAiApi)
         self.assertEqual(app.agent.api.model, "qwen2.5-coder-7b")
+
+    def test_a_message_goes_out_once_the_provider_is_set_up(self):
+        fake = FakeApi([("openai", [openai_chunk(delta={"content": "ok"}),
+                                    openai_chunk(finish="stop")])])
+        self.addCleanup(fake.close)
+        app = self.app()
+        app.settings["code_provider"] = "custom1"
+        app.set_draft("hi")
+        app.send()
+        self.assertEqual(app.state, "capi")       # Custom 1 needs a server URL
+        self.assertIn("needs a server URL", app.toast[0])
+        app.gapi_edit, app.gapi_buf = "custom1_url", fake.url
+        app.gapi_done()
+        self.assertIs(type(app.agent.api), pc.OpenAiApi)
+        app.input.pressed = {"b"}
+        app.handle_capi()
+        self.assertEqual(app.state, "compose")    # the draft waited for the URL
+        app.send()
+        self.assertEqual(app.state, "chat")
+        end = time.time() + 10
+        while app.agent.running and time.time() < end:
+            time.sleep(0.01)
+        self.assertFalse(app.agent.running)
+        self.assertEqual(len(fake.requests), 1)
+        self.assertTrue(fake.requests[0]["body"]["messages"][-1]["content"]
+                        .endswith("hi"))
 
     def test_draft_lines_cover_the_text(self):
         font = pygame.font.Font(None, 15)

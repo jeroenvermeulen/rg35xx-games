@@ -31,7 +31,6 @@ Each app's `deploy.sh` installs it over SSH (or adb). To set up a card without t
 
 ```sh
 .venv/bin/python tools/install_to_sd.py                     # card at /Volumes/SHARE
-.venv/bin/python tools/install_to_sd.py --install-key       # ...and $ANTHROPIC_API_KEY for Pocket Coder
 .venv/bin/python tools/install_to_sd.py --only neonbricks,amber
 diskutil eject /Volumes/SHARE
 ```
@@ -267,20 +266,18 @@ python3 -m unittest discover -s tests -v                      # tests
 
 A coding agent that runs on the handheld itself. Ask it to explain, fix or change the games in the Pygame folder, or to make a new one. You type with the on-screen keyboard or pick a ready-made prompt ("Make neonbricks a little harder."). The answer streams onto the screen, and nothing changes on the device until you approve it with A.
 
-It's a small agent written for the device, not Claude Code. Claude Code is a terminal app made for a real keyboard, while this one is built around a gamepad and a 640×480 screen. It talks to a language model using only Python's standard library, so nothing has to be installed on the device. Coding runs on the [Claude API](https://platform.claude.com), on OpenAI, or on an OpenAI-compatible server of your own (LM Studio, Ollama, vLLM, ...): the menu's **Coding API** screen picks a provider, and its API key field holds that provider's key. Word guesses work the same way (**Word-guess API**). The two screens can run on different providers, and each keeps its own model per provider. With Claude it needs Wi-Fi and an API key, and usage is billed to that key; the top bar shows what the current chat has cost so far. A server of your own needs no key file and doesn't bill.
+It's a small agent written for the device, not Claude Code. Claude Code is a terminal app made for a real keyboard, while this one is built around a gamepad and a 640×480 screen. It talks to a language model using only Python's standard library, so nothing has to be installed on the device. Coding runs on the [Claude API](https://platform.claude.com), on OpenAI, or on an OpenAI-compatible server of your own (LM Studio, Ollama, vLLM, ...): the menu's **Coding API** screen picks a provider, and its API key field holds that provider's key. Word guesses work the same way (**Word-guess API**). The two screens can run on different providers, and each keeps its own model per provider. With Claude it needs Wi-Fi and an API key, and usage is billed to that key; the top bar shows what the current chat has cost so far. A server of your own needs no key and doesn't bill.
 
 ### Install
 
 ```sh
-export ANTHROPIC_API_KEY=sk-ant-...           # only for Claude: your key, from platform.claude.com
-./pocketcoder/deploy.sh --install-key         # copies the app and the key
-./pocketcoder/deploy.sh                       # later updates: the key stays
-./pocketcoder/deploy.sh --adb                 # over USB instead (works with --install-key too)
+./pocketcoder/deploy.sh                       # copies the app and adds it to the menu
+./pocketcoder/deploy.sh --adb                 # over USB instead
 ```
 
 The script copies the app to `/userdata/roms/pygame/pocketcoder/` and adds it to the Pygame `gamelist.xml`, as for ROM Shelf. Look for **Pocket Coder** under **Pygame**. An install under **Tools** from a while ago is moved back, as described for ROM Shelf.
 
-The script checks that the device can reach `api.anthropic.com` over verified HTTPS (only needed when coding runs on Claude). Without the script, put a Claude key in `/userdata/system/.pocketcoder/api_key` (one line), or type it into the menu's **Coding API** screen; the app's setup screen shows how. With a server of your own, skip the key entirely.
+The script checks that the device can reach `api.anthropic.com` over verified HTTPS (only needed when coding runs on Claude). It installs no key: Pocket Coder starts without one, and you type a Claude key into the menu's **Coding API** screen, where it is kept in `settings.json`. With a server of your own, skip the key entirely.
 
 ### Controls
 
@@ -306,9 +303,9 @@ What you send is kept in `words.json` in the config folder (its words, which wor
 
 When the cursor rests between words for a moment, Pocket Coder also asks the word guesser for the next word, sending the draft and the last few thousand characters of the chat. By default that's Claude Haiku 5.5; **Word-guess API** below points it at a server of your own. Its guesses go first on the bar when they arrive (usually after about a second), so they follow the whole sentence and the conversation, and they still count as you start typing that word. While the bar is highlighted it doesn't change under you until the draft does. With Claude Haiku these requests cost little ($0.10 / $0.50 per million tokens; roughly a third of a cent per message) and are added to the cost in the top bar. **Word guesses** in the menu turns them off. Both switches are kept in `settings.json`.
 
-**Word-guess API** in the menu picks where the guesses come from. Its first row is the **Provider**: Claude, OpenAI, or one of five custom slots for a server of your own. The **API key** field holds that provider's key (Claude's key, or the server's Bearer token), and a custom provider also has a **Server URL** (for example `http://127.0.0.1:8000/v1`) you type with the on-screen keyboard (START finishes a field, SELECT cancels it). The server is asked with the OpenAI-compatible chat completions API: `POST {url}/chat/completions` with `Authorization: Bearer <key>`. The **Model** row is this screen's model for the picked provider; for a custom provider A opens the list the server reports at `GET /models` to pick from, and when the list can't be had, A types the name by hand. With Claude picked and the key field empty, the key falls back to the `api_key` file. The key is shared with the **Coding API** screen (one key per provider), but each screen keeps its own model per provider. Everything is kept in `settings.json` like the other switches, a plain JSON file you can edit by hand over SSH or on the SD card (the key sits there in plain text, like the chat does).
+**Word-guess API** in the menu picks where the guesses come from. Its first row is the **Provider**: Claude, OpenAI, or one of five custom slots for a server of your own. The **API key** field holds that provider's key (Claude's key, or the server's Bearer token), and a custom provider also has a **Server URL** (for example `http://127.0.0.1:8000/v1`) you type with the on-screen keyboard (START finishes a field, SELECT cancels it). The server is asked with the OpenAI-compatible chat completions API: `POST {url}/chat/completions` with `Authorization: Bearer <key>`. The **Model** row is this screen's model for the picked provider; for a custom provider A opens the list the server reports at `GET /models` to pick from, and when the list can't be had, A types the name by hand. The key is shared with the **Coding API** screen (one key per provider), but each screen keeps its own model per provider. Everything is kept in `settings.json` like the other switches, a plain JSON file you can edit by hand over SSH or on the SD card (the key sits there in plain text, like the chat does).
 
-**Coding API** in the menu does the same for the coding itself: the same **Provider** row (Claude, OpenAI, or a custom server — LM Studio, Ollama, vLLM, anything that speaks the OpenAI-compatible chat completions API with streaming and tool calls), the same **API key** and **Server URL** fields and the same model list from `GET /models`; the request is the same `POST {url}/chat/completions` with `Authorization: Bearer <key>`, with the agent's tools mapped onto OpenAI tool calls. The key is the one the **Word-guess API** screen uses for that provider, but the model is this screen's own. With a custom provider and a URL set, Pocket Coder needs no Anthropic key at all, and the cost in the top bar stays at $0.00 because your own server doesn't bill. With Claude picked and the key field empty, the key falls back to the `api_key` file. A change takes over at once, unless the agent is mid-turn (then stop it with B first). Like everything else it is kept in `settings.json`.
+**Coding API** in the menu does the same for the coding itself: the same **Provider** row (Claude, OpenAI, or a custom server — LM Studio, Ollama, vLLM, anything that speaks the OpenAI-compatible chat completions API with streaming and tool calls), the same **API key** and **Server URL** fields and the same model list from `GET /models`; the request is the same `POST {url}/chat/completions` with `Authorization: Bearer <key>`, with the agent's tools mapped onto OpenAI tool calls. The key is the one the **Word-guess API** screen uses for that provider, but the model is this screen's own. With a custom provider and a URL set, Pocket Coder needs no Anthropic key at all, and the cost in the top bar stays at $0.00 because your own server doesn't bill. A change takes over at once, unless the agent is mid-turn (then stop it with B first). Like everything else it is kept in `settings.json`.
 
 The big word list is `pocketcoder/words.txt` (English words, most frequent first), which `deploy.sh` copies next to the app; without it only a few hundred built-in words are known. `tools/make_wordlist.py` makes it from [wordfreq](https://github.com/rspeer/wordfreq) (word data CC BY-SA 4.0); its header says how to run it. L2 / R2 move the text cursor left and right (Home / End on a desktop keyboard), so you can fix a typo mid-sentence: typing and deleting happen at the cursor. Start sends, and Select goes back with the draft kept. On the approval card, A allows, B says no (the agent stops and waits for you), and Y allows every edit, or every command, from then on (the menu has the same switches, **Allow all edits** and **Allow all commands**, to turn them off again). Like **Word guesses**, they are kept in `settings.json` in the config folder, so they stay as you left them when you quit, come back or start a new chat.
 
@@ -324,8 +321,8 @@ With Claude, the coding model is Claude Opus 5.5 with adaptive thinking; the men
 
 ```sh
 python3 pocketcoder/pocketcoder.pygame --windowed --workspace /tmp/pc/ws \
-    --read-root /tmp/pc --config /tmp/pc/cfg         # needs a key: ANTHROPIC_API_KEY,
-                                                     # cfg/api_key, or one in settings.json
+    --read-root /tmp/pc --config /tmp/pc/cfg         # starts without a key; set one
+                                                     # in the app's Coding API screen
 python3 pocketcoder/pocketcoder.pygame --demo --screen approve --screenshot approve.png \
     --config /tmp/pc/cfg                             # render a screen
 python3 -m unittest tests.test_pocketcoder -v        # tests; uses a local fake of the API

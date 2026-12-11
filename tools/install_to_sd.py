@@ -2,7 +2,6 @@
 """Install every game and tool in this repo onto a Knulli SD card mounted on this computer.
 
     .venv/bin/python tools/install_to_sd.py                  # card at /Volumes/SHARE
-    .venv/bin/python tools/install_to_sd.py /Volumes/SHARE --install-key
     .venv/bin/python tools/install_to_sd.py --only neonbricks,amber
 
 For when the handheld isn't on Wi-Fi or USB: take the SD card out and put it in
@@ -22,10 +21,8 @@ A file on the card that differs from the repo copy (Pocket Coder may have
 changed it on the device) is moved to system/backups/sd-install-<time>/ before
 it's replaced, and the script names it. Copy such changes back into the repo
 first (see AGENTS.md). Retrotrivia ships with Knulli, so it's only copied when
-the card doesn't have it.
-
---install-key writes $ANTHROPIC_API_KEY to system/.pocketcoder/api_key for
-Pocket Coder. Without it Pocket Coder asks for a key on its setup screen.
+the card doesn't have it. Pocket Coder's API key is typed into its Coding API
+screen on the device, kept in settings.json.
 
 macOS writes "._name" metadata files next to copies on exFAT, and
 EmulationStation would list "._game.pygame" as a game, so the script deletes
@@ -191,13 +188,6 @@ class Installer:
             install_in_pygame.install(name, app["entry"](), self.roms, log=self.log,
                                       backups=self.backups)
 
-    def install_key(self, key):
-        conf = os.path.join(self.card, "system", ".pocketcoder")
-        os.makedirs(conf, exist_ok=True)
-        with open(os.path.join(conf, "api_key"), "w") as f:
-            f.write(key.strip() + "\n")
-        self.log("==> Pocket Coder API key written to system/.pocketcoder/api_key")
-
     def remove_apple_double(self):
         """Delete the ._name files macOS leaves on exFAT in the folders we wrote."""
         removed = 0
@@ -213,9 +203,6 @@ class Installer:
 
 def main(argv):
     args = list(argv)
-    key = "--install-key" in args
-    if key:
-        args.remove("--install-key")
     names = list(APPS)
     if "--only" in args:
         i = args.index("--only")
@@ -227,14 +214,10 @@ def main(argv):
     if any(a.startswith("-") for a in args) or len(args) > 1:
         raise SystemExit(__doc__)
     card = args[0] if args else "/Volumes/SHARE"
-    if key and not os.environ.get("ANTHROPIC_API_KEY"):
-        raise SystemExit("--install-key needs ANTHROPIC_API_KEY set in this shell")
 
     inst = Installer(card)
     for name in names:
         inst.install(name)
-    if key:
-        inst.install_key(os.environ["ANTHROPIC_API_KEY"])
     inst.remove_apple_double()
     if inst.kept:
         print(f"==> {len(inst.kept)} file(s) on the card differed from the repo; the old "

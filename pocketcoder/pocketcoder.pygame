@@ -18,11 +18,11 @@ OpenAI-compatible server of your own (LM Studio, Ollama, vLLM, ...); the
 Settings screen's Coding API picks the provider, and every provider keeps
 its own key and model, so switching is one pick. Word guesses work the same
 way (Settings: Word-guess API), with a model of their own per provider.
-With Claude it needs Wi-Fi and an API key, in the API screen's key field or
-in /userdata/system/.pocketcoder/api_key (or ANTHROPIC_API_KEY in the
-environment); a server of your own needs no key file. The menu's Settings
-screen holds every setting: effort, the approval switches, word guesses
-and autocorrect, and both API screens.
+Pocket Coder starts without any key: with no provider set up yet, sending a
+message opens the Coding API screen to pick one. Claude needs Wi-Fi and an
+API key, typed into the API screen's key field; a server of your own needs
+no key. The menu's Settings screen holds every setting: effort, the approval
+switches, word guesses and autocorrect, and both API screens.
 
 What the agent may do:
   * read files under /userdata (never the .pocketcoder folder with the key),
@@ -1878,9 +1878,9 @@ class Agent:
             log(self.config_dir, traceback.format_exc())
         finally:
             self.pending = None
-            self.running = False
             self.status = ""
-            self.save()
+            self.save()               # the chat is on disk before the UI sees idle
+            self.running = False
 
     @staticmethod
     def result(block, text, is_error):
@@ -1946,21 +1946,6 @@ def smoke_test(text, config_dir, game_dir, headless):
         except OSError:
             pass
         shutil.rmtree(cfg, ignore_errors=True)
-
-
-def read_key(config_dir):
-    key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
-    if key:
-        return key
-    for name in ("api_key", "api_key.txt"):
-        try:
-            with open(os.path.join(config_dir, name), encoding="utf-8") as f:
-                key = f.read().strip()
-        except OSError:
-            continue
-        if key:
-            return key
-    return ""
 
 
 # ---------------------------------------------------------------- input ------
@@ -3620,6 +3605,7 @@ class App:
     def __init__(self, screen, headless=False, workspace=DEFAULT_WORKSPACE,
                  read_root=DEFAULT_READ_ROOT, config_dir=DEFAULT_CONFIG, api_url=API_URL):
         self.screen = screen
+        self.display = None               # the window surface, when there is one
         self.headless = headless
         self.workspace = os.path.abspath(workspace)
         self.read_root = os.path.abspath(read_root)
@@ -3634,9 +3620,9 @@ class App:
         self.bg = None
         self.running = True
         self.transcript = Transcript()
-        self.key = read_key(self.config_dir)
         self.agent = None
         self.state = "setup"
+        self.api_back = None                # where the API screen goes back to
         self.draft_top = 0                 # first draft line shown in the message box
         self.bar_shown = None              # (draft version, cursor, shift, caps), its slots
         self.blink_at = 0.0
@@ -3688,12 +3674,9 @@ class App:
             self.ensure_fallback()          # a version to restore, once a day
 
     def start_agent(self):
-        self.key = read_key(self.config_dir)
-        # coding needs a provider that's ready: Claude or OpenAI need a key,
-        # a custom server needs its URL (which needs no key)
-        if not self.provider_ready(self.settings["code_provider"]):
-            self.state = "setup"
-            return False
+        # the agent starts even when no provider is ready yet: sending a
+        # message opens the Coding API screen to set one up, so starting
+        # Pocket Coder needs no key at all
         self.agent = Agent(self.make_api(), self.transcript, self.workspace,
                            self.read_root, self.config_dir,
                            model=self.provider_model("code", "claude") or MODEL)
@@ -3738,10 +3721,7 @@ class App:
         return self.api_url
 
     def provider_key(self, prov):
-        """The provider's key, shared by both API screens; Claude's may also
-        come from the api_key file (or ANTHROPIC_API_KEY)."""
-        if prov == "claude":
-            return self.settings["claude_key"] or self.key
+        """The provider's key, shared by both API screens."""
         return self.settings[prov + "_key"]
 
     def provider_model(self, kind, prov):
@@ -4194,6 +4174,8 @@ class App:
             else:
                 self.err_streak = 0
             if not self.headless:
+                if self.display is not None:
+                    self.display.blit(self.screen, (0, 0))
                 pygame.display.flip()
             n += 1
             clock.tick(FPS)
@@ -4381,6 +4363,10 @@ class App:
         self.glyph("A", rect.x + 70, rect.centery)
         self.text("write a message", 15, C_TEXT, (rect.x + 96, rect.centery), "midleft",
                   bold=True)
+        prov = self.settings["code_provider"]
+        if not self.provider_ready(prov):
+            self.text("No coding API yet: sending a message opens the "
+                      "Coding API screen", 13, C_GOLD, (cx, 308), "center")
         if self.games:
             shown = ", ".join(self.games[:6]) + (" ..." if len(self.games) > 6 else "")
             self.text(ellipsize(self.font(13), "Games here: " + shown, W - 60), 13,
@@ -4559,6 +4545,14 @@ class App:
     def send(self):
         if not self.draft.strip():
             self.say("Type something first, or pick a prompt with L1 / R1.")
+            return
+        prov = self.settings["code_provider"]
+        if not self.provider_ready(prov):     # no key yet: set one up right here
+            self.say(PROVIDER_NAMES[prov] + " needs "
+                     + ("a server URL." if prov.startswith("custom") else "an API key.")
+                     + " Opening the Coding API screen.")
+            self.open_capi()
+            self.api_back = "compose"         # the draft waits for the key
             return
         text = self.draft
         if self.agent.submit(text):
@@ -4987,6 +4981,7 @@ class App:
 
     def open_apiscreen(self, kind):
         self.api_kind = kind
+        self.api_back = None
         self.gapi_sel = 0
         self.gapi_edit = None
         self.gapi_buf = ""
@@ -5015,7 +5010,10 @@ class App:
         if i.hit("b", "start", "select", "menu"):
             self.save_settings()
             self.apply_api_settings()
-            if self.agent is None:            # opened from the setup screen
+            if self.api_back == "compose":    # opened from a send with no provider
+                self.api_back = None
+                self.state = "compose"
+            elif self.agent is None:          # opened from the setup screen
                 if self.try_start_agent():
                     self.snd.play("ok")
                     return
@@ -5250,8 +5248,6 @@ class App:
         if name == prov + "_url":
             return "(not set)", C_GOLD                 # a custom server needs its URL
         if name == prov + "_key":
-            if prov == "claude" and self.key:
-                return "(api_key file)", C_TEXT
             return "(not set)", C_GOLD if prov == "openai" else C_DIM
         if prov == "claude":
             return "(empty: " + (GUESS_MODEL if kind == "guess" else MODEL) + ")", C_DIM
@@ -5319,17 +5315,14 @@ class App:
             self.text(line, 14, C_TEXT2, (x, 100 + n * 21))
         box = pygame.Rect(x - 6, 172, W - 2 * x + 12, 88)
         pygame.draw.rect(self.screen, C_PANEL, box, border_radius=10)
-        cmds = ["With Claude, put its key on the handheld over SSH:",
-                f"mkdir -p {self.config_dir}",
-                f"cat > {self.config_dir}/api_key",
-                "(paste the key, Enter, then Ctrl+D)"]
+        cmds = ["With Claude, type its key into the Coding API",
+                "screen's key field (A opens it from here). The",
+                "key is kept in settings.json, in plain text."]
         for n, line in enumerate(cmds):
-            self.text(ellipsize(self.font(13, mono=True), line, box.w - 24), 13,
-                      C_GOLD if 1 <= n < 3 else C_DIM, (box.x + 12, box.y + 10 + n * 20),
-                      mono=True)
+            self.text(ellipsize(self.font(14), line, box.w - 24), 14,
+                      C_TEXT2, (box.x + 12, box.y + 10 + n * 21))
         more = [
-            "Or, from your computer: ./pocketcoder/deploy.sh --install-key",
-            "with ANTHROPIC_API_KEY set. A server of your own needs no key.",
+            "A server of your own needs no key.",
             "",
             "With Claude, usage is billed to that key: the top bar shows",
             "what this chat has cost so far. A server of your own doesn't.",
@@ -5406,25 +5399,31 @@ def main(argv):
     if headless:                  # no display: Knulli's SDL has no headless video driver
         pygame.font.init()
         screen = pygame.Surface((W, H))
+        display = None
     else:
         pygame.mixer.pre_init(22050, -16, 1, 512)
         pygame.init()
         pygame.display.set_caption("Pocket Coder")
         if "--windowed" in argv:
-            screen = pygame.display.set_mode((W, H))
+            display = pygame.display.set_mode((W, H))
         else:
             info = pygame.display.Info()
             flags = pygame.FULLSCREEN
             if (info.current_w, info.current_h) != (W, H):
                 flags |= pygame.SCALED
-            screen = pygame.display.set_mode((W, H), flags)
+            display = pygame.display.set_mode((W, H), flags)
         pygame.mouse.set_visible(False)
+        # Desktop window surfaces (macOS) carry per-pixel alpha, and blitting
+        # antialiased text straight onto them paints the text as solid blocks.
+        # Draw on a plain surface instead and copy it over in one blit.
+        screen = pygame.Surface((W, H))
 
     app = App(screen, headless=headless,
               workspace=opt("--workspace", DEFAULT_WORKSPACE),
               read_root=opt("--read-root", DEFAULT_READ_ROOT),
               config_dir=opt("--config", DEFAULT_CONFIG),
               api_url=opt("--api-url", API_URL))
+    app.display = display
     if "--demo" in argv:
         app.setup_demo(opt("--screen", "chat"))
     elif shot and opt("--screen"):

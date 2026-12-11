@@ -89,8 +89,8 @@ checking it first.
 Before its first change to a file in a chat, Pocket Coder saves the original in
 `/userdata/system/.pocketcoder/backups/<time>/<path>`. These show what a file
 looked like before an on-device edit, which helps when you merge. Don't read or
-copy anything else from `/userdata/system/.pocketcoder`: the `api_key` file there
-holds the user's Claude API key.
+copy anything else from `/userdata/system/.pocketcoder`: the `settings.json` there
+holds the user's API keys.
 
 ## Every app supports --help
 
