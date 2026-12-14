@@ -447,6 +447,8 @@ class Game:
             self.running = False
         elif e.type == pygame.JOYDEVICEADDED:
             self.joys.append(pygame.joystick.Joystick(e.device_index))
+        elif e.type == pygame.JOYDEVICEREMOVED:
+            self.joys = [j for j in self.joys if j.get_instance_id() != e.instance_id]
         elif e.type == pygame.JOYBUTTONDOWN:
             b = BTN.get(e.button)
             if b:
@@ -492,6 +494,10 @@ class Game:
             p2 = {pygame.K_w: "UP", pygame.K_s: "DOWN", pygame.K_a: "LEFT", pygame.K_d: "RIGHT"}
             if e.key == pygame.K_ESCAPE:
                 self.running = False
+            elif self.joys:
+                # Knulli mirrors every pad button as a key press (A -> K_a, which
+                # is player 2's LEFT here): with a controller, ignore the keyboard
+                pass
             elif e.key in p2:
                 self.press(p2[e.key], 1)
             elif e.key in keys:
