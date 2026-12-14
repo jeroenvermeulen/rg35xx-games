@@ -63,6 +63,12 @@ itself: Claude, OpenAI, or an OpenAI-compatible server of your own
 (LM Studio, Ollama, vLLM, ...) answers the agent, and then no Anthropic key
 is needed.
 
+Settings: Language sets the language you chat in, English or Dutch
+(Nederlands): the word suggestions, autocorrect, word guesses and ready-made
+prompts, and what the agent answers in. In Dutch the keyboard gets a key for
+accents (éë), and words typed without theirs get them: "ideeen" becomes
+"ideeën". English words still count as words there. The menus stay English.
+
 Command line:
   --help                show this help and exit
   --windowed            run in a window instead of fullscreen
@@ -99,6 +105,7 @@ import tempfile
 import threading
 import time
 import traceback
+import unicodedata
 import urllib.error
 import urllib.request
 
@@ -175,7 +182,10 @@ fullscreen at 640x480 and quit on Select+Start. Check syntax with `python3 -m py
 
 How to work: files can be thousands of lines, so search with grep and view line ranges \
 instead of whole files. Prefer small str_replace edits over rewriting files. Check that \
-what you changed compiles. Keep replies short: a few plain sentences, no tables and no \
+what you changed compiles. Language: write to the user in the language they write in\
+{language}. Give a new game's on-screen text that language too, but leave the language of an \
+existing game as it is unless they ask. Code, commands and file names stay as they are. \
+Keep replies short: a few plain sentences, no tables and no \
 headings, a short list only when it really helps. Ask before large or risky changes."""
 
 TOOLS = [
@@ -1505,7 +1515,7 @@ class Agent:
     """The conversation and the tool loop; runs in a worker thread."""
 
     def __init__(self, api, transcript, workspace, read_root, config_dir,
-                 effort=DEFAULT_EFFORT, model=MODEL):
+                 effort=DEFAULT_EFFORT, model=MODEL, lang="en"):
         self.api = api
         self.transcript = transcript
         self.workspace = workspace
@@ -1530,12 +1540,17 @@ class Agent:
         self.retry_scale = 1.0            # tests set 0 to skip the waits
         self.tools = Tools(workspace, read_root, config_dir, self.ask, transcript,
                            self.cancel)
-        self.system = SYSTEM_PROMPT.format(
-            workspace=workspace, read_root=read_root, timeout=CMD_TIMEOUT,
-            self_path=SELF_PATH,
-            headless=os.path.join(os.path.dirname(SELF_PATH), "headless.py"))
+        self.set_language(lang)
         self.chat_path = os.path.join(config_dir, "chat.json")
         self.past_dir = os.path.join(config_dir, "chats")   # the past chats
+
+    def set_language(self, lang):
+        """The system prompt for a user who chats in `lang`; a running turn's next
+        model call uses it too."""
+        self.system = SYSTEM_PROMPT.format(
+            workspace=self.workspace, read_root=self.read_root, timeout=CMD_TIMEOUT,
+            self_path=SELF_PATH, language=LANGUAGES[lang].agent_note,
+            headless=os.path.join(os.path.dirname(SELF_PATH), "headless.py"))
 
     # ---------------------------------------------------------- state
     def save(self):
@@ -2094,6 +2109,7 @@ class Input:
 
 
 # ---------------------------------------------------------------- keyboard ---
+ACCENT_KEY = "éë"
 LETTERS = [
     [(c, 1) for c in "1234567890"],
     [(c, 1) for c in "qwertyuiop"],
@@ -2108,6 +2124,18 @@ SYMBOLS = [
     [(c, 1) for c in ",.?"] + [("py", 1.4), ("()", 1.4), ("_", 1.2), ("->", 1.4),
                                ("==", 1.6)],
     [("SHIFT", 1.5), ("abc", 1.5), ("SPACE", 4), ("DEL", 1.5), ("SEND", 1.5)],
+]
+# Dutch: a key for the accents page. The letters stay where they are.
+LETTERS_ACCENTS = LETTERS[:4] + [
+    [("SHIFT", 1.5), ("#+=", 1.5), (ACCENT_KEY, 1.2), ("SPACE", 2.8), ("DEL", 1.5),
+     ("SEND", 1.5)]]
+ACCENTS = [
+    [(c, 1) for c in "éëèêáäàâçñ"],
+    [(c, 1) for c in "ïíìîöóòô€£"],
+    [(c, 1) for c in "üúùûýåøæœ°"],
+    [(c, 1) for c in ",.?!'\"-:;/"],
+    [("SHIFT", 1.5), ("#+=", 1.5), ("abc", 1.2), ("SPACE", 2.8), ("DEL", 1.5),
+     ("SEND", 1.5)],
 ]
 KB_X, KB_Y, KB_W, KB_KH, KB_GAP = 4, 253, 632, 35, 5
 BAR_H = 30                      # the word suggestion bar, just above the keys
@@ -2148,10 +2176,15 @@ class Keyboard:
 
     SHIFT capitalizes the next letter; pressed twice quickly it locks capitals
     (CAPS) until it is pressed again. The app also turns shift on by itself at
-    the start of a sentence, as a phone does."""
+    the start of a sentence, as a phone does.
+
+    With `accent_key` on (chatting in Dutch), the letters have a key that opens
+    a page of accented letters."""
 
     def __init__(self):
         self.symbols = False
+        self.accents = False          # the accents page is open
+        self.accent_key = False
         self.shift = False
         self.caps = False
         self.shift_at = -1.0
@@ -2160,7 +2193,11 @@ class Keyboard:
 
     @property
     def layout(self):
-        return SYMBOLS if self.symbols else LETTERS
+        if self.symbols:
+            return SYMBOLS
+        if self.accents:
+            return ACCENTS
+        return LETTERS_ACCENTS if self.accent_key else LETTERS
 
     @staticmethod
     def bar_rects(n_slots=BAR_SLOTS, bar_h=BAR_H):
@@ -2236,8 +2273,9 @@ class Keyboard:
                 self.shift = not self.shift
             self.shift_at = now
             return None
-        if key in ("#+=", "abc"):
-            self.symbols = not self.symbols
+        if key in ("#+=", "abc", ACCENT_KEY):
+            self.symbols = key == "#+="
+            self.accents = key == ACCENT_KEY
             self.col = min(self.col, len(self.layout[self.row]) - 1)
             return None
         if key == "SPACE":
@@ -2367,6 +2405,132 @@ you've we've they've you'll we'll they'll
 """.split()
 BARE_FIXES = {"im", "ive", "dont", "cant", "wont", "didnt", "doesnt", "isnt", "thats",
               "youre", "theyre", "whats", "theres", "couldnt", "wouldnt", "shouldnt"}
+# The same for chatting in Dutch. The first words of COMMON_WORDS_NL count most.
+COMMON_WORDS_NL = """
+de het een van en in is op ik dat voor je te met niet zijn die als er maar om aan hij ook
+ze door naar uit bij dan dit was we wat heeft of over nog deze hebben kan meer zo al geen
+mijn wel tot u wordt heb worden nu ben kunnen veel moet hoe waar goed gaan gaat wil zou
+doen hier dus maken alleen mij onder twee nieuwe weer zien zal jij moeten eerste komt wij
+echt eens daar heel toch alle tijd iets komen omdat toen ga waren altijd tussen ja weet
+wie laten waarom alles even gewoon grote terug af laat zonder steeds zie eigen keer maakt
+willen weg hele iemand werk nooit één drie zelf geven samen vinden kunt snel toe deel
+laatste mag nodig vind weten doet krijgen want allemaal beter erg staan staat zeker
+misschien graag nee nou oké bedankt dank dankjewel alsjeblieft alstublieft hallo
+kun maak doe geef laat voeg zet haal pas los leg lees open sluit schrijf zoek stop start
+verander verwijder verbeter verplaats vergroot verklein vertraag versnel test controleer
+probeer gebruik bewaar herstel speel spring schiet beweeg begin ga kijk help wacht
+toevoegen aanpassen veranderen verwijderen verbeteren oplossen uitleggen bewegen springen
+schieten spelen winnen verliezen beginnen stoppen starten opslaan laden openen sluiten
+lezen schrijven zoeken testen proberen gebruiken vergroten verkleinen
+probleem vraag antwoord idee ideeën reden voorbeeld resultaat nummer naam woord regel regels
+lijst stuk kant boven onder links rechts midden bovenaan onderaan soort versie snelheid
+kleur kleuren geluid geluiden muziek plaatje plaatjes scherm knop knoppen toets toetsen
+menu keuze instelling instellingen level levels score scores punt punten speler spelers
+vijand vijanden baas eindbaas spel spelletje spelletjes game games leven levens gezondheid
+tijd timer aantal bonus voorwerp muur muren bal ballen blok blokken blokje blokjes schip
+kogel kogels geraakt gewonnen verloren platform platforms achtergrond voorgrond letter
+letters tekst figuur figuurtje poppetje auto auto's munt munten sleutel deur
+makkelijk makkelijker moeilijk moeilijker harder zachter sneller langzaam langzamer
+trager groter kleiner hoger lager lichter donkerder langer korter mooier leuker beter
+willekeurig vloeiend rood blauw groen geel zwart wit oranje paars roze
+code bestand bestanden map mappen functie functies variabele variabelen waarde waarden
+fout fouten bug bugs crash crasht crashte gecrasht vastgelopen log logs script installeren
+geïnstalleerd kopiëren werkt werken werkte gewerkt kapot gemaakt gedaan veranderd
+toegevoegd verwijderd aangepast opgelost opnieuw ongedaan verder extra genoeg
+""".split()
+APP_WORDS_NL = """
+highscore highscores indie joystick powerup powerups gameplay sprite sprites paddle
+idd mss ff enzo ofzo zoiets gij ge nie da ene
+""".split()
+NEXT_WORDS_NL = """
+^: Ik Kan Maak Wat Hoe Waarom Voeg Kun Zet
+ik: wil kan heb denk
+wil: dat je een graag
+kan: je ik het
+kun: je
+je: het de een kan
+jij: het dat een
+u: het de een
+maak: het een de
+voeg: een de meer
+zet: de het een
+pas: de het dit
+los: het de dit
+verander: de het dit
+geef: me de het
+laat: de het me
+leg: uit de
+de: bal speler snelheid game
+het: spel scherm level is
+een: nieuw nieuwe beetje extra
+dat: is het de
+dit: is spel werkt
+die: is niet je
+is: het er de
+er: is een zijn
+wat: is kan zijn
+hoe: werkt kan moet
+waarom: is werkt crasht
+welke: games fouten
+werkt: het niet de
+niet: meer goed werkt
+nog: een niet steeds
+meer: levens vijanden punten
+minder: snel vijanden
+te: maken snel moeilijk
+om: te het de
+in: het de een
+op: het de een
+van: de het een
+met: de een het
+voor: de het een
+aan: de het
+bij: de het elk
+naar: de het links
+als: je ik de
+en: de maak dan
+maar: het dan niet
+dan: de is kan
+zo: dat snel veel
+beetje: moeilijker sneller groter
+veel: te sneller beter
+heel: goed veel snel
+nieuw: spel level
+nieuwe: game vijand versie
+elk: level spel
+ja: doe graag
+doe: het maar dat
+ga: verder door maar
+ongedaan: maken
+probeer: het opnieuw
+dank: je
+hebben: we
+heb: je ik een
+moet: de het ik
+moeten: de we
+zijn: de er te
+wordt: het de
+kunnen: we de
+levels: maken toevoegen
+game: is crasht wat
+spel: is crasht wat
+bal: is sneller gaat
+speler: kan is moet
+"""
+# The apostrophe belongs in these; without it most aren't words.
+CONTRACTIONS_NL = """
+foto's auto's video's menu's demo's logo's pagina's programma's camera's thema's
+scenario's euro's radio's agenda's collega's oma's opa's z'n
+""".split()
+BARE_FIXES_NL = {"fotos", "autos", "videos", "menus", "paginas", "programmas"}
+# Common misspellings that the typo rules find too unlikely to fix by themselves.
+SPELLING_NL = {"eigelijk": "eigenlijk", "eigelijke": "eigenlijke", "sowiezo": "sowieso",
+               "zowiezo": "sowieso", "zowieso": "sowieso", "moelijk": "moeilijk",
+               "moelijker": "moeilijker", "programeren": "programmeren",
+               "achtergond": "achtergrond", "intresse": "interesse",
+               "orgineel": "origineel", "orginele": "originele", "probleme": "problemen"}
+PHRASE_STOP_NL = set("""de het een van en in is op ik dat voor je te met niet zijn die als er
+maar om aan hij ook ze door naar uit bij dan dit was we of zo mijn kan wil""".split())
 # A typo is fixed only when the word it becomes is common enough for how unlikely
 # the typo is: score >= FIX_MARGIN * cost (see Suggester.edits for the costs).
 FIX_MARGIN = 1.6
@@ -2380,6 +2544,30 @@ TYPO_POOL = 8000               # typos are only corrected to the most common wor
 SENTENCE_SPLIT = re.compile(r"[.!?]+(?=\s|$)|\n")
 WORD_RE = re.compile(r"[\w']+")
 MAX_DRAFT = 1500
+
+
+def word_files(lang):
+    """The word list file for chatting in `lang`, and the one whose words are
+    also known there: people who chat in Dutch use English words as well."""
+    if not WORDS_FILE or lang == "en":
+        return WORDS_FILE, None
+    return os.path.join(os.path.dirname(WORDS_FILE), f"words-{lang}.txt"), WORDS_FILE
+
+
+def fold(word):
+    """A word in lower case and without accents: "Ideeën" -> "ideeen"."""
+    word = word.lower()
+    if word.isascii():
+        return word
+    return "".join(c for c in unicodedata.normalize("NFD", word)
+                   if not unicodedata.combining(c))
+
+
+def capital(text):
+    """`text` with a capital first letter. The Dutch ij is one letter: "IJs"."""
+    if text[:2] == "ij":
+        return "IJ" + text[2:]
+    return text[:1].upper() + text[1:]
 
 
 def is_word_char(ch):
@@ -2447,9 +2635,9 @@ def match_case(typed, word):
     """'Ne' + 'neon' -> 'Neon', 'NE' + 'neon' -> 'NEON'; other words keep their case."""
     if not word.islower() or not typed[:1].isupper():
         return word
-    if len(typed) > 1 and typed.isupper():
+    if len(typed) > 1 and typed.isupper() and not (typed == "IJ" and word[:2] == "ij"):
         return word.upper()
-    return word[0].upper() + word[1:]
+    return capital(word)
 
 
 def unique(words):
@@ -2482,7 +2670,11 @@ class Suggester:
     typo away; keys next to each other on the keyboard make likely typos.
 
     Between words it guesses the next one. "^" stands for the start of a
-    sentence."""
+    sentence.
+
+    `lang` picks the built-in words and the word list file. Accents may be left
+    out while typing: "ideee" finds "ideeën". Chatting in Dutch, English words are
+    known too, so they aren't "fixed", but they rank below every Dutch word."""
 
     LEARN_LIMIT = 4000
     PAIR_LIMIT = 8000
@@ -2491,25 +2683,32 @@ class Suggester:
     PHRASE_WORDS = 4
     LONGEST = 6                   # most words matched against the sentences sent
 
-    def __init__(self, path=None, words_file="default", background=False):
+    def __init__(self, path=None, words_file="default", background=False, lang="en",
+                 loan_file=None):
         self.path = path
+        self.lang = LANGUAGES[lang]
+        common_words, app_words = self.lang.common, APP_WORDS + self.lang.app
         self.ver = 0                      # changes whenever suggestions may have
         self.base = {}                    # lower -> score from the word lists
-        n = len(COMMON_WORDS)
-        for rank, w in enumerate(COMMON_WORDS):
+        n = len(common_words)
+        for rank, w in enumerate(common_words):
             self.base.setdefault(w.lower(), 2.0 - 1.5 * rank / n)
-        for w in APP_WORDS:
+        for w in app_words:
             self.base.setdefault(w, 0.95)
-        self.forms = {w.lower(): w for w in COMMON_WORDS + APP_WORDS}
+        self.forms = {w.lower(): w for w in common_words + app_words}
         self.common = set(self.base)      # words a typo may be corrected to
+        self.base_accents = self.accented(self.base)
+        if lang != "en":
+            self.add_loans(self.base, self.forms, COMMON_WORDS, self.base_accents)
         self.base_sorted = sorted(self.base)
         self.common_sorted = sorted(self.common)
-        self.bare = {w.replace(WORD_EDGE, "").lower(): w for w in CONTRACTIONS}
+        self.bare = {w.replace(WORD_EDGE, "").lower(): w for w in self.lang.contractions}
+        self.bare.update(self.lang.spelling)
         self.learned = {}                 # word as typed -> times sent
         self.chat = {}                    # lower -> times seen in the chat
         self.chat_forms = {}
         self.builtin_next = {}            # lower -> {next lower: score}
-        for line in NEXT_WORDS.strip().split("\n"):
+        for line in self.lang.next_words.strip().split("\n"):
             prev, nexts = line.split(":")
             for rank, w in enumerate(nexts.split()):
                 self.builtin_next.setdefault(prev.strip(), {})[w.lower()] = 1.2 - 0.1 * rank
@@ -2524,16 +2723,36 @@ class Suggester:
         self.cache = {}
         self._index(history=True)
         self.load()
-        words_file = WORDS_FILE if words_file == "default" else words_file
+        if words_file == "default":
+            words_file, loan_file = word_files(lang)
         if words_file and background:     # takes a while on the handheld: not at startup
-            threading.Thread(target=self.add_word_list, args=(words_file,),
+            threading.Thread(target=self.add_word_list, args=(words_file, loan_file),
                              daemon=True).start()
         elif words_file:
-            self.add_word_list(words_file)
+            self.add_word_list(words_file, loan_file)
 
-    def add_word_list(self, path):
-        """Add a word list file; its first words score highest. The new tables
-        are built on the side and swapped in, so suggestions work meanwhile."""
+    @staticmethod
+    def accented(words):
+        """(word without accents, word) for the lower-case words that have accents."""
+        return [(fold(w), w) for w in words if not w.isascii()]
+
+    @staticmethod
+    def add_loans(base, forms, words, accents):
+        """Make `words` of another language known, ranked below all of `base`.
+        Not "cafe" when `base` has "café": that should get its accent."""
+        bare = {plain for plain, _ in accents}
+        n = len(words)
+        for rank, w in enumerate(words):
+            key = w.lower()
+            if key not in base and key not in bare:
+                base[key] = 0.3 - 0.2 * rank / n
+                forms.setdefault(key, w)
+
+    def add_word_list(self, path, loan_file=None):
+        """Add a word list file; its first words score highest. The most common
+        words of `loan_file`, another language's list, become known too. The new
+        tables are built on the side and swapped in, so suggestions work
+        meanwhile."""
         big = self.read_words(path)
         if not big:
             return
@@ -2547,8 +2766,12 @@ class Suggester:
             forms.setdefault(key, w)
             if rank < TYPO_POOL:
                 common.add(key)
+        accents = self.accented(base)
+        if loan_file:
+            self.add_loans(base, forms, self.read_words(loan_file)[:TYPO_POOL], accents)
         base_sorted, common_sorted = sorted(base), sorted(common)
         self.base, self.forms, self.common = base, forms, common
+        self.base_accents = accents
         self.base_sorted, self.common_sorted = base_sorted, common_sorted
         self.cache = {}
         self.ver += 1
@@ -2571,6 +2794,7 @@ class Suggester:
             learned[w.lower()] = learned.get(w.lower(), 0) + n
         self.learned_lower = learned
         self.extra_sorted = sorted(set(learned) | set(self.chat))
+        self.extra_accents = self.accented(self.extra_sorted)
         if history:
             sents, grams, recent = [], {}, set()
             for m, msg in enumerate(self.history):
@@ -2611,7 +2835,8 @@ class Suggester:
         """A sentence's first word as it is written mid-sentence: "Make" -> "make",
         but "I", "I'm" and names the user capitalizes keep their capital."""
         low = word.lower()
-        if (word[:1].isupper() and word[1:].islower() and self.forms.get(low, low) == low
+        rest = word[2:] if word[:2] == "IJ" else word[1:]
+        if (word[:1].isupper() and rest.islower() and self.forms.get(low, low) == low
                 and (low in self.base or low in self.learned_lower)):
             return low
         return word
@@ -2752,7 +2977,7 @@ class Suggester:
         p = typed.lower()
         found = {}
         for s, i, k in self.matches(toks):
-            if k < 3 and toks[-2] in PHRASE_STOP and toks[-1] in PHRASE_STOP:
+            if k < 3 and toks[-2] in self.lang.stop and toks[-1] in self.lang.stop:
                 continue
             raw, stoks, spans = self.sents[s]
             j = i + 1                     # the phrase's first word
@@ -2779,7 +3004,7 @@ class Suggester:
         p = typed.lower()
         found, texts = {}, {}
         for s, i, k in self.matches(toks):
-            if k < 3 and toks[-2] in PHRASE_STOP and toks[-1] in PHRASE_STOP:
+            if k < 3 and toks[-2] in self.lang.stop and toks[-1] in self.lang.stop:
                 continue
             raw, stoks, spans = self.sents[s]
             j = i + 1                     # the phrase's first word
@@ -2828,13 +3053,13 @@ class Suggester:
         scores = self.next_scores(context)
         prev = context[-1].lower() if context else "^"
         best = sorted(scores, key=lambda k: (-scores[k], -self.score(k), k))[:n]
-        fallback = list(self.builtin_next["^"]) if not context else MID_FALLBACK
+        fallback = list(self.builtin_next["^"]) if not context else self.lang.fallback
         best += [w for w in fallback if w not in best and w != prev][:n - len(best)]
         words = []
         for key in best:
             w = self.form(key)
             if not context and w.islower():
-                w = w[0].upper() + w[1:]
+                w = capital(w)
             words.append(w)
         return unique(words)
 
@@ -2856,6 +3081,8 @@ class Suggester:
         found = set(heapq.nlargest(n + 1, prefixed(self.base_sorted, p), key=base.get))
         found.update(prefixed(self.extra_sorted, p))
         found.update(w for w in nxt if w.startswith(p))
+        found.update(w for plain, w in self.base_accents + self.extra_accents
+                     if plain.startswith(p))           # "ideee": "ideeën"
         found.discard(p)
         out = sorted(found, key=lambda k: (-(self.score(k) + 0.8 * nxt.get(k, 0.0)),
                                            len(k), k))[:n]
@@ -2904,7 +3131,10 @@ class Suggester:
         key = ("fix", typed)
         if key in self.cache:
             return self.cache[key]
-        return self._remember(key, self._correction(typed))
+        fix = self._correction(typed)
+        if self.lang.key == "nl" and (fix or typed)[:2] == "Ij" and typed[2:].islower():
+            fix = "IJ" + (fix or typed)[2:]          # shift makes one capital: "Ijs"
+        return self._remember(key, fix)
 
     def _correction(self, typed):
         if not typed or not all(c.isalpha() or c == WORD_EDGE for c in typed):
@@ -2912,10 +3142,10 @@ class Suggester:
         if len(typed) > 1 and not typed[1:].islower():
             return None
         p = typed.lower()
-        if p == "i":
+        if p == "i" and self.lang.key == "en":
             return "I"
         bare = self.bare.get(p)
-        if bare and (p in BARE_FIXES or p not in self.base):
+        if bare and (p in self.lang.bare_fixes or p not in self.base):
             return match_case(typed, bare)
         if len(p) < 2 or WORD_EDGE in p:
             return None
@@ -2923,7 +3153,16 @@ class Suggester:
         if (p in (self.common if short else self.base) or p in self.chat
                 or self.learned_lower.get(p, 0) >= 2):
             return None
-        if not short and any(len(k) > len(p) for k in prefixed(self.common_sorted, p)):
+        if not p.isascii() and fold(p) in self.base:
+            return None                   # an accent for stress: "héél"
+        accents = [w for plain, w in self.base_accents + self.extra_accents if plain == p]
+        if accents:                       # only the accent is missing: "ideeen"
+            return match_case(typed, self.form(max(accents, key=self.score)))
+        if self.lang.key == "nl" and self.compound(p):
+            return None
+        if not short and (any(len(k) > len(p) for k in prefixed(self.common_sorted, p))
+                          or any(plain.startswith(p) and w in self.common
+                                 for plain, w in self.base_accents)):
             return None                   # the start of a word: maybe not finished
         best, best_rank = None, 0.0
         for k, cost in self.edits(p).items():
@@ -2938,6 +3177,18 @@ class Suggester:
             if best is None or rank > best_rank:
                 best, best_rank = k, rank
         return match_case(typed, self.form(best)) if best else None
+
+    def compound(self, p):
+        """Is `p` two common words written as one, as Dutch does: "balsnelheid",
+        "spelersnaam" (with an s in between)? No word list has them all."""
+        if len(p) < 8:
+            return False                  # "moelijk" isn't "moe" + "lijk"
+        for i in range(3, len(p) - 3):
+            head, tail = p[:i], p[i:]
+            if tail in self.common and (head in self.common or (
+                    len(head) > 3 and head[-1] == "s" and head[:-1] in self.common)):
+                return True
+        return False
 
     def typo_fixes(self, p, skip):
         """Common or learned words one typo away from `p`, or whose start is.
@@ -2989,6 +3240,11 @@ class Draft:
         self.undo = None              # (start, word as typed, cursor) after an autocorrect
         self.spaced = None            # the cursor, right after a space the user typed
         self.set("")
+
+    def use_words(self, words):
+        """Take the suggestions from another Suggester; the text stays."""
+        self.words = words
+        self.bar_cache = None
 
     def set(self, text):
         self.text = text[:self.limit]
@@ -3172,7 +3428,7 @@ class Draft:
         def cap(phrase):
             if not phrase:
                 return phrase
-            return phrase.upper() if caps else phrase[0].upper() + phrase[1:] if shift else phrase
+            return phrase.upper() if caps else capital(phrase) if shift else phrase
 
         if a is not None:
             typed = self.text[a:self.cursor]
@@ -3248,7 +3504,7 @@ the cursor, if any, is in <after_cursor>).
 Reply with three different guesses, the most likely first, separated by single spaces, and \
 nothing else. Each guess is at most three words as it would be written there: capitalized \
 at the start of a sentence, and names from the chat (games, files, variables such as \
-BALL_SPEED) spelled exactly as in the chat."""
+BALL_SPEED) spelled exactly as in the chat. Guess in the language the message is written in."""
 
 
 def guess_draft(before, after):
@@ -3325,8 +3581,9 @@ class Guesser:
     key or bad request stops it."""
 
     def __init__(self, key, url=API_URL, on_cost=None, on_stop=None, timeout=10,
-                 custom_model=None, model=None):
+                 custom_model=None, model=None, lang="en"):
         self.key = key
+        self.prompt = GUESS_PROMPT + LANGUAGES[lang].guess_note
         self.custom_model = custom_model    # set: an OpenAI-compatible server
         self.model = model or GUESS_MODEL   # Claude's guess model; empty: Haiku
         self.on_stop = on_stop or (lambda reason: None)
@@ -3395,7 +3652,7 @@ class Guesser:
         return {
             "model": self.model,
             "max_tokens": 64,
-            "system": GUESS_PROMPT,
+            "system": self.prompt,
             "thinking": {"type": "disabled"},     # accepted at low effort; keeps it quick
             "output_config": {"effort": "low"},
             "messages": [{"role": "user", "content": content}],
@@ -3433,7 +3690,7 @@ class Guesser:
         """The /chat/completions request for a guess, with the changes earlier
         refusals asked for (openai_fixes)."""
         body = {"model": self.custom_model or "default",
-                "messages": [{"role": "system", "content": GUESS_PROMPT},
+                "messages": [{"role": "system", "content": self.prompt},
                              {"role": "user", "content": guess_draft(before, after)}]}
         if self.url.rstrip("/") == OPENAI_URL:
             # OpenAI's reasoning models refuse max_tokens and any temperature
@@ -3544,8 +3801,9 @@ class Guesser:
         showing nonsense."""
         guesses, words = [], []
         for tok in words_in(text):
-            # words_in keeps Unicode letters (\w); a guess must be plain ASCII
-            if not tok.isascii():
+            # words_in keeps Unicode letters (\w); a guess is Latin letters, with
+            # or without accents
+            if not fold(tok).isascii():
                 continue
             if tok.lower() in (x.lower() for x in words):
                 continue
@@ -3628,6 +3886,35 @@ QUICK = [
     "Undo your last change.",
 ]
 
+QUICK_NL = [
+    "Wat kun je hier allemaal?",
+    "Welke games staan erop, en wat doet elke game?",
+    "Lees de nieuwste log en leg de laatste crash uit.",
+    "Zoek fouten in {game} en los ze op.",
+    "Maak {game} een beetje moeilijker.",
+    "Voeg een lijst met highscores toe aan {game}.",
+    "Maak een nieuw, klein spel voor deze handheld.",
+    "Ga verder.",
+    "Ja, doe maar.",
+    "Maak je laatste wijziging ongedaan.",
+]
+
+# The languages to chat in (Settings: Language): the suggestions' built-in words, the
+# ready-made prompts, and what the agent and the word guesser are told about it.
+Language = collections.namedtuple("Language", "key name common app next_words fallback "
+                                  "contractions bare_fixes spelling stop quick agent_note guess_note")
+LANGUAGES = {
+    "en": Language("en", "English", COMMON_WORDS, [], NEXT_WORDS, MID_FALLBACK,
+                   CONTRACTIONS, BARE_FIXES, {}, PHRASE_STOP, QUICK, "", ""),
+    "nl": Language("nl", "Nederlands", COMMON_WORDS_NL, APP_WORDS_NL, NEXT_WORDS_NL,
+                   ("de", "het", "een"), CONTRACTIONS_NL, BARE_FIXES_NL, SPELLING_NL,
+                   PHRASE_STOP_NL, QUICK_NL,
+                   " (they set Pocket Coder to Dutch, so use Dutch unless they clearly "
+                   "write in another language)",
+                   " The user chats in Dutch, with English words for some game and "
+                   "programming terms."),
+}
+
 DEMO_ITEMS = [
     ("user", "Make Neon Bricks a little harder", {}),
     ("think", "The user wants more challenge. I'll look at how ball speed and level "
@@ -3685,9 +3972,7 @@ class App:
         self.was_running = False
         self.was_pending = False
         self.games = []
-        self.words = Suggester(os.path.join(self.config_dir, "words.json"),
-                               background=not headless)
-        self.settings = {"word_guesses": True, "autocorrect": True, "auto_edits": False,
+        self.settings = {"language": "en", "word_guesses": True, "autocorrect": True, "auto_edits": False,
                          "auto_commands": False,
                          "guess_provider": "claude", "code_provider": "claude"}
         for prov in PROVIDERS:                 # one key per provider, shared by
@@ -3707,6 +3992,8 @@ class App:
         self.gmodel_sel = 0
         self.allow_all_dirty = False
         self.load_settings()
+        self.words = self.make_words()
+        self.kb.accent_key = self.settings["language"] != "en"
         self.field = Draft(self.words)     # the message being written
         self.field.autocorrect = self.settings["autocorrect"]
         self.field.guesses = self.guesser_words
@@ -3726,7 +4013,8 @@ class App:
         # Pocket Coder needs no key at all
         self.agent = Agent(self.make_api(), self.transcript, self.workspace,
                            self.read_root, self.config_dir,
-                           model=self.provider_model("code", "claude") or MODEL)
+                           model=self.provider_model("code", "claude") or MODEL,
+                           lang=self.settings["language"])
         self.set_price()
         self.agent.load()
         self.agent.auto_edits = self.settings["auto_edits"]
@@ -3814,6 +4102,29 @@ class App:
         else:
             self.retarget_agent()
 
+    def make_words(self):
+        """The suggestions for the language the user chats in. Each language
+        learns from its own messages: words.json, words-nl.json."""
+        lang = self.settings["language"]
+        name = "words.json" if lang == "en" else f"words-{lang}.json"
+        return Suggester(os.path.join(self.config_dir, name),
+                         background=not self.headless, lang=lang)
+
+    def set_language(self, lang):
+        """Chat in another language from now on; the draft and the chat stay."""
+        self.settings["language"] = lang
+        self.save_settings()
+        self.words = self.make_words()
+        self.field.use_words(self.words)
+        self.refresh_words()
+        self.kb.accent_key = lang != "en"
+        self.kb.symbols = self.kb.accents = False
+        self.bar_shown = None
+        self.quick = -1
+        if self.agent:
+            self.agent.set_language(lang)
+        self.configure_guesser()
+
     def configure_guesser(self):
         """Word guesses from the Word-guess API's provider: Claude Haiku,
         OpenAI, or a server of your own, each with this screen's model. A
@@ -3828,11 +4139,13 @@ class App:
         if prov == "claude":
             self.guesser = Guesser(self.provider_key(prov), self.api_url,
                                    on_cost=self.add_guess_cost, on_stop=stopped,
-                                   model=self.provider_model("guess", prov) or None)
+                                   model=self.provider_model("guess", prov) or None,
+                                   lang=self.settings["language"])
         else:
             self.guesser = Guesser(self.provider_key(prov), self.provider_url(prov),
                                    on_cost=self.add_guess_cost, on_stop=stopped,
-                                   custom_model=self.provider_model("guess", prov))
+                                   custom_model=self.provider_model("guess", prov),
+                                   lang=self.settings["language"])
 
     def add_guess_cost(self, dollars):
         if self.agent:
@@ -3874,6 +4187,8 @@ class App:
                 self.settings[kind + "_claude_model"] = old_model
         self.settings["claude_key"] = claude_key
         self.settings["custom1_key"] = custom_key
+        if self.settings["language"] not in LANGUAGES:
+            self.settings["language"] = "en"
         for kind in ("guess", "code"):
             if self.settings[kind + "_provider"] not in PROVIDERS:
                 self.settings[kind + "_provider"] = "claude"
@@ -4461,7 +4776,7 @@ class App:
     def quick_prompts(self):
         """L1 / R1's prompts: the last messages sent, then the ready-made ones."""
         out = self.words.recent_messages()
-        for q in QUICK:
+        for q in LANGUAGES[self.settings["language"]].quick:
             if "{game}" in q:
                 out.extend(q.format(game=g) for g in self.games)
             else:
@@ -4912,6 +5227,8 @@ class App:
              "skip the approval card for file changes"),
             ("commands", f"Allow all commands: {'on' if a and a.auto_commands else 'off'}",
              "skip the approval card for commands"),
+            ("language", f"Language: {LANGUAGES[st['language']].name}",
+             "the keyboard's words, the prompts and the agent's answers"),
             ("guesses", f"Word guesses: {'on' if st['word_guesses'] else 'off'}",
              "the Word-guess API's provider guesses the next word"),
             ("autocorrect", f"Autocorrect: {'on' if st['autocorrect'] else 'off'}",
@@ -4938,6 +5255,13 @@ class App:
             n = EFFORTS.index(a.effort) + (1 if i.hit("right") else -1)
             a.effort = EFFORTS[clamp(n, 0, len(EFFORTS) - 1)]
             self.snd.play("move")
+        if key == "language" and i.hit("a", "left", "right"):
+            langs = list(LANGUAGES)
+            step = -1 if i.hit("left") else 1
+            self.set_language(langs[(langs.index(self.settings["language"]) + step)
+                                    % len(langs)])
+            self.snd.play("ok")
+            return
         if i.hit("b", "select", "menu"):
             self.state = "menu"
             self.menu_sel = [k for k, _, _ in self.menu_items()].index("settings")

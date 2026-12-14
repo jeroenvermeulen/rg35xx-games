@@ -2196,6 +2196,191 @@ class KeyboardTests(unittest.TestCase):
             self.assertIsNone(w.correction(typed), typed)
 
 
+REAL_WORDS_NL = os.path.join(os.path.dirname(REAL_WORDS_FILE), "words-nl.txt")
+
+
+class DutchTests(unittest.TestCase):
+    """Chatting in Dutch (Settings: Language)."""
+
+    @classmethod
+    def setUpClass(cls):
+        pygame.font.init()
+
+    def setUp(self):
+        self.d = Dirs()
+
+    def tearDown(self):
+        self.d.cleanup()
+
+    def app(self):
+        return pc.App(pygame.Surface((pc.W, pc.H)), headless=True, workspace=str(self.d.ws),
+                      read_root=str(self.d.base), config_dir=str(self.d.cfg),
+                      api_url="http://127.0.0.1:9/v1/messages")
+
+    def dutch_app(self):
+        app = self.app()
+        app.set_language("nl")
+        return app
+
+    def shipped(self):
+        return pc.Suggester(words_file=REAL_WORDS_NL, loan_file=REAL_WORDS_FILE, lang="nl")
+
+    def test_the_settings_screen_switches_the_language_and_it_is_saved(self):
+        app = self.app()
+        self.assertEqual(app.settings["language"], "en")
+        self.assertNotIn("Dutch", app.agent.system)
+        app.set_draft("maak de ba")
+        app.state = "settings"
+        app.set_sel = [k for k, *_ in app.settings_items()].index("language")
+        app.input.pressed = {"a"}
+        app.handle_settings()
+        self.assertEqual(app.settings_items()[app.set_sel][1], "Language: Nederlands")
+        self.assertEqual(app.draft, "maak de ba")            # the draft stays
+        self.assertIs(app.field.words, app.words)
+        self.assertIn("Dutch", app.agent.system)
+        again = self.app()
+        self.assertEqual(again.settings["language"], "nl")
+        self.assertEqual(again.words.lang.key, "nl")
+        self.assertIn("Dutch", again.agent.system)
+        again.state = "settings"
+        again.set_sel = app.set_sel
+        again.input.pressed = {"left"}
+        again.handle_settings()
+        self.assertEqual(again.settings["language"], "en")
+        self.assertNotIn("Dutch", again.agent.system)
+        self.assertEqual(again.kb.layout, pc.LETTERS)
+
+    def test_an_unknown_saved_language_is_english(self):
+        (self.d.cfg / "settings.json").write_text('{"language": "xx"}')
+        self.assertEqual(self.app().settings["language"], "en")
+
+    def test_the_accents_page(self):
+        kb = pc.Keyboard()
+        self.assertNotIn(pc.ACCENT_KEY, [k for k, _ in kb.layout[4]])      # English
+        kb.accent_key = True
+        kb.row, kb.col = 4, 2
+        self.assertEqual(kb.key(), pc.ACCENT_KEY)
+        self.assertIsNone(kb.press())
+        self.assertEqual(kb.key(), "abc")                  # the same spot goes back
+        kb.row, kb.col = 0, 1
+        self.assertEqual(kb.press(), "\u00eb")
+        kb.shift = True
+        self.assertEqual(kb.label("\u00eb"), "\u00cb")
+        self.assertEqual(kb.press(), "\u00cb")
+        kb.row, kb.col = 4, 1                              # on to the symbols
+        kb.press()
+        self.assertIs(kb.layout, pc.SYMBOLS)
+        kb.press()
+        self.assertIs(kb.layout, pc.LETTERS_ACCENTS)
+
+    def test_every_key_of_the_accents_page_fits_and_draws(self):
+        app = self.dutch_app()
+        for accents in (False, True):
+            app.kb.accents = accents
+            for row in app.kb.rects():
+                self.assertLessEqual(row[-1].right, pc.W)
+            for state in ("compose", "settings"):
+                app.state = state
+                app.draw()
+
+    def test_dutch_prompts_and_own_history(self):
+        app = self.app()
+        app.words.learn("Make it faster")
+        app.games = ["neonbricks"]
+        app.set_language("nl")
+        prompts = app.quick_prompts()
+        self.assertIn("Maak neonbricks een beetje moeilijker.", prompts)
+        self.assertNotIn("Make it faster", prompts)
+        app.words.learn("Maak de bal sneller")
+        self.assertTrue((self.d.cfg / "words-nl.json").exists())
+        app.set_language("en")
+        self.assertEqual(app.quick_prompts()[0], "Make it faster")
+
+    def test_the_packs_have_the_same_prompts(self):
+        self.assertEqual([("{game}" in q) for q in pc.QUICK],
+                         [("{game}" in q) for q in pc.QUICK_NL])
+
+    def test_the_guesser_hears_the_language_and_keeps_accents(self):
+        app = self.app()
+        app.settings["claude_key"] = "k"
+        app.set_language("nl")
+        self.assertIn("Dutch", app.guesser.body("Maak ", "", "")["system"])
+        app.settings["guess_provider"] = "custom1"
+        app.settings["custom1_url"] = "http://127.0.0.1:9"
+        app.configure_guesser()
+        self.assertIn("Dutch", app.guesser.openai_body("Maak ", "")["messages"][0]["content"])
+        self.assertEqual(pc.Guesser.words_from("idee\u00ebn \ub825 \u00e9\u00e9n"),
+                         ["idee\u00ebn \u00e9\u00e9n"])
+
+    def test_builtin_words_work_without_the_list_files(self):
+        w = pc.Suggester(lang="nl")
+        self.assertIn("snelheid", w.suggest("snel"))
+        self.assertIn("Ik", w.predict([]))
+        self.assertIn("een", w.predict(["voeg"]))
+        self.assertIsNone(w.correction("i"))
+        self.assertEqual(w.correction("fotos"), "foto's")
+
+    def test_accents_may_be_left_out(self):
+        w = pc.Suggester(lang="nl")
+        self.assertIn("idee\u00ebn", w.suggest("ideee"))
+        self.assertIn("\u00e9\u00e9n", w.suggest("een"))
+        self.assertIsNone(w.correction("een"))
+        self.assertIsNone(w.correction("ideee"))             # maybe not finished
+        self.assertEqual(w.correction("ideeen"), "idee\u00ebn")
+        self.assertEqual(w.correction("Ideeen"), "Idee\u00ebn")
+        self.assertIsNone(w.correction("h\u00e9\u00e9l"))           # stress
+        w.learn("de caf\u00e9bal")                           # learned words too
+        self.assertIn("caf\u00e9bal", w.suggest("cafeb"))
+
+    def test_ij_is_one_letter(self):
+        self.assertEqual(pc.capital("ijs"), "IJs")
+        self.assertEqual(pc.capital("ik"), "Ik")
+        self.assertEqual(pc.match_case("I", "ijs"), "IJs")
+        self.assertEqual(pc.match_case("IJ", "ijs"), "IJs")
+        if os.path.exists(REAL_WORDS_NL):
+            self.assertEqual(self.shipped().correction("Ijs"), "IJs")
+
+    @unittest.skipUnless(os.path.exists(REAL_WORDS_NL), "no words-nl.txt; see make_wordlist")
+    def test_the_shipped_dutch_list_fixes_typos(self):
+        w = self.shipped()
+        for typed, fix in (("eigelijk", "eigenlijk"), ("moelijk", "moeilijk"),
+                           ("geinstalleerd", "ge\u00efnstalleerd"), ("belgie", "Belgi\u00eb"),
+                           ("cafe", "caf\u00e9"), ("snelhied", "snelheid"),
+                           ("nieet", "niet"), ("scehrm", "scherm")):
+            self.assertEqual(w.correction(typed), fix, typed)
+
+    @unittest.skipUnless(os.path.exists(REAL_WORDS_NL), "no words-nl.txt; see make_wordlist")
+    def test_ordinary_dutch_messages_are_not_changed(self):
+        w = self.shipped()
+        for text in (
+                "Kun je de bal wat sneller maken en de vijanden iets trager?",
+                "Waarom crasht het spel als ik op start druk?",
+                "Voeg een extra level toe met blauwe blokjes en een eindbaas.",
+                "Ik wil dat de speler dubbel kan springen, maar niet te hoog.",
+                "Zet de highscore bovenaan het scherm en maak de letters groter.",
+                "Het geluid doet het niet meer sinds je laatste aanpassing.",
+                "Maak de balsnelheid lager en toon de spelersnaam.",
+                "Wat vind je zelf het leukste idee? Doe dat dan maar.",
+                "Gebruik een powerup, een sprite en een game over scherm.",
+                "ok\u00e9 top, dankjewel! Nu nog zo'n muntje erbij, ff snel",
+                "Als je hem raakt word je kleiner, of hij wordt groter.",
+                *[q.format(game="neonbricks") for q in pc.QUICK_NL]):
+            d = pc.Draft(w)
+            w.set_chat(["neonbricks"])
+            d.type(text + " ")
+            self.assertEqual(d.text, text + " ")
+
+    @unittest.skipUnless(os.path.exists(REAL_WORDS_NL), "no words-nl.txt; see make_wordlist")
+    def test_dutch_words_rank_above_english_ones(self):
+        w = self.shipped()
+        for typed in ("ma", "wa", "th", "sc", "ver", "be"):
+            got = w.suggest(typed)
+            self.assertTrue(got, typed)
+            self.assertNotIn("the", got)
+            self.assertNotIn("what", got)
+        self.assertIsNone(w.correction("enemy"))
+
+
 class FallbackTests(unittest.TestCase):
     """The fallback version of Pocket Coder's own code, and the error screen."""
 
