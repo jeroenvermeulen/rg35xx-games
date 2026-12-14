@@ -195,7 +195,7 @@ FIND_ACTIONS = {"-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fp
 # ---------------------------------------------------------------- colours ----
 C_BG1 = (9, 10, 22)
 C_BG2 = (21, 13, 36)
-C_BAR = (7, 8, 18)
+C_BAR = (0, 0, 0)
 C_PANEL = (21, 23, 44)
 C_PANEL2 = (33, 36, 66)
 C_KEYBG = (14, 15, 30)         # keys and suggestion boxes
@@ -4573,11 +4573,11 @@ class App:
             crumb += f"  ·  {len(self.draft)}/{MAX_DRAFT}"
         self.chrome(crumb, black=True)
         s = self.screen
-        lines = 6
+        lines = 5                          # 17 px text, 22 px a line
         box = pygame.Rect(KB_X, TOP_H + 8, KB_W, 132)
         pygame.draw.rect(s, C_PANEL, box, border_radius=10)
         pygame.draw.rect(s, C_LINE, box, 1, border_radius=10)
-        f = self.font(15)
+        f = self.font(17)
         if self.draft:
             spans = wrap_spans(f, self.draft, box.w - 28)
             at = next(n for n, (_, end) in enumerate(spans) if self.cursor <= end)
@@ -4585,13 +4585,13 @@ class App:
             top = clamp(self.draft_top, at - (lines - 1), at)
             self.draft_top = top = clamp(top, 0, max(0, len(spans) - lines))
             for n, (a, b) in enumerate(spans[top:top + lines]):
-                self.text(self.draft[a:b], 15, C_TEXT, (box.x + 14, box.y + 8 + n * 20))
+                self.text(self.draft[a:b], 17, C_TEXT, (box.x + 14, box.y + 8 + n * 22))
             if int((time.time() - self.blink_at) * 2) % 2 == 0:
                 a = spans[at][0]
                 cx = box.x + 14 + f.size(self.draft[a:self.cursor])[0] + 1
-                pygame.draw.rect(s, C_ACCENT, (cx, box.y + 10 + (at - top) * 20, 2, 17))
+                pygame.draw.rect(s, C_ACCENT, (cx, box.y + 10 + (at - top) * 22, 2, 19))
         else:
-            self.text("Ask something...", 15, C_DIM2, (box.x + 14, box.y + 10))
+            self.text("Ask something...", 17, C_DIM2, (box.x + 14, box.y + 10))
             self.text("L1 / R1  earlier messages and ready-made prompts", 12, C_DIM2,
                       (box.x + 14, box.bottom - 10), "bottomleft")
         # the bars: best word in the middle; Y takes it, the thin line above
@@ -4848,6 +4848,10 @@ class App:
         st = self.settings
         a = self.agent
         return [
+            ("capi", "Coding API",
+             f"coding runs on {PROVIDER_NAMES[st['code_provider']]}"),
+            ("gapi", "Word-guess API",
+             f"guesses come from {PROVIDER_NAMES[st['guess_provider']]}"),
             ("effort", f"Effort: {a.effort if a else DEFAULT_EFFORT}",
              "left / right: how hard Claude thinks"),
             ("edits", f"Allow all edits: {'on' if a and a.auto_edits else 'off'}",
@@ -4858,10 +4862,6 @@ class App:
              "the Word-guess API's provider guesses the next word"),
             ("autocorrect", f"Autocorrect: {'on' if st['autocorrect'] else 'off'}",
              "a space fixes the gold word; B right after undoes it"),
-            ("gapi", "Word-guess API",
-             f"guesses come from {PROVIDER_NAMES[st['guess_provider']]}"),
-            ("capi", "Coding API",
-             f"coding runs on {PROVIDER_NAMES[st['code_provider']]}"),
         ]
 
     def open_settings(self):
@@ -4934,9 +4934,9 @@ class App:
     def draw_menu(self):
         getattr(self, "draw_" + self.menu_return)()
         s = self.screen
-        shade = pygame.Surface((W, H), pygame.SRCALPHA)
+        shade = pygame.Surface((W, H - TOP_H), pygame.SRCALPHA)   # top bar stays undimmed
         shade.fill((3, 4, 10, 170))
-        s.blit(shade, (0, 0))
+        s.blit(shade, (0, TOP_H))
         items = self.menu_items()
         room = H - FOOT_H - TOP_H - 16     # space between top bar and footer
         pitch = max(36, min(48, (room - 40) // len(items)))
