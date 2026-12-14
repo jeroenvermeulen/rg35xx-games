@@ -9,6 +9,8 @@ Command line:
                         game overs are printed
   --seed N              fixed random seed, for repeatable runs
   --mode 1p|cpu|2p      skip the title screen and start this mode
+  --speed N             run the simulation N times per frame (e.g. --speed 10
+                        with --demo for a 10x fast demo)
 """
 import array
 import math
@@ -1040,12 +1042,13 @@ class Game:
         pygame.display.flip()
 
 
-    def run(self):
+    def run(self, speed=1):
         while self.running:
             dt = min(0.05, self.clock.tick(60) / 1000.0)
             for e in pygame.event.get():
                 self.handle(e)
-            self.update(dt)
+            for _ in range(speed):
+                self.update(dt)
             self.draw()
         pygame.quit()
 
@@ -1068,6 +1071,10 @@ def main(argv):
     if seed is not None:
         random.seed(int(seed))
     start_mode = opt("--mode")
+    try:
+        speed = max(1, int(opt("--speed", "1")))
+    except ValueError:
+        speed = 1
 
     pygame.mixer.pre_init(RATE, -16, 2, 512)
     pygame.init()
@@ -1085,7 +1092,7 @@ def main(argv):
     if start_mode in ("1p", "cpu", "2p"):
         game.mode = start_mode
         game.start_game()
-    game.run()
+    game.run(speed)
 
 
 if __name__ == "__main__":
