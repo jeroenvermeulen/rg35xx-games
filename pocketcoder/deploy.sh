@@ -36,7 +36,9 @@ if [[ -n "${SSHPASS:-}" ]] && command -v sshpass >/dev/null; then
 fi
 
 FILES=("$SRC/pocketcoder.pygame" "$SRC/headless.py")
-[[ -f "$SRC/words.txt" ]] && FILES+=("$SRC/words.txt")   # the word list for suggestions (optional)
+for f in words.txt words-nl.txt; do                      # the word lists for suggestions (optional)
+  [[ -f "$SRC/$f" ]] && FILES+=("$SRC/$f")
+done
 
 # what runs on the device once the files are there
 REMOTE=$(cat <<'REMOTE'

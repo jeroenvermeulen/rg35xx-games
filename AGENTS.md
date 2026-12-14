@@ -20,6 +20,7 @@ device copy. Deploying without checking first throws away the on-device edits.
    | `romshelf/romshelf.pygame` | `/userdata/roms/pygame/romshelf/romshelf.pygame` |
    | `pocketcoder/pocketcoder.pygame` | `/userdata/roms/pygame/pocketcoder/pocketcoder.pygame` |
    | `pocketcoder/words.txt` | `/userdata/roms/pygame/pocketcoder/words.txt` |
+   | `pocketcoder/words-nl.txt` | `/userdata/roms/pygame/pocketcoder/words-nl.txt` |
    | `pockettracker/pockettracker.pygame` | `/userdata/roms/pygame/pockettracker/pockettracker.pygame` |
    | `retrotrivia/*` | `/userdata/roms/pygame/retrotrivia/*` (no deploy script yet) |
    | `amber/amber.pygame` | `/userdata/roms/pygame/amber/amber.pygame` (no deploy script yet) |

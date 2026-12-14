@@ -96,7 +96,7 @@ APPS = {
                 "results", "--offline", "--roms", "{tmp}"]],
         entry=lambda: deploy_entry("romshelf/deploy.sh")),
     "pocketcoder": dict(
-        files=["pocketcoder.pygame", "headless.py", "words.txt"],
+        files=["pocketcoder.pygame", "headless.py", "words.txt", "words-nl.txt"],
         cover=[["pocketcoder.pygame", "--screenshot", "cover.png", "--demo", "--screen",
                 "chat", "--config", "{tmp}"]],
         entry=lambda: deploy_entry("pocketcoder/deploy.sh")),
