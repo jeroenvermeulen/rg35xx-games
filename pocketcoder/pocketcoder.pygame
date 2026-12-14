@@ -143,6 +143,7 @@ PROVIDER_NAMES = {"claude": "Claude", "openai": "OpenAI", "custom1": "Custom 1",
                   "custom5": "Custom 5"}
 CUSTOM_PROVIDERS = tuple(p for p in PROVIDERS if p.startswith("custom"))
 OPENAI_URL = "https://api.openai.com/v1"
+TOP_MODELS = 10          # OpenRouter's most used models, on top of its long list
 
 CMD_TIMEOUT = 60
 OUTPUT_LIMIT = 12000           # characters of tool output sent back to Claude
@@ -3532,14 +3533,26 @@ def model_ids(data):
     return [i for i in ids if i]
 
 
+def is_openrouter(url):
+    return "openrouter.ai" in url.lower()
+
+
+def top_then_alphabetical(ids, top=TOP_MODELS):
+    """The first `top` ids as they are, the rest by name. A "~" in front (how
+    OpenRouter marks an alias such as ~google/...-latest) doesn't count."""
+    return ids[:top] + sorted(ids[top:], key=lambda i: i.lstrip("~").lower())
+
+
 def fetch_models(url, key="", timeout=6):
-    """Model ids an OpenAI-compatible server offers (GET /models). Raises ApiError."""
+    """Model ids an OpenAI-compatible server offers (GET /models). Raises ApiError.
+    OpenRouter has hundreds: its most used ones come first, the rest by name."""
     headers = {"user-agent": UA}
     if key:
         headers["authorization"] = "Bearer " + key
     ctx = ssl_context() if url.startswith("https") else None
     try:
-        req = urllib.request.Request(url.rstrip("/") + "/models", headers=headers)
+        query = "?sort=top-weekly" if is_openrouter(url) else ""
+        req = urllib.request.Request(url.rstrip("/") + "/models" + query, headers=headers)
         with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
             data = json.loads(resp.read().decode("utf-8", "replace"))
     except urllib.error.HTTPError as e:
@@ -3548,7 +3561,8 @@ def fetch_models(url, key="", timeout=6):
         raise ApiError(f"Can't reach {url}. Is the server running?", retry=True) from None
     except (OSError, ValueError) as e:
         raise ApiError(f"The model list failed ({type(e).__name__}).", retry=True) from None
-    return model_ids(data)
+    ids = model_ids(data)
+    return top_then_alphabetical(ids) if is_openrouter(url) else ids
 
 
 def fetch_claude_models(api_url, key, timeout=6):
@@ -5655,7 +5669,10 @@ class App:
             self.text("A: type the model name by hand", 13, C_DIM2,
                       (rect.x + 16, rect.y + 42))
         else:
-            self.text(ellipsize(self.font(12), self.provider_hint(prov), rect.w - 32),
+            hint = self.provider_hint(prov)
+            if is_openrouter(hint):
+                hint = f"OpenRouter: the {TOP_MODELS} most used, then the rest by name"
+            self.text(ellipsize(self.font(12), hint, rect.w - 32),
                       12, C_DIM, (rect.x + 16, rect.y + 10))
             start = clamp(self.gmodel_sel - 3, 0, max(0, len(models) - 8))
             mono = self.font(14, mono=True)

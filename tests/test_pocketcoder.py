@@ -1249,6 +1249,22 @@ class GuesserTests(unittest.TestCase):
                          ["qwen2.5-coder-7b", "llama-3.1-8b"])
         self.assertEqual(self.fake.requests, [])       # a GET, not a POST
 
+        self.assertEqual(self.fake.gets[0]["path"], "/v1/messages/models")
+
+    def test_openrouters_models_are_asked_for_by_use(self):
+        self.fake = FakeApi([])
+        with mock.patch.object(pc, "is_openrouter", return_value=True):
+            pc.fetch_models(self.fake.url, "sk-own")
+        self.assertEqual(self.fake.gets[0]["path"], "/v1/messages/models?sort=top-weekly")
+
+    def test_openrouters_list_is_the_most_used_models_then_the_rest_by_name(self):
+        self.assertTrue(pc.is_openrouter("https://openrouter.ai/api/v1"))
+        self.assertFalse(pc.is_openrouter("http://127.0.0.1:8000/v1"))
+        self.assertEqual(
+            pc.top_then_alphabetical(["z/top", "b/top", "x/one", "~g/latest", "A/two", "h/m"],
+                                     top=2),
+            ["z/top", "b/top", "A/two", "~g/latest", "h/m", "x/one"])
+
     def test_fetch_claude_models_reads_the_models_beside_the_messages_endpoint(self):
         self.fake = FakeApi([])
         self.assertEqual(pc.fetch_claude_models(self.fake.url, "sk-claude"),
