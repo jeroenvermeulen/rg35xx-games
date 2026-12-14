@@ -424,6 +424,19 @@ D-pad left/right flips pages, up/down shows subpages, L1/R1 picks a link or colo
 
 Pocket Coder made it under **Tools**, as `tools/teletekst` with the launcher `tools/teletekst.sh`. The deploy script moves it to Pygame the way it moved ROM Shelf and Pocket Coder back: the Tools entry and launcher go, and the old folder is deleted (or kept in `/userdata/system/backups` if it differs).
 
+## Menu images for the Pygame games
+
+[tools/update_cover.sh](tools/update_cover.sh) makes a new menu image for a game that's already on the handheld, for example one made or changed with Pocket Coder. It works over SSH:
+
+```sh
+KNULLI_HOST=root@game-joppe.local SSHPASS="$(cat ~/.config/knulli/sshpass-225)" \
+    ./tools/update_cover.sh maplehop       # the title screen, 1 second in
+./tools/update_cover.sh snake 4.5          # 4.5 seconds in
+./tools/update_cover.sh snake 20 "--demo --mode 1p"   # with arguments for the game
+```
+
+It runs a temporary copy of the game on the device with [pocketcoder/headless.py](pocketcoder/headless.py), so nothing shows on the screen and the saves stay as they are. It then replaces `cover.png`, adds the image to the menu entry if it had none, and reloads the menu.
+
 ## Menu images for your ROMs
 
 [tools/fetch_images.py](tools/fetch_images.py) adds box art to games that show up in the menu without a picture. It runs on your computer. The device only needs to be connected; it doesn't need Wi-Fi.
