@@ -307,6 +307,22 @@ def human_cost(dollars):
     return f"${dollars:.2f}" if dollars >= 0.01 or dollars == 0 else "<$0.01"
 
 
+def human_tokens(n):
+    """A token count the way people say it: 1500 -> 1.5K, 2400000 -> 2.4M."""
+    for suffix, size in (("B", 1e9), ("M", 1e6), ("K", 1e3)):
+        if n >= size:
+            return f"{n / size:.1f}{suffix}"
+    return str(int(n))
+
+
+def shown_cost(cost, tokens):
+    """What the top bar shows for a chat: dollars when there are any. A server
+    that reports no price still used tokens, and those are worth seeing."""
+    if cost:
+        return human_cost(cost)
+    return human_tokens(tokens) if tokens else "$0.00"
+
+
 def inside(path, root):
     return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
 
@@ -369,6 +385,11 @@ def is_safe_command(cmd, workspace, config_dir):
 def message_cost(usage, price=PRICE):
     """Dollars for one response's usage block."""
     u = usage or {}
+    if u.get("cost") is not None:      # the server told what the request cost
+        try:
+            return float(u["cost"])
+        except (TypeError, ValueError):
+            pass
     p_in, p_out, p_cw, p_cr = price
     return ((u.get("input_tokens") or 0) * p_in + (u.get("output_tokens") or 0) * p_out
             + (u.get("cache_creation_input_tokens") or 0) * p_cw
@@ -809,6 +830,8 @@ def openai_events(lines, model):
         if chunk.get("usage"):
             usage = {"input_tokens": chunk["usage"].get("prompt_tokens") or 0,
                      "output_tokens": chunk["usage"].get("completion_tokens") or 0}
+            if chunk["usage"].get("cost") is not None:
+                usage["cost"] = chunk["usage"]["cost"]
         choices = chunk.get("choices") or []
         if not choices:
             return
@@ -1492,6 +1515,7 @@ class Agent:
         self.model = model
         self.messages = []
         self.cost = 0.0
+        self.tokens = 0
         self.price = PRICE               # the app zeroes this on your own server
         self.last_input = 0
         self.running = False
@@ -1517,7 +1541,8 @@ class Agent:
     def save(self):
         items, _ = self.transcript.snapshot()
         data = {"version": 1, "model": MODEL, "messages": self.messages, "items": items,
-                "cost": self.cost, "effort": self.effort, "last_input": self.last_input}
+                "cost": self.cost, "tokens": self.tokens, "effort": self.effort,
+                "last_input": self.last_input}
         try:
             os.makedirs(self.config_dir, exist_ok=True)
             tmp = self.chat_path + ".tmp"
@@ -1537,6 +1562,7 @@ class Agent:
             return False
         self.messages = data["messages"]
         self.cost = float(data.get("cost") or 0)
+        self.tokens = int(data.get("tokens") or 0)
         self.last_input = int(data.get("last_input") or 0)
         if data.get("effort") in EFFORTS:
             self.effort = data["effort"]
@@ -1556,6 +1582,7 @@ class Agent:
         self.prune_past()
         self.messages = []
         self.cost = 0.0
+        self.tokens = 0
         self.last_input = 0
         self.tools.backed_up.clear()
         self.transcript.clear()
@@ -1636,6 +1663,7 @@ class Agent:
         self.prune_past()
         self.messages = []
         self.cost = 0.0
+        self.tokens = 0
         self.last_input = 0
         self.tools.backed_up.clear()
         self.transcript.clear()
@@ -1822,6 +1850,7 @@ class Agent:
                 self.cost += message_cost(usage, self.price)
                 self.last_input = sum(usage.get(k) or 0 for k in (
                     "input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
+                self.tokens += self.last_input + (usage.get("output_tokens") or 0)
                 stop = msg.get("stop_reason")
                 content = history_content(msg.get("content") or [])
                 if stop == "refusal":
@@ -3466,6 +3495,7 @@ class Guesser:
         headers = {"content-type": "application/json", "user-agent": UA}
         if self.key:
             headers["authorization"] = "Bearer " + self.key
+        text = ""
         for attempt in range(5):
             req = urllib.request.Request(guess_endpoint(self.url),
                                          data=json.dumps(body).encode("utf-8"),
@@ -3474,6 +3504,12 @@ class Guesser:
                 with urllib.request.urlopen(req, timeout=self.timeout,
                                             context=self.ctx) as resp:
                     data = json.loads(resp.read().decode("utf-8", "replace"))
+                choices = data.get("choices") or []
+                choice = choices[0] if choices else {}
+                text = (choice.get("message") or {}).get("content") or ""
+                if (not text.strip() and choice.get("finish_reason") == "length"
+                        and self.room_to_answer(body)):
+                    continue            # it reasoned the budget away: ask with room
                 break
             except urllib.error.HTTPError as e:
                 err = Api.http_error(e, body)
@@ -3485,9 +3521,20 @@ class Guesser:
                                retry=True) from None
             except (OSError, ValueError) as e:
                 raise ApiError(f"Guess failed ({type(e).__name__}).", retry=True) from None
-        choices = data.get("choices") or []
-        text = (choices[0].get("message") or {}).get("content") if choices else ""
-        return self.words_from(text or "")
+        self.on_cost(message_cost(data.get("usage"), (0.0, 0.0, 0.0, 0.0)))
+        return self.words_from(text)
+
+    def room_to_answer(self, body):
+        """A server that accepts but ignores the request not to think (Hetzner's
+        GLM does) spends the whole budget on reasoning and answers with nothing:
+        finish_reason "length" and no content. Give it room for the answer,
+        once; the fix is remembered for the requests after it."""
+        for field in ("max_tokens", "max_completion_tokens"):
+            if field in body and body[field] < 1024:
+                self.openai_fixes[field] = 1024
+                body[field] = 1024
+                return True
+        return False
 
     @staticmethod
     def words_from(text):
@@ -3736,7 +3783,9 @@ class App:
         return bool(self.provider_key(prov))
 
     def set_price(self):
-        """Claude is billed per token; OpenAI and your own server are not tracked."""
+        """Claude is billed per token. Other providers: a server that reports
+        what requests cost (OpenRouter does) is tracked by that number; the
+        rest are not tracked."""
         self.agent.price = PRICE if self.settings["code_provider"] == "claude" \
             else (0.0, 0.0, 0.0, 0.0)
 
@@ -3782,7 +3831,7 @@ class App:
                                    model=self.provider_model("guess", prov) or None)
         else:
             self.guesser = Guesser(self.provider_key(prov), self.provider_url(prov),
-                                   on_stop=stopped,
+                                   on_cost=self.add_guess_cost, on_stop=stopped,
                                    custom_model=self.provider_model("guess", prov))
 
     def add_guess_cost(self, dollars):
@@ -3962,7 +4011,8 @@ class App:
         x = self.text("POCKET CODER", 15, C_TEXT, (40, TOP_H // 2), "midleft", bold=True).right
         edge = W - 12
         if self.agent:
-            pill = f"{self.agent.effort}  ·  {human_cost(self.agent.cost)}"
+            shown = shown_cost(self.agent.cost, self.agent.tokens)
+            pill = f"{self.agent.effort}  ·  {shown}"
             w = self.font(12, True).size(pill)[0] + 22
             rect = pygame.Rect(edge - w, TOP_H // 2 - 11, w, 22)
             pygame.draw.rect(s, C_PANEL, rect, border_radius=11)
@@ -5325,7 +5375,8 @@ class App:
             "A server of your own needs no key.",
             "",
             "With Claude, usage is billed to that key: the top bar shows",
-            "what this chat has cost so far. A server of your own doesn't.",
+            "what this chat has cost so far. A server that reports what",
+            "requests cost is tracked too; the others show $0.00.",
         ]
         for n, line in enumerate(more):
             self.text(line, 14, C_DIM, (x, 266 + n * 21))

@@ -271,6 +271,21 @@ class TextFitTests(unittest.TestCase):
         self.assertLess(time.monotonic() - start, 2)
 
 
+class CostFormatTests(unittest.TestCase):
+    def test_token_counts_get_a_letter_when_they_get_big(self):
+        self.assertEqual(pc.human_tokens(999), "999")
+        self.assertEqual(pc.human_tokens(1500), "1.5K")
+        self.assertEqual(pc.human_tokens(12345), "12.3K")
+        self.assertEqual(pc.human_tokens(1000000), "1.0M")
+        self.assertEqual(pc.human_tokens(2500000000), "2.5B")
+
+    def test_the_top_bar_shows_dollars_when_there_are_any_and_tokens_otherwise(self):
+        self.assertEqual(pc.shown_cost(0.5, 1500), "$0.50")
+        self.assertEqual(pc.shown_cost(0.001, 1500), "<$0.01")
+        self.assertEqual(pc.shown_cost(0.0, 1500), "1.5K")
+        self.assertEqual(pc.shown_cost(0.0, 0), "$0.00")
+
+
 class StreamTests(unittest.TestCase):
     def build(self, blocks, stop="end_turn"):
         b = pc.MessageBuilder()
@@ -406,6 +421,21 @@ class OpenAiApiTests(unittest.TestCase):
         self.assertEqual(h["authorization"], "Bearer sk-own")
         self.assertNotIn("x-api-key", h)
         self.assertTrue(req["body"]["stream"])
+
+    def test_a_server_that_reports_what_a_request_cost_is_tracked(self):
+        chunks = [
+            openai_chunk(delta={"content": "hi"}),
+            openai_chunk(finish="stop"),
+            openai_chunk(usage={"prompt_tokens": 100, "completion_tokens": 5,
+                                "cost": "0.00019392"}),
+        ]
+        self.fake = FakeApi([("openai", chunks)])
+        api = pc.OpenAiApi("sk-own", self.fake.url, "m")
+        msg = api.stream({"model": pc.MODEL, "messages": []}, pc.MessageBuilder())
+        self.assertEqual(msg["usage"]["cost"], "0.00019392")
+        # the server's own number wins over any per-token price
+        self.assertEqual(pc.message_cost(msg["usage"], (0.0, 0.0, 0.0, 0.0)), 0.00019392)
+        self.assertEqual(pc.message_cost(msg["usage"], pc.PRICE), 0.00019392)
 
     def test_reasoning_content_becomes_a_thinking_block(self):
         chunks = [
@@ -749,6 +779,8 @@ class AgentTests(unittest.TestCase):
         self.assertEqual([i["kind"] for i in items],
                          ["user", "tool", "assistant"])
         self.assertEqual(agent.cost, 0.0)
+        # the server reports no price: the tokens it did use are what's left
+        self.assertEqual(agent.tokens, 12)
 
     def openai_agent(self, script, effort="medium"):
         self.fake = FakeApi(script)
@@ -950,6 +982,7 @@ class AgentTests(unittest.TestCase):
                          str(self.d.base), str(self.d.cfg))
         self.assertTrue(again.load())
         self.assertEqual(again.messages, agent.messages)
+        self.assertEqual(again.tokens, 1050)        # 1000 in + 50 out, saved and loaded
         self.assertFalse(again.auto_edits)
         self.assertTrue(again.new_chat())
         self.assertFalse((self.d.cfg / "chat.json").exists())
@@ -1132,6 +1165,52 @@ class GuesserTests(unittest.TestCase):
         self.assertEqual(b["max_completion_tokens"], 64)
         for field in ("max_tokens", "temperature", "chat_template_kwargs"):
             self.assertNotIn(field, b)
+
+    def test_a_server_that_ignores_the_no_thinking_request_gets_room_to_answer(self):
+        # Hetzner's GLM accepts chat_template_kwargs but ignores it: it reasons
+        # the whole 64-token budget away and answers with nothing
+        reasoned = ("json", {"choices": [{"message": {"content": None,
+                                                      "reasoning": "hmm"},
+                                          "finish_reason": "length"}]})
+        ok = ("json", {"choices": [{"message": {"content": "paddle, ball"},
+                                    "finish_reason": "stop"}]})
+        self.fake = FakeApi([reasoned, ok, ok])
+        g = pc.Guesser("", self.fake.url, custom_model="m")
+        self.assertEqual(g.ask("Make the ", "", ""), ["paddle ball"])
+        self.assertEqual(self.fake.requests[0]["body"]["max_tokens"], 64)
+        self.assertEqual(self.fake.requests[1]["body"]["max_tokens"], 1024)
+        g.ask("Make a ", "", "")              # remembered: the next guess starts with room
+        self.assertEqual(self.fake.requests[2]["body"]["max_tokens"], 1024)
+
+    def test_a_model_that_answers_nothing_at_all_stops_without_retrying(self):
+        # finish_reason "length" with no content at 1024 tokens: no more room to give
+        empty = ("json", {"choices": [{"message": {"content": None},
+                                       "finish_reason": "length"}]})
+        self.fake = FakeApi([empty, empty])
+        g = pc.Guesser("", self.fake.url, custom_model="m")
+        g.openai_fixes["max_tokens"] = 1024
+        self.assertEqual(g.ask("x ", "", ""), [])
+        self.assertEqual(len(self.fake.requests), 1)
+
+    def test_a_custom_server_that_reports_what_a_guess_cost_is_tracked(self):
+        # OpenRouter puts the price of the request in usage.cost
+        self.fake = FakeApi([("json", {"choices": [{"message": {"content": "ball"}}],
+                                       "usage": {"prompt_tokens": 10,
+                                                 "completion_tokens": 2,
+                                                 "cost": "0.00019"}})])
+        costs = []
+        g = pc.Guesser("sk-own", self.fake.url, custom_model="m", on_cost=costs.append)
+        g.ask("Make the ", "", "")
+        self.assertEqual(costs, [0.00019])
+
+    def test_a_server_that_reports_no_price_tracks_nothing(self):
+        self.fake = FakeApi([("json", {"choices": [{"message": {"content": "ball"}}],
+                                       "usage": {"prompt_tokens": 10,
+                                                 "completion_tokens": 2}})])
+        costs = []
+        g = pc.Guesser("sk-own", self.fake.url, custom_model="m", on_cost=costs.append)
+        g.ask("Make the ", "", "")
+        self.assertEqual(costs, [0.0])
 
     def test_no_quota_stops_the_guesses_instead_of_waiting(self):
         g = self.openai_guesser([("status", (429, {
