@@ -5085,10 +5085,13 @@ class App:
         return w
 
     def ink_center(self, key, size, color, box):
-        """Blit bold `key` so its visible letters (not the font box) are centred in `box`."""
+        """Blit bold `key` so its visible letters (not the font box) are centred in `box`.
+
+        The faint pixels that smooth a letter's edge don't count as visible, and an
+        odd pixel goes to the left: else A, B and X sit a pixel left of the middle."""
         surf = self.text_surf(str(key), size, color, True)
-        ink = surf.get_bounding_rect()
-        self.screen.blit(surf, (box.x + (box.w - ink.w) // 2 - ink.x,
+        ink = surf.get_bounding_rect(100)
+        self.screen.blit(surf, (box.x + (box.w - ink.w + 1) // 2 - ink.x,
                                 box.y + (box.h - ink.h) // 2 - ink.y))
 
     def hints(self, hints, x, cy, right=W - 12, size=12):
