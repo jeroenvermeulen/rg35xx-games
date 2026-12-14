@@ -38,7 +38,7 @@ python3 teletekst.pygame --screenshot cover.png >/dev/null || echo "   (cover im
 ENTRY='<game>
   <path>./teletekst/teletekst.pygame</path>
   <name>Teletekst</name>
-  <desc>Read NOS Teletekst live over Wi-Fi, with the original colours and block graphics. D-pad left/right flips pages, up/down shows subpages, L1/R1 picks a link or colour key and A opens it, B goes back, X types a page number, Y reloads, Start goes to page 100, Menu shows help. Select+Start quits.</desc>
+  <desc>Read NOS Teletekst live over Wi-Fi, with the original colours and block graphics. D-pad left/right flips pages, up/down shows subpages, L1/R1 picks a link or colour key and A opens it, B goes back, X types a page number, Y reloads, Start goes to page 100, Menu shows help. Select/Menu+Start quits.</desc>
   <developer>Claude &amp; you</developer>
   <genre>Utility</genre>
   <players>1</players>

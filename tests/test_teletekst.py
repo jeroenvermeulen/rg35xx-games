@@ -92,5 +92,39 @@ class HelpTest(unittest.TestCase):
         self.assertIn("--offline", out)
 
 
+class QuitComboTest(unittest.TestCase):
+    """Menu+Start (or Select+Start, in either order) force-quits the app."""
+
+    def setUp(self):
+        pygame.font.init()
+        self.app = tt.App(pygame.Surface((tt.W, tt.H)), headless=True)
+
+    def press(self, button):
+        self.app.handle(pygame.event.Event(pygame.JOYBUTTONDOWN, button=button))
+
+    def test_menu_then_start_quits(self):
+        with mock.patch.object(tt, "fetch"):
+            self.press(11)                    # MENU held
+            self.press(10)                    # START
+        self.assertFalse(self.app.running)
+
+    def test_start_then_menu_quits(self):
+        with mock.patch.object(tt, "fetch"):
+            self.press(10)                    # START held
+            self.press(11)                    # MENU
+        self.assertFalse(self.app.running)
+
+    def test_select_then_start_still_quits(self):
+        with mock.patch.object(tt, "fetch"):
+            self.press(9)                     # SELECT held
+            self.press(10)                    # START
+        self.assertFalse(self.app.running)
+
+    def test_menu_alone_does_not_quit(self):
+        self.press(11)
+        self.assertTrue(self.app.running)
+        self.assertTrue(self.app.help)        # it toggles the help, as before
+
+
 if __name__ == "__main__":
     unittest.main()
