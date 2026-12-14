@@ -105,8 +105,8 @@ class Neon:
 
 P2_HEAD = (255, 150, 230)
 P2_TAIL = (140, 60, 220)
-# face buttons steer player 2; Y/A swapped to match how they behave on the device
-FACE_DIRS = {"X": "UP", "B": "DOWN", "Y": "RIGHT", "A": "LEFT"}
+# face buttons steer player 2, by where they sit: X top, B bottom, Y left, A right
+FACE_DIRS = {"X": "UP", "B": "DOWN", "Y": "LEFT", "A": "RIGHT"}
 MODES = [("1 PLAYER", "1p"), ("PLAYER VS CPU", "cpu"), ("2 PLAYERS", "2p"),
          ("QUIT", "quit")]
 PAUSE_MENU = ["RESUME", "RESTART", "MAIN MENU", "QUIT"]
