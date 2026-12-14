@@ -1477,6 +1477,21 @@ class AppTests(unittest.TestCase):
         app.handle_menu()
         self.assertEqual(app.state, "chat")
 
+    def test_the_menu_from_the_keyboard_offers_back_to_the_chat(self):
+        app = self.app()
+        app.state = "compose"
+        app.set_draft("make the ")
+        app.input.pressed = {"menu"}
+        app.handle_compose()
+        labels = [label for _, label, _ in app.menu_items()]
+        self.assertEqual(labels[0], "Back to the keyboard")
+        self.assertEqual(labels[1], "Back to the chat")
+        app.menu_sel = 1
+        app.input.pressed = {"a"}
+        app.handle_menu()
+        self.assertEqual(app.state, "chat")
+        self.assertEqual(app.draft, "make the ")   # the draft waits for the keyboard
+
     def test_the_guesses_switch_is_saved(self):
         app = self.app()
         app.state = "settings"

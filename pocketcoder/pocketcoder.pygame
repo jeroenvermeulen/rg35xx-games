@@ -4777,11 +4777,10 @@ class App:
 
     # ---------------------------------------------------------- menu
     def menu_items(self):
-        items = [
-            ("back", "Back to the keyboard", "keep writing your message")
-            if self.menu_return == "compose" else
-            ("back", "Back to the chat", "read the conversation"),
-        ]
+        items = []
+        if self.menu_return == "compose":
+            items.append(("back", "Back to the keyboard", "keep writing your message"))
+        items.append(("chat", "Back to the chat", "read the conversation"))
         if self.menu_return != "compose":
             items.append(("write", "Write a message", "open the message screen"))
         return items + [
@@ -4810,6 +4809,8 @@ class App:
             return
         if key == "back":
             self.state = self.menu_return
+        elif key == "chat":
+            self.state = "chat"
         elif key == "write":
             if a.running:
                 self.say("The agent is still working. B stops it.")
