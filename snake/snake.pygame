@@ -451,7 +451,7 @@ class Game:
             b = BTN.get(e.button)
             if b:
                 self.held.add(b)
-                if {"SELECT", "START"} <= self.held:
+                if "START" in self.held and ({"SELECT", "MENU"} & self.held):
                     self.running = False
                 elif b != "SELECT":
                     if self.state == "play" and self.mode == "2p" and b in FACE_DIRS:
