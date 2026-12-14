@@ -119,7 +119,7 @@ FALLBACK_BETA = "server-side-fallback-2026-07-01"
 MAX_TOKENS = 64000
 EFFORTS = ("low", "medium", "high", "xhigh")
 DEFAULT_EFFORT = "medium"
-MAX_STEPS = 40                 # model calls per message, so a loop can't run away
+MAX_STEPS = 100                # model calls per message, so a loop can't run away
 UA = "PocketCoder/1.0 (Anbernic RG35XX; Knulli)"
 # Claude Opus 5.5, dollars per million tokens: input, output, cache write, cache read.
 PRICE = (4.00, 20.00, 5.00, 0.20)
