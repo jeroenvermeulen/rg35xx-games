@@ -1,0 +1,1073 @@
+#!/usr/bin/env python3
+# Neon Snake - made with Pocket Coder for the RG35XX (640x480)
+import array
+import math
+import os
+import random
+import sys
+
+import pygame
+
+W, H = 640, 480
+CELL = 20
+COLS, ROWS = 30, 21
+OX, OY = 20, 50  # play-field origin
+HERE = os.path.dirname(os.path.abspath(__file__))
+HISCORE_FILE = os.path.join(HERE, "hiscore.txt")
+
+
+def arg_value(name, default=None):
+    """Value after a command-line flag, e.g. --seed 4."""
+    if name in sys.argv:
+        i = sys.argv.index(name)
+        if i + 1 < len(sys.argv):
+            return sys.argv[i + 1]
+    return default
+
+
+# Test options:
+#   --demo            the CPU steers every snake; hi-score is not saved; game overs are printed
+#   --seed N          fixed random seed, for repeatable runs
+#   --mode 1p|cpu|2p  skip the title screen and start this mode
+#   --windowed        no fullscreen (desktop)
+DEMO = "--demo" in sys.argv
+START_MODE = arg_value("--mode")
+if arg_value("--seed") is not None:
+    random.seed(int(arg_value("--seed")))
+
+BTN = {3: "A", 4: "B", 5: "Y", 6: "X", 7: "L1", 8: "R1", 9: "SELECT",
+       10: "START", 11: "MENU", 13: "L2", 14: "R2"}
+DIRS = {"UP": (0, -1), "DOWN": (0, 1), "LEFT": (-1, 0), "RIGHT": (1, 0)}
+
+HEAD_COL = (120, 255, 140)
+TAIL_COL = (20, 140, 170)
+APPLE_COL = (255, 60, 80)
+GOLD_COL = (255, 210, 60)
+
+
+def lerp(a, b, t):
+    return a + (b - a) * t
+
+
+def lerp_col(c1, c2, t):
+    return tuple(int(lerp(c1[i], c2[i], t)) for i in range(3))
+
+
+def cell_center(c):
+    return OX + c[0] * CELL + CELL / 2, OY + c[1] * CELL + CELL / 2
+
+
+def make_glow(color, radius):
+    """Radial glow to blit with BLEND_ADD."""
+    s = pygame.Surface((radius * 2, radius * 2))
+    s.fill((0, 0, 0))
+    for r in range(radius, 0, -1):
+        k = (1 - r / radius) ** 2
+        pygame.draw.circle(s, tuple(int(c * k) for c in color), (radius, radius), r)
+    return s
+
+
+FONT_FILE = "/usr/share/fonts/dejavu/DejaVuSansCondensed-Bold.ttf"
+HORIZON = 262  # title screen horizon line
+
+
+def load_font(size):
+    try:
+        return pygame.font.Font(FONT_FILE, size)
+    except (OSError, IOError):
+        return pygame.font.Font(None, int(size * 1.4))
+
+
+class Neon:
+    """Text with a soft additive glow, pre-rendered once."""
+
+    def __init__(self, font, s, color, pad=22):
+        self.core = font.render(s, True, lerp_col(color, (255, 255, 255), 0.55))
+        w, h = self.core.get_size()
+        size = (w + pad * 2, h + pad * 2)
+        src = pygame.Surface(size, 0, 32)
+        src.fill((0, 0, 0))
+        src.blit(font.render(s, True, color), (pad, pad))
+        glow = pygame.Surface(size, 0, 32)
+        glow.fill((0, 0, 0))
+        for div in (3, 7):
+            small = pygame.transform.smoothscale(src, (max(1, size[0] // div),
+                                                       max(1, size[1] // div)))
+            glow.blit(pygame.transform.smoothscale(small, size), (0, 0),
+                      special_flags=pygame.BLEND_ADD)
+        self.levels = []
+        for k in (0.35, 0.7, 1.0):
+            g = glow.copy()
+            v = int(255 * k)
+            g.fill((v, v, v), special_flags=pygame.BLEND_MULT)
+            self.levels.append(g)
+
+    def draw(self, surf, center, level=1.0):
+        g = self.levels[0 if level < 0.5 else 1 if level < 0.85 else 2]
+        surf.blit(g, g.get_rect(center=center), special_flags=pygame.BLEND_ADD)
+        surf.blit(self.core, self.core.get_rect(center=center))
+
+
+P2_HEAD = (255, 150, 230)
+P2_TAIL = (140, 60, 220)
+# face buttons steer player 2; Y/A swapped to match how they behave on the device
+FACE_DIRS = {"X": "UP", "B": "DOWN", "Y": "RIGHT", "A": "LEFT"}
+MODES = [("1 PLAYER", "1p"), ("PLAYER VS CPU", "cpu"), ("2 PLAYERS", "2p"),
+         ("QUIT", "quit")]
+PAUSE_MENU = ["RESUME", "RESTART", "MAIN MENU", "QUIT"]
+OVER_MENU = ["PLAY AGAIN", "MAIN MENU", "QUIT"]
+
+
+def in_field(c):
+    return 0 <= c[0] < COLS and 0 <= c[1] < ROWS
+
+
+class Snake:
+    def __init__(self, cells, d, head_col, tail_col, name, cpu=False):
+        self.body = list(cells)
+        self.prev = list(cells)
+        self.dir = d
+        self.queue = []
+        self.grow = 0
+        self.score = 0
+        self.alive = True
+        self.cpu = cpu
+        self.name = name
+        self.head_col = head_col
+        self.tail_col = tail_col
+        self.glow = make_glow(tuple(int(c * 0.7) for c in head_col), 30)
+        self.next = None
+        self.turned = -1  # step number of the last turn, decides head-on crashes
+
+    def turn(self, d):
+        last = self.queue[-1] if self.queue else self.dir
+        if d != last and d != (-last[0], -last[1]) and len(self.queue) < 3:
+            self.queue.append(d)
+
+
+MUSIC_FILE = os.path.join(HERE, "music.ogg")
+RATE = 44100
+
+
+def synth(parts, vol=0.5):
+    """parts: list of (freq_start, freq_end, seconds, wave). Returns a Sound."""
+    buf = array.array("h")
+    phase = 0.0
+    for f0, f1, dur, wave in parts:
+        n = int(RATE * dur)
+        for i in range(n):
+            t = i / n
+            f = f0 + (f1 - f0) * t
+            phase += f / RATE
+            p = phase % 1.0
+            if wave == "sq":
+                v = 1.0 if p < 0.5 else -1.0
+            elif wave == "tri":
+                v = 4 * abs(p - 0.5) - 1
+            elif wave == "noise":
+                v = random.uniform(-1, 1)
+            else:
+                v = math.sin(p * math.tau)
+            env = min(1.0, i / 200) * (1 - t) ** 1.5  # quick attack, smooth decay
+            s = int(v * env * vol * 32767)
+            buf.append(s)
+            buf.append(s)
+    return pygame.mixer.Sound(buffer=buf.tobytes())
+
+
+def make_sounds():
+    return {
+        "eat": synth([(520, 880, 0.06, "sq"), (880, 1320, 0.08, "sq")], 0.18),
+        "gold": synth([(660, 660, 0.07, "sq"), (830, 830, 0.07, "sq"),
+                       (990, 990, 0.07, "sq"), (1320, 1320, 0.2, "sq")], 0.18),
+        "spawn": synth([(1200, 1800, 0.12, "sin"), (1800, 2400, 0.12, "sin")], 0.25),
+        "turn": synth([(300, 220, 0.025, "tri")], 0.25),
+        "die": synth([(400, 60, 0.5, "sq"), (120, 40, 0.4, "noise")], 0.25),
+        "start": synth([(440, 440, 0.08, "tri"), (660, 660, 0.08, "tri"),
+                        (880, 880, 0.18, "tri")], 0.4),
+        "pause": synth([(700, 500, 0.08, "tri")], 0.35),
+    }
+
+
+def load_hiscore():
+    try:
+        with open(HISCORE_FILE) as f:
+            return int(f.read().strip() or 0)
+    except (OSError, ValueError):
+        return 0
+
+
+def save_hiscore(v):
+    if DEMO:
+        return
+    try:
+        tmp = HISCORE_FILE + ".tmp"
+        with open(tmp, "w") as f:
+            f.write(str(v))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, HISCORE_FILE)
+    except OSError:
+        pass
+
+
+class Game:
+    def __init__(self, screen):
+        self.screen = screen
+        self.clock = pygame.time.Clock()
+        self.f_big = load_font(60)
+        self.f_mid = load_font(30)
+        self.f_menu = load_font(22)
+        self.f_small = load_font(17)
+        self.f_hud = load_font(20)
+        self.f_tiny = load_font(11)
+        self.logo_neon = Neon(load_font(56), "N E O N", (255, 60, 200))
+        self.logo_snake = Neon(load_font(104), "SNAKE", (70, 255, 130), pad=28)
+        self.hud_logo = Neon(load_font(22), "NEON SNAKE", (80, 230, 255), pad=10)
+        self.neon_cache = {}
+        self.title_bg = self.make_title_bg()
+        scan = pygame.Surface((W, H), pygame.SRCALPHA)
+        for y in range(0, H, 3):
+            scan.fill((0, 0, 0, 70), (0, y, W, 1))
+        self.title_bg.blit(scan, (0, 0))  # baked in: a per-frame overlay is too slow
+        self.sub_sel = 0
+        self.menu_t = -1.0
+        self.fade = 1.0
+        self.held = set()
+        self.joys = []
+        self.running = True
+        self.hiscore = load_hiscore()
+        self.bg = self.make_background()
+        self.glow_apple = make_glow(APPLE_COL, 34)
+        self.glow_gold = make_glow(GOLD_COL, 44)
+        self.glow_head = make_glow((60, 200, 90), 30)
+        self.motes = [[random.uniform(0, W), random.uniform(0, H),
+                       random.uniform(-6, 6), random.uniform(-10, -3),
+                       random.uniform(1, 2.5)] for _ in range(35)]
+        self.time = 0.0
+        self.state = "title"
+        self.menu_sel = 0
+        self.mode = "1p"
+        self.winner = None
+        self.axes = [0.0] * 4
+        self.stick_dir = [None, None]
+        self.particles = []
+        self.popups = []
+        self.shake = 0.0
+        self.sfx = {}
+        try:
+            self.sfx = make_sounds()
+            pygame.mixer.music.load(MUSIC_FILE)
+            pygame.mixer.music.set_volume(0.5)
+            pygame.mixer.music.play(-1)
+        except Exception as ex:  # no audio device or missing file: play silently
+            print("audio disabled:", ex)
+        self.reset()
+
+    def play(self, name):
+        s = self.sfx.get(name)
+        if s:
+            s.play()
+
+    def music_volume(self, v):
+        try:
+            pygame.mixer.music.set_volume(v)
+        except pygame.error:
+            pass
+
+    # ---------- setup ----------
+    def make_background(self):
+        bg = pygame.Surface((W, H))
+        for y in range(H):
+            t = y / H
+            pygame.draw.line(bg, lerp_col((16, 6, 36), (4, 10, 26), t), (0, y), (W, y))
+        # HUD bar
+        for y in range(42):
+            pygame.draw.line(bg, lerp_col((22, 12, 48), (10, 8, 30), y / 42), (0, y), (W, y))
+        pygame.draw.line(bg, (60, 40, 110), (0, 41), (W, 41))
+        field = pygame.Rect(OX, OY, COLS * CELL, ROWS * CELL)
+        bg.fill((7, 9, 22), field)
+        for cx in range(COLS + 1):
+            x = OX + cx * CELL
+            col = (24, 30, 62) if cx % 5 == 0 else (14, 18, 40)
+            pygame.draw.line(bg, col, (x, OY), (x, field.bottom - 1))
+        for cy in range(ROWS + 1):
+            y = OY + cy * CELL
+            col = (24, 30, 62) if cy % 5 == 0 else (14, 18, 40)
+            pygame.draw.line(bg, col, (OX, y), (field.right - 1, y))
+        # neon border: soft halo, bright tube, magenta corner brackets
+        for i, a in enumerate((18, 34, 60)):
+            pygame.draw.rect(bg, (0, a, int(a * 1.3)), field.inflate(12 - i * 3, 12 - i * 3), 2,
+                             border_radius=8)
+        pygame.draw.rect(bg, (80, 230, 255), field.inflate(4, 4), 2, border_radius=5)
+        f = field.inflate(8, 8)
+        mag = (255, 70, 210)
+        for (x, y, dx, dy) in ((f.left, f.top, 1, 1), (f.right - 1, f.top, -1, 1),
+                               (f.left, f.bottom - 1, 1, -1), (f.right - 1, f.bottom - 1, -1, -1)):
+            pygame.draw.line(bg, mag, (x, y), (x + 26 * dx, y), 3)
+            pygame.draw.line(bg, mag, (x, y), (x, y + 26 * dy), 3)
+        return bg
+
+    def make_title_bg(self):
+        bg = pygame.Surface((W, H))
+        hz = HORIZON
+        for y in range(hz):
+            pygame.draw.line(bg, lerp_col((4, 2, 18), (52, 10, 66), (y / hz) ** 1.6), (0, y), (W, y))
+        for _ in range(90):  # stars
+            x, y = random.randrange(W), random.randrange(hz - 40)
+            v = random.randint(70, 200)
+            bg.set_at((x, y), (v, v, min(255, v + 40)))
+        # striped retro sun, muted so the logo stays readable
+        cx, cy, r = W // 2, hz, 118
+        band0 = cy - r * 0.55
+        for y in range(cy - r, hz):
+            dy = y - cy
+            if y > band0:
+                s = y - band0
+                if s % 13 < 1.5 + s / (cy - band0) * 7:
+                    continue
+            half = int(math.sqrt(max(0, r * r - dy * dy)))
+            col = lerp_col((255, 210, 90), (240, 40, 150), (y - (cy - r)) / r)
+            col = tuple(int(c * 0.6) for c in col)
+            pygame.draw.line(bg, col, (cx - half, y), (cx + half, y))
+        for y in range(hz, H):
+            pygame.draw.line(bg, lerp_col((24, 4, 40), (4, 2, 12), (y - hz) / (H - hz)), (0, y), (W, y))
+        for i in range(16):  # horizon haze
+            v = int(70 * (1 - i / 16) ** 2)
+            bg.fill((v, v // 5, v), (0, hz - i, W, 1), special_flags=pygame.BLEND_ADD)
+            bg.fill((v, v // 5, v), (0, hz + i, W, 1), special_flags=pygame.BLEND_ADD)
+        pygame.draw.line(bg, (255, 90, 220), (0, hz), (W, hz), 2)
+        return bg
+
+    def reset(self):
+        if self.mode == "1p":
+            cx, cy = COLS // 2, ROWS // 2
+            self.snakes = [Snake([(cx - i, cy) for i in range(4)], (1, 0),
+                                 HEAD_COL, TAIL_COL, "P1")]
+        else:
+            y1, y2 = ROWS // 3, ROWS - 1 - ROWS // 3
+            cpu = self.mode == "cpu"
+            self.snakes = [
+                Snake([(6 - i, y1) for i in range(4)], (1, 0), HEAD_COL, TAIL_COL, "P1"),
+                Snake([(COLS - 7 + i, y2) for i in range(4)], (-1, 0), P2_HEAD, P2_TAIL,
+                      "CPU" if cpu else "P2", cpu=cpu)]
+        if DEMO:
+            for sn in self.snakes:
+                sn.cpu = True
+        self.winner = None
+        self.eaten = 0
+        self.step_time = 0.14
+        self.acc = 0.0
+        self.apple = None
+        self.gold = None
+        self.apple = self.free_cell()
+        self.gold = None  # [cell, time_left]
+        self.dead_t = 0.0
+        self.new_best = False
+        self.particles.clear()
+        self.popups.clear()
+
+    def free_cell(self):
+        taken = set()
+        for s in self.snakes:
+            taken.update(s.body)
+        if getattr(self, "apple", None):
+            taken.add(self.apple)
+        if getattr(self, "gold", None):
+            taken.add(self.gold[0])
+        free = [(x, y) for x in range(COLS) for y in range(ROWS) if (x, y) not in taken]
+        return random.choice(free) if free else None
+
+    # ---------- input ----------
+    def press(self, b, player=0):
+        if self.state == "play":
+            if b in DIRS:
+                if player < len(self.snakes) and not self.snakes[player].cpu:
+                    self.snakes[player].turn(DIRS[b])
+            elif b == "START":
+                self.state = "pause"
+                self.sub_sel = 0
+                self.play("pause")
+                self.music_volume(0.2)
+            return
+        items = self.menu_items()
+        if not items or (self.state == "over" and self.dead_t <= 0.8):
+            return
+        if b in ("UP", "DOWN"):
+            # the D-pad can report through hat and axis at once: count it once
+            if self.time - self.menu_t < 0.15:
+                return
+            self.menu_t = self.time
+            d = 1 if b == "DOWN" else -1
+            if self.state == "title":
+                self.menu_sel = (self.menu_sel + d) % len(items)
+            else:
+                self.sub_sel = (self.sub_sel + d) % len(items)
+            self.play("turn")
+        elif self.state == "pause" and b in ("START", "B"):
+            self.choose("RESUME")
+        elif b in ("A", "START"):
+            sel = self.menu_sel if self.state == "title" else self.sub_sel
+            self.choose(items[sel])
+        elif b == "B" and self.state == "over":
+            self.choose("MAIN MENU")
+
+    def menu_items(self):
+        if self.state == "title":
+            return [m[0] for m in MODES]
+        if self.state == "pause":
+            return PAUSE_MENU
+        if self.state == "over":
+            return OVER_MENU
+        return []
+
+    def choose(self, item):
+        if item == "QUIT":
+            self.running = False
+        elif self.state == "title":
+            self.mode = MODES[self.menu_sel][1]
+            self.start_game()
+        elif item == "RESUME":
+            self.state = "play"
+            self.play("pause")
+            self.music_volume(0.5)
+        elif item in ("RESTART", "PLAY AGAIN"):
+            self.start_game()
+        elif item == "MAIN MENU":
+            self.state = "title"
+            self.fade = 1.0
+            self.play("turn")
+            self.music_volume(0.5)
+
+    def start_game(self):
+        self.reset()
+        self.state = "play"
+        self.fade = 1.0
+        self.play("start")
+        self.music_volume(0.5)
+
+    def handle(self, e):
+        if e.type == pygame.QUIT:
+            self.running = False
+        elif e.type == pygame.JOYDEVICEADDED:
+            self.joys.append(pygame.joystick.Joystick(e.device_index))
+        elif e.type == pygame.JOYBUTTONDOWN:
+            b = BTN.get(e.button)
+            if b:
+                self.held.add(b)
+                if {"SELECT", "START"} <= self.held:
+                    self.running = False
+                elif b != "SELECT":
+                    if self.state == "play" and self.mode == "2p" and b in FACE_DIRS:
+                        self.press(FACE_DIRS[b], 1)
+                    else:
+                        self.press(b)
+        elif e.type == pygame.JOYBUTTONUP:
+            self.held.discard(BTN.get(e.button))
+        elif e.type == pygame.JOYAXISMOTION and e.axis < 4:
+            # axes 0/1 = left stick (player 1), 2/3 = right stick (player 2)
+            self.axes[e.axis] = e.value
+            stick = e.axis // 2
+            x, y = self.axes[stick * 2], self.axes[stick * 2 + 1]
+            mag = max(abs(x), abs(y))
+            if mag > 0.6:
+                if abs(x) > abs(y):
+                    d = "RIGHT" if x > 0 else "LEFT"
+                else:
+                    d = "DOWN" if y > 0 else "UP"
+            elif mag > 0.35:
+                d = self.stick_dir[stick]  # hysteresis: keep the last direction
+            else:
+                d = None
+            if d != self.stick_dir[stick]:
+                self.stick_dir[stick] = d
+                if d:
+                    self.press(d, stick)
+        elif e.type == pygame.JOYHATMOTION:
+            x, y = e.value
+            if x:
+                self.press("RIGHT" if x > 0 else "LEFT")
+            elif y:
+                self.press("UP" if y > 0 else "DOWN")
+        elif e.type == pygame.KEYDOWN:
+            keys = {pygame.K_UP: "UP", pygame.K_DOWN: "DOWN", pygame.K_LEFT: "LEFT",
+                    pygame.K_RIGHT: "RIGHT", pygame.K_RETURN: "START",
+                    pygame.K_SPACE: "A", pygame.K_BACKSPACE: "B"}
+            p2 = {pygame.K_w: "UP", pygame.K_s: "DOWN", pygame.K_a: "LEFT", pygame.K_d: "RIGHT"}
+            if e.key == pygame.K_ESCAPE:
+                self.running = False
+            elif e.key in p2:
+                self.press(p2[e.key], 1)
+            elif e.key in keys:
+                self.press(keys[e.key])
+
+    # ---------- logic ----------
+    def burst(self, pos, color, n, speed=160, size=4):
+        for _ in range(n):
+            a = random.uniform(0, math.tau)
+            v = random.uniform(0.3, 1) * speed
+            life = random.uniform(0.4, 0.9)
+            self.particles.append([pos[0], pos[1], math.cos(a) * v, math.sin(a) * v,
+                                   life, life, color, random.uniform(size * 0.5, size)])
+
+    def flood(self, start, blocked, limit):
+        """Count free cells reachable from start (stops at limit)."""
+        seen = {start}
+        todo = [start]
+        while todo and len(seen) < limit:
+            x, y = todo.pop()
+            for dx, dy in DIRS.values():
+                n = (x + dx, y + dy)
+                if n not in seen and n not in blocked and in_field(n):
+                    seen.add(n)
+                    todo.append(n)
+        return len(seen)
+
+    def path_len(self, start, targets, blocked):
+        """Shortest path length from start to any target, or None."""
+        if not targets:
+            return None
+        dist = {start: 0}
+        todo = [start]
+        for c in todo:
+            if c in targets:
+                return dist[c]
+            for dx, dy in DIRS.values():
+                n = (c[0] + dx, c[1] + dy)
+                if n not in dist and n not in blocked and in_field(n):
+                    dist[n] = dist[c] + 1
+                    todo.append(n)
+        return None
+
+    def cpu_think(self, s):
+        blocked = set()
+        danger = set()  # cells another head could also move into
+        for o in self.snakes:
+            blocked.update(o.body[:-1])
+            if o is not s:
+                hx, hy = o.body[0]
+                for dx, dy in DIRS.values():
+                    danger.add((hx + dx, hy + dy))
+        targets = set()
+        if self.gold:
+            targets.add(self.gold[0])
+        if self.apple:
+            targets.add(self.apple)
+        head = s.body[0]
+        need = len(s.body) + 2
+        sloppy = random.random() < 0.08  # now and then it gets distracted
+        best, best_key = None, None
+        for d in DIRS.values():
+            if d == (-s.dir[0], -s.dir[1]):
+                continue
+            n = (head[0] + d[0], head[1] + d[1])
+            if not in_field(n) or n in blocked:
+                continue
+            space = self.flood(n, blocked, need)
+            dist = None if sloppy else self.path_len(n, targets, blocked | {head})
+            key = (space >= need, n not in danger,
+                   -dist if dist is not None else -999, space, random.random())
+            if best_key is None or key > best_key:
+                best, best_key = d, key
+        if best:
+            s.queue = [best]
+
+    def step(self):
+        self.step_no = getattr(self, "step_no", 0) + 1
+        for s in self.snakes:
+            if s.cpu:
+                self.cpu_think(s)
+            if s.queue:
+                d = s.queue.pop(0)
+                if d != s.dir:
+                    s.turned = self.step_no
+                s.dir = d
+                if not s.cpu:
+                    self.play("turn")
+            hx, hy = s.body[0]
+            s.next = (hx + s.dir[0], hy + s.dir[1])
+        occupied = set()
+        for s in self.snakes:
+            grows = s.grow > 0 or s.next == self.apple or (self.gold and s.next == self.gold[0])
+            occupied.update(s.body if grows else s.body[:-1])
+        dead = []
+        for s in self.snakes:
+            hit = not in_field(s.next) or s.next in occupied
+            for o in self.snakes:
+                if o is s:
+                    continue
+                swap = s.next == o.body[0] and o.next == s.body[0]
+                if swap or (o.next == s.next and not hit):
+                    # head-on: whoever steered last caused it; same step = draw
+                    hit = s.turned >= o.turned
+            if hit:
+                dead.append(s)
+        if dead:
+            self.die(dead)
+            return
+        for s in self.snakes:
+            self.move(s)
+        if self.mode == "1p":
+            score = self.snakes[0].score
+            if score > max(self.hiscore, getattr(self, "saved_best", 0)):
+                self.saved_best = score
+                save_hiscore(score)  # persist now, in case the game is quit mid-run
+
+    def move(self, s):
+        nh = s.next
+        old = s.body
+        s.body = [nh] + old
+        if s.grow > 0:
+            s.grow -= 1
+        else:
+            s.body.pop()
+        s.prev = [old[i] if i < len(old) else old[-1] for i in range(len(s.body))]
+
+        if nh == self.apple:
+            self.eaten += 1
+            pts = 10 + self.eaten // 5 * 2
+            s.score += pts
+            s.grow += 1
+            self.step_time = max(0.06, self.step_time - 0.0025)
+            p = cell_center(nh)
+            self.burst(p, APPLE_COL, 22)
+            self.burst(p, (255, 200, 120), 8, 90, 3)
+            self.popups.append([p[0], p[1], "+%d" % pts, 1.0, (255, 140, 150)])
+            self.play("eat")
+            self.apple = self.free_cell()
+            if self.eaten % 5 == 0 and not self.gold:
+                c = self.free_cell()
+                if c:
+                    self.gold = [c, 6.0]
+                    self.play("spawn")
+        if self.gold and nh == self.gold[0]:
+            pts = 50 + int(self.gold[1] * 10)
+            s.score += pts
+            s.grow += 3
+            p = cell_center(nh)
+            self.burst(p, GOLD_COL, 40, 220, 5)
+            self.popups.append([p[0], p[1], "+%d" % pts, 1.3, GOLD_COL])
+            self.shake = max(self.shake, 0.15)
+            self.play("gold")
+            self.gold = None
+
+    def die(self, dead):
+        self.state = "over"
+        self.dead_t = 0.0
+        self.sub_sel = 0
+        self.shake = 0.5
+        for s in self.snakes:
+            s.prev = list(s.body)
+        for s in dead:
+            s.alive = False
+        self.play("die")
+        self.music_volume(0.2)
+        if DEMO:
+            print("GAME OVER t=%.1fs mode=%s lengths=%s scores=%s" % (
+                self.time, self.mode, [len(x.body) for x in self.snakes],
+                [x.score for x in self.snakes]), flush=True)
+        if self.mode == "1p":
+            score = self.snakes[0].score
+            if score > self.hiscore:
+                self.hiscore = score
+                self.new_best = True
+                save_hiscore(score)
+        else:
+            alive = [s for s in self.snakes if s.alive]
+            self.winner = alive[0] if alive else None  # None = draw
+
+    def update(self, dt):
+        self.time += dt
+        for m in self.motes:
+            m[0] = (m[0] + m[2] * dt) % W
+            m[1] = (m[1] + m[3] * dt) % H
+        if self.state == "play":
+            self.acc += dt
+            while self.acc >= self.step_time and self.state == "play":
+                self.acc -= self.step_time
+                self.step()
+            if self.gold:
+                self.gold[1] -= dt
+                if self.gold[1] <= 0:
+                    self.burst(cell_center(self.gold[0]), GOLD_COL, 12, 80, 3)
+                    self.gold = None
+        elif self.state == "over":
+            prev_t = self.dead_t
+            self.dead_t += dt
+            # segments burst one after another, head first
+            for s in self.snakes:
+                if s.alive:
+                    continue
+                n = len(s.body)
+                for i in range(n):
+                    t_i = i * 0.04
+                    if prev_t < t_i <= self.dead_t:
+                        col = lerp_col(s.head_col, s.tail_col, i / max(1, n - 1))
+                        self.burst(cell_center(s.body[i]), col, 8, 120, 4)
+        self.shake = max(0.0, self.shake - dt)
+        self.fade = max(0.0, self.fade - dt * 3)
+        for p in self.particles:
+            p[0] += p[2] * dt
+            p[1] += p[3] * dt
+            p[2] *= 0.92
+            p[3] = p[3] * 0.92 + 120 * dt
+            p[4] -= dt
+        self.particles = [p for p in self.particles if p[4] > 0]
+        for p in self.popups:
+            p[1] -= 40 * dt
+            p[3] -= dt
+        self.popups = [p for p in self.popups if p[3] > 0]
+
+    # ---------- drawing ----------
+    def text(self, font, s, pos, color, center=True, shadow=True):
+        img = font.render(s, True, color)
+        r = img.get_rect(center=pos) if center else img.get_rect(topleft=pos)
+        if shadow:
+            sh = font.render(s, True, (0, 0, 0))
+            self.screen.blit(sh, r.move(2, 2))
+        self.screen.blit(img, r)
+        return r
+
+    def draw_motes(self, surf):
+        for x, y, _, _, s in self.motes:
+            tw = 0.5 + 0.5 * math.sin(self.time * 2 + x)
+            c = int(40 + 50 * tw)
+            pygame.draw.circle(surf, (c // 2, c, c), (int(x), int(y)), s)
+
+    def snake_points(self, sn, t):
+        pts = []
+        for i, c in enumerate(sn.body):
+            a = cell_center(sn.prev[i] if i < len(sn.prev) else c)
+            b = cell_center(c)
+            pts.append((lerp(a[0], b[0], t), lerp(a[1], b[1], t)))
+        return pts
+
+    def draw_snake(self, surf, sn, pts, ox, oy, hidden_from=None):
+        n = len(pts)
+        if hidden_from is not None:
+            alive = range(min(n, hidden_from), n)
+        else:
+            alive = range(n)
+        alive = list(alive)
+        if not alive:
+            return
+
+        def rad(i):
+            return 9.5 - 3.5 * (i / max(1, n - 1))
+
+        # shadow
+        for i in reversed(alive):
+            x, y = pts[i]
+            pygame.draw.circle(surf, (6, 10, 18), (int(x + ox + 3), int(y + oy + 4)), int(rad(i)))
+        # body, tail first so the head sits on top
+        for i in reversed(alive):
+            x, y = pts[i]
+            col = lerp_col(sn.head_col, sn.tail_col, i / max(1, n - 1))
+            r = rad(i)
+            if i + 1 < n and i + 1 in alive:
+                mx, my = (x + pts[i + 1][0]) / 2, (y + pts[i + 1][1]) / 2
+                mcol = lerp_col(sn.head_col, sn.tail_col, (i + 0.5) / max(1, n - 1))
+                pygame.draw.circle(surf, mcol, (int(mx + ox), int(my + oy)), int(r - 0.5))
+            pygame.draw.circle(surf, col, (int(x + ox), int(y + oy)), int(r))
+            # stripe pattern
+            if i % 3 == 1:
+                dark = tuple(int(c * 0.72) for c in col)
+                pygame.draw.circle(surf, dark, (int(x + ox), int(y + oy)), int(r * 0.55))
+            hl = tuple(min(255, c + 70) for c in col)
+            pygame.draw.circle(surf, hl, (int(x + ox - r * 0.35), int(y + oy - r * 0.35)),
+                               max(1, int(r * 0.3)))
+        if 0 in alive:
+            self.draw_head(surf, sn, pts[0][0] + ox, pts[0][1] + oy)
+
+    def draw_head(self, surf, sn, x, y):
+        dx, dy = sn.dir
+        px, py = -dy, dx  # perpendicular
+        surf.blit(sn.glow, (x - 30, y - 30), special_flags=pygame.BLEND_ADD)
+        pygame.draw.circle(surf, sn.head_col, (int(x), int(y)), 11)
+        pygame.draw.circle(surf, tuple(min(255, c + 70) for c in sn.head_col), (int(x - 3), int(y - 4)), 4)
+        # tongue flick
+        if self.state == "play" and math.sin(self.time * 9) > 0.6:
+            tx, ty = x + dx * 13, y + dy * 13
+            tip = (x + dx * 20, y + dy * 20)
+            pygame.draw.line(surf, (255, 60, 90), (tx, ty), tip, 2)
+            pygame.draw.line(surf, (255, 60, 90), tip, (tip[0] + (dx + px) * 3, tip[1] + (dy + py) * 3), 2)
+            pygame.draw.line(surf, (255, 60, 90), tip, (tip[0] + (dx - px) * 3, tip[1] + (dy - py) * 3), 2)
+        blink = (self.time % 3.2) < 0.12
+        for s in (1, -1):
+            ex, ey = x + dx * 4 + px * 5 * s, y + dy * 4 + py * 5 * s
+            if blink:
+                pygame.draw.line(surf, (20, 40, 30), (ex - 3, ey), (ex + 3, ey), 2)
+            else:
+                pygame.draw.circle(surf, (255, 255, 255), (int(ex), int(ey)), 4)
+                pygame.draw.circle(surf, (10, 20, 30), (int(ex + dx * 1.5), int(ey + dy * 1.5)), 2)
+
+    def draw_apple(self, surf, cell, ox, oy):
+        x, y = cell_center(cell)
+        x += ox
+        y += oy
+        bob = math.sin(self.time * 4) * 1.5
+        pulse = 1 + 0.08 * math.sin(self.time * 6)
+        surf.blit(self.glow_apple, (x - 34, y - 34 + bob), special_flags=pygame.BLEND_ADD)
+        r = int(8 * pulse)
+        y += bob
+        pygame.draw.circle(surf, (6, 10, 18), (int(x + 2), int(y + 4)), r)
+        pygame.draw.circle(surf, APPLE_COL, (int(x - 2), int(y + 1)), r)
+        pygame.draw.circle(surf, APPLE_COL, (int(x + 2), int(y + 1)), r)
+        pygame.draw.circle(surf, (255, 170, 180), (int(x - 4), int(y - 2)), 3)
+        pygame.draw.line(surf, (110, 70, 30), (x, y - r + 2), (x + 1, y - r - 4), 2)
+        pygame.draw.ellipse(surf, (90, 220, 90), (x + 2, y - r - 5, 8, 4))
+
+    def draw_gold(self, surf, ox, oy):
+        cell, left = self.gold
+        x, y = cell_center(cell)
+        x += ox
+        y += oy
+        if left < 2 and int(left * 10) % 2 == 0:
+            return
+        surf.blit(self.glow_gold, (x - 44, y - 44), special_flags=pygame.BLEND_ADD)
+        a0 = self.time * 2.5
+        pts = []
+        for k in range(10):
+            r = 11 if k % 2 == 0 else 5
+            a = a0 + k * math.pi / 5
+            pts.append((x + math.cos(a) * r, y + math.sin(a) * r))
+        pygame.draw.polygon(surf, GOLD_COL, pts)
+        pygame.draw.polygon(surf, (255, 250, 200), pts, 1)
+        frac = max(0.0, left / 6.0)
+        rect = pygame.Rect(0, 0, 30, 30)
+        rect.center = (int(x), int(y))
+        pygame.draw.arc(surf, GOLD_COL, rect, math.pi / 2, math.pi / 2 + frac * math.tau, 2)
+
+    def draw_particles(self, surf, ox, oy):
+        for x, y, _, _, life, maxl, col, size in self.particles:
+            k = life / maxl
+            pygame.draw.circle(surf, col, (int(x + ox), int(y + oy)), max(1, int(size * k)))
+
+    def draw_hud(self):
+        s = self.screen
+
+        def stat(label, value, x, col, right=False):
+            l = self.f_tiny.render(label, True, (120, 130, 180))
+            v = self.f_hud.render(value, True, col)
+            if right:
+                s.blit(l, l.get_rect(topright=(x, 4)))
+                s.blit(v, v.get_rect(topright=(x, 15)))
+            else:
+                s.blit(l, (x, 4))
+                s.blit(v, (x, 15))
+
+        if self.mode == "1p":
+            stat("SCORE", "%06d" % self.snakes[0].score, 22, (235, 255, 245))
+            stat("LEVEL", "%02d" % (self.eaten // 5 + 1), 128, (80, 230, 255))
+            stat("HI-SCORE", "%06d" % max(self.hiscore, self.snakes[0].score), W - 22,
+                 GOLD_COL, right=True)
+        else:
+            a, b = self.snakes
+            stat(a.name, "%06d" % a.score, 22, a.head_col)
+            stat(b.name, "%06d" % b.score, W - 22, b.head_col, right=True)
+        self.hud_logo.draw(s, (W // 2, 21), 0.6)
+
+    def draw_field(self, t):
+        s = self.screen
+        ox = oy = 0
+        if self.shake > 0:
+            m = self.shake * 16
+            ox, oy = random.uniform(-m, m), random.uniform(-m, m)
+        s.blit(self.bg, (ox, oy))
+        self.draw_motes(s)
+        if self.apple:
+            self.draw_apple(s, self.apple, ox, oy)
+        if self.gold:
+            self.draw_gold(s, ox, oy)
+        for sn in self.snakes:
+            pts = self.snake_points(sn, t)
+            if self.state == "over" and not sn.alive:
+                hidden = int(self.dead_t / 0.04) + 1
+                self.draw_snake(s, sn, pts, ox, oy, hidden_from=hidden)
+            else:
+                self.draw_snake(s, sn, pts, ox, oy)
+        self.draw_particles(s, ox, oy)
+        for x, y, txt, life, col in self.popups:
+            img = self.f_small.render(txt, True, col)
+            img.set_alpha(int(255 * min(1, life * 2)))
+            s.blit(img, img.get_rect(center=(int(x), int(y))))
+        self.draw_hud()
+
+    def dim(self, alpha=150):
+        ov = pygame.Surface((W, H), pygame.SRCALPHA)
+        ov.fill((4, 0, 14, alpha))
+        self.screen.blit(ov, (0, 0))
+
+    def neon(self, s, color, font=None):
+        key = (s, color, font)
+        if key not in self.neon_cache:
+            self.neon_cache[key] = Neon(font or self.f_big, s, color)
+        return self.neon_cache[key]
+
+    def button(self, x, y, label, col):
+        """Round controller-button icon; returns the x after it."""
+        pygame.draw.circle(self.screen, col, (x + 9, y), 9)
+        img = self.f_tiny.render(label, True, (10, 8, 24))
+        self.screen.blit(img, img.get_rect(center=(x + 9, y)))
+        return x + 22
+
+    def hints(self, pairs, y=H - 16, cx=None):
+        """Button hints, e.g. [("A", "SELECT"), ("B", "BACK")]: bottom-right, or centred on cx."""
+        cols = {"A": (255, 80, 120), "B": (255, 210, 60), "+": (80, 230, 255)}
+        imgs = [self.f_small.render(t, True, (190, 200, 230)) for _, t in pairs]
+        total = sum(22 + i.get_width() + 16 for i in imgs) - 16
+        x = W - 20 - total if cx is None else cx - total // 2
+        for (b, _), img in zip(pairs, imgs):
+            x = self.button(x, y, b, cols.get(b, (200, 200, 200)))
+            self.screen.blit(img, img.get_rect(midleft=(x, y)))
+            x += img.get_width() + 16
+
+    def draw_menu(self, items, sel, top, width=300, row=36):
+        s = self.screen
+        panel = pygame.Rect(0, 0, width, len(items) * row + 20)
+        panel.midtop = (W // 2, top)
+        ov = pygame.Surface(panel.size, pygame.SRCALPHA)
+        pygame.draw.rect(ov, (8, 4, 26, 215), ov.get_rect(), border_radius=12)
+        s.blit(ov, panel)
+        pygame.draw.rect(s, (60, 50, 130), panel, 1, border_radius=12)
+        for (x, y, dx, dy) in ((panel.left, panel.top, 1, 1), (panel.right - 1, panel.top, -1, 1),
+                               (panel.left, panel.bottom - 1, 1, -1),
+                               (panel.right - 1, panel.bottom - 1, -1, -1)):
+            pygame.draw.line(s, (80, 230, 255), (x + 10 * dx, y), (x + 30 * dx, y), 2)
+            pygame.draw.line(s, (80, 230, 255), (x, y + 10 * dy), (x, y + 22 * dy), 2)
+        pulse = 0.5 + 0.5 * math.sin(self.time * 5)
+        for i, label in enumerate(items):
+            y = panel.top + 10 + i * row + row // 2
+            if i == sel:
+                hl = (255, 80, 120) if label == "QUIT" else (80, 230, 255)
+                bar = pygame.Rect(panel.left + 12, y - row // 2 + 3, width - 24, row - 6)
+                fill = pygame.Surface(bar.size, pygame.SRCALPHA)
+                fill.fill(hl + (45 + int(35 * pulse),))
+                s.blit(fill, bar)
+                pygame.draw.rect(s, hl, bar, 2, border_radius=6)
+                off = int(4 * pulse)
+                lx, rx = bar.left + 14 + off, bar.right - 14 - off
+                pygame.draw.polygon(s, hl, [(lx - 5, y - 7), (lx + 4, y), (lx - 5, y + 7)])
+                pygame.draw.polygon(s, hl, [(rx + 5, y - 7), (rx - 4, y), (rx + 5, y + 7)])
+                self.text(self.f_menu, label, (W // 2, y), (255, 255, 255), shadow=False)
+            else:
+                self.text(self.f_menu, label, (W // 2, y), (125, 135, 185), shadow=False)
+        return panel
+
+    def draw_grid(self, s):
+        hz, cx = HORIZON, W // 2
+        off = (self.time * 1.2) % 1.0
+        for i in range(30):
+            z = (i + 1 - off) * 0.45
+            y = hz + 55 / z
+            if y >= H:
+                continue
+            t = (y - hz) / (H - hz)
+            pygame.draw.line(s, lerp_col((60, 10, 80), (240, 50, 210), t ** 0.6),
+                             (0, int(y)), (W, int(y)))
+        for j in range(-14, 15):
+            pygame.draw.line(s, (150, 30, 170), (cx + j * 9, hz), (cx + j * 95, H))
+
+    def draw_title(self):
+        s = self.screen
+        s.blit(self.title_bg, (0, 0))
+        self.draw_grid(s)
+        # snake cruising along the horizon
+        n, gap = 22, 14
+        span = W + n * gap + 80
+        hx0 = (self.time * 110) % span - 40
+        pts = []
+        for i in range(n):
+            x = hx0 - i * gap
+            y = HORIZON - 16 + math.sin(self.time * 5 - i * 0.5) * 5
+            pts.append((x, y))
+        s.blit(self.glow_head, (pts[0][0] - 30, pts[0][1] - 30), special_flags=pygame.BLEND_ADD)
+        for i in reversed(range(n)):
+            x, y = pts[i]
+            col = lerp_col(HEAD_COL, TAIL_COL, i / (n - 1))
+            r = int(10 - 4 * i / (n - 1))
+            pygame.draw.circle(s, col, (int(x), int(y)), r)
+            if i % 3 == 1:
+                pygame.draw.circle(s, tuple(int(c * 0.72) for c in col), (int(x), int(y)), int(r * 0.55))
+            pygame.draw.circle(s, tuple(min(255, c + 70) for c in col),
+                               (int(x - r * 0.35), int(y - r * 0.35)), max(1, int(r * 0.3)))
+        hx, hy = pts[0]
+        for sgn in (1, -1):
+            pygame.draw.circle(s, (255, 255, 255), (int(hx + 4), int(hy + 4 * sgn)), 3)
+            pygame.draw.circle(s, (10, 20, 30), (int(hx + 5), int(hy + 4 * sgn)), 1)
+        # logo, with the odd neon-tube flicker
+        flick = 0.3 if (math.sin(self.time * 13) > 0.96 or int(self.time * 10) % 41 == 0) else 1.0
+        self.logo_neon.draw(s, (W // 2, 58), flick)
+        self.logo_snake.draw(s, (W // 2, 138), 0.8 + 0.2 * math.sin(self.time * 2))
+        self.draw_menu([m[0] for m in MODES], self.menu_sel, 282)
+        lab = self.text(self.f_small, "HI-SCORE", (20, H - 26), (150, 140, 200), center=False,
+                        shadow=False)
+        self.text(self.f_hud, "%06d" % self.hiscore, (lab.right + 10, H - 28), GOLD_COL, center=False)
+        self.hints([("+", "MOVE"), ("A", "SELECT")])
+
+    def draw(self):
+        t = min(1.0, self.acc / self.step_time) if self.state == "play" else 1.0
+        if self.state == "title":
+            self.draw_title()
+        else:
+            self.draw_field(t)
+        if self.state == "pause":
+            self.dim(175)
+            self.neon("PAUSED", (80, 230, 255)).draw(self.screen, (W // 2, 120))
+            panel = self.draw_menu(PAUSE_MENU, self.sub_sel, 180, width=280)
+            self.hints([("A", "SELECT"), ("B", "RESUME")], panel.bottom + 22, W // 2)
+        elif self.state == "over" and self.dead_t > 0.6:
+            self.dim(min(185, int((self.dead_t - 0.6) * 450)))
+            if self.mode == "1p":
+                self.neon("GAME OVER", (255, 50, 110)).draw(self.screen, (W // 2, 100))
+                self.text(self.f_small, "SCORE", (W // 2 - 90, 162), (150, 140, 200))
+                self.text(self.f_mid, "%06d" % self.snakes[0].score, (W // 2 - 90, 190),
+                          (255, 255, 255))
+                self.text(self.f_small, "HI-SCORE", (W // 2 + 90, 162), (150, 140, 200))
+                self.text(self.f_mid, "%06d" % self.hiscore, (W // 2 + 90, 190), GOLD_COL)
+            else:
+                if self.winner:
+                    self.neon("%s WINS" % self.winner.name, self.winner.head_col).draw(
+                        self.screen, (W // 2, 100))
+                else:
+                    self.neon("DRAW", (255, 255, 255)).draw(self.screen, (W // 2, 100))
+                a, b = self.snakes
+                self.text(self.f_mid, "%s  %d  -  %d  %s" % (a.name, a.score, b.score, b.name),
+                          (W // 2, 180), (255, 255, 255))
+            if self.new_best and int(self.time * 3) % 2 == 0:
+                self.text(self.f_hud, "NEW HI-SCORE!", (W // 2, 232), GOLD_COL)
+            if self.dead_t > 0.8:
+                panel = self.draw_menu(OVER_MENU, self.sub_sel, 262, width=280)
+                self.hints([("A", "SELECT"), ("B", "MAIN MENU")], panel.bottom + 22, W // 2)
+        if self.fade > 0:
+            self.dim(int(255 * self.fade))
+        pygame.display.flip()
+
+
+    def run(self):
+        while self.running:
+            dt = min(0.05, self.clock.tick(60) / 1000.0)
+            for e in pygame.event.get():
+                self.handle(e)
+            self.update(dt)
+            self.draw()
+        pygame.quit()
+
+
+def main():
+    pygame.mixer.pre_init(RATE, -16, 2, 512)
+    pygame.init()
+    flags = 0 if "--windowed" in sys.argv else pygame.FULLSCREEN
+    screen = pygame.display.set_mode((W, H), flags)
+    pygame.mouse.set_visible(False)
+    pygame.joystick.init()
+    game = Game(screen)
+    game.joys = [pygame.joystick.Joystick(i) for i in range(pygame.joystick.get_count())]
+    if START_MODE in ("1p", "cpu", "2p"):
+        game.mode = START_MODE
+        game.start_game()
+    game.run()
+
+
+if __name__ == "__main__":
+    main()
