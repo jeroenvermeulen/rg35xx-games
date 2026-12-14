@@ -3,8 +3,8 @@
 # without touching the game, its saves or its other files.
 #
 #   ./tools/update_cover.sh maplehop             # title screen, 1 second in
-#   ./tools/update_cover.sh snake 4.5            # 4.5 seconds in
-#   ./tools/update_cover.sh snake 20 "--demo --mode 1p"    # with game arguments
+#   ./tools/update_cover.sh neonsnake 4.5        # 4.5 seconds in
+#   ./tools/update_cover.sh neonsnake 20 "--demo --mode 1p"  # with game arguments
 #   KNULLI_HOST=root@game-joppe.local SSHPASS=... ./tools/update_cover.sh maplehop
 #
 # NAME is the folder in /userdata/roms/pygame. A copy of the game runs without a

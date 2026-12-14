@@ -64,13 +64,13 @@
         {
             "label": "Snake: windowed",
             "type": "shell",
-            "command": ".venv/bin/python snake/snake.pygame --windowed",
+            "command": ".venv/bin/python neonsnake/neonsnake.pygame --windowed",
             "problemMatcher": []
         },
         {
             "label": "Snake: windowed autoplay 10x speed",
             "type": "shell",
-            "command": ".venv/bin/python snake/snake.pygame --windowed --demo --mode 1p --speed 10",
+            "command": ".venv/bin/python neonsnake/neonsnake.pygame --windowed --demo --mode 1p --speed 10",
             "problemMatcher": []
         },        
         {

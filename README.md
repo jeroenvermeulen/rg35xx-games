@@ -431,8 +431,8 @@ Pocket Coder made it under **Tools**, as `tools/teletekst` with the launcher `to
 ```sh
 KNULLI_HOST=root@game-joppe.local SSHPASS="$(cat ~/.config/knulli/sshpass-225)" \
     ./tools/update_cover.sh maplehop       # the title screen, 1 second in
-./tools/update_cover.sh snake 4.5          # 4.5 seconds in
-./tools/update_cover.sh snake 20 "--demo --mode 1p"   # with arguments for the game
+./tools/update_cover.sh neonsnake 4.5      # 4.5 seconds in
+./tools/update_cover.sh neonsnake 20 "--demo --mode 1p"   # with arguments for the game
 ```
 
 It runs a temporary copy of the game on the device with [pocketcoder/headless.py](pocketcoder/headless.py), so nothing shows on the screen and the saves stay as they are. It then replaces `cover.png`, adds the image to the menu entry if it had none, and reloads the menu.
