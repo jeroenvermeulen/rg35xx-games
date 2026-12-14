@@ -5077,12 +5077,19 @@ class App:
         w = self.glyph_width(key)
         if key in ("A", "B", "X", "Y"):
             pygame.draw.circle(self.screen, fill, (x + 9, cy), 9)
-            self.text(key, 11, ink, (x + 9, cy + 1), "center", bold=True)
+            self.ink_center(key, 11, ink, pygame.Rect(x, cy - 9, 18, 18))
         else:
             rect = pygame.Rect(x, cy - 9, w, 18)
             pygame.draw.rect(self.screen, fill, rect, border_radius=9)
-            self.text(key, 10, ink, rect.center, "center", bold=True)
+            self.ink_center(key, 10, ink, rect)
         return w
+
+    def ink_center(self, key, size, color, box):
+        """Blit bold `key` so its visible letters (not the font box) are centred in `box`."""
+        surf = self.text_surf(str(key), size, color, True)
+        ink = surf.get_bounding_rect()
+        self.screen.blit(surf, (box.x + (box.w - ink.w) // 2 - ink.x,
+                                box.y + (box.h - ink.h) // 2 - ink.y))
 
     def hints(self, hints, x, cy, right=W - 12, size=12):
         """Draw (button, label) pairs from x; hints that don't fit are left out."""
