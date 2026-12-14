@@ -62,6 +62,18 @@
             "problemMatcher": []
         },
         {
+            "label": "Snake: windowed",
+            "type": "shell",
+            "command": ".venv/bin/python snake/snake.pygame --windowed",
+            "problemMatcher": []
+        },
+        {
+            "label": "Snake: windowed autoplay 10x speed",
+            "type": "shell",
+            "command": ".venv/bin/python snake/snake.pygame --windowed --demo --mode 1p --speed 10",
+            "problemMatcher": []
+        },        
+        {
             "label": "Retro Trivia: windowed (no --windowed flag; opens a screen-sized window)",
             "type": "shell",
             "command": ".venv/bin/python retrotrivia/retrotrivia.pygame",
