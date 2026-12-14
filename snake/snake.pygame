@@ -1,5 +1,15 @@
 #!/usr/bin/env python3
-# Neon Snake - made with Pocket Coder for the RG35XX (640x480)
+"""
+Neon Snake - made with Pocket Coder for the RG35XX (640x480).
+
+Command line:
+  --help                show this help and exit
+  --windowed            run in a window instead of fullscreen
+  --demo                the CPU steers every snake; hi-score is not saved;
+                        game overs are printed
+  --seed N              fixed random seed, for repeatable runs
+  --mode 1p|cpu|2p      skip the title screen and start this mode
+"""
 import array
 import math
 import os
@@ -16,24 +26,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 HISCORE_FILE = os.path.join(HERE, "hiscore.txt")
 
 
-def arg_value(name, default=None):
-    """Value after a command-line flag, e.g. --seed 4."""
-    if name in sys.argv:
-        i = sys.argv.index(name)
-        if i + 1 < len(sys.argv):
-            return sys.argv[i + 1]
-    return default
-
-
-# Test options:
-#   --demo            the CPU steers every snake; hi-score is not saved; game overs are printed
-#   --seed N          fixed random seed, for repeatable runs
-#   --mode 1p|cpu|2p  skip the title screen and start this mode
-#   --windowed        no fullscreen (desktop)
-DEMO = "--demo" in sys.argv
-START_MODE = arg_value("--mode")
-if arg_value("--seed") is not None:
-    random.seed(int(arg_value("--seed")))
+DEMO = False  # set by main() from --demo
 
 BTN = {3: "A", 4: "B", 5: "Y", 6: "X", 7: "L1", 8: "R1", 9: "SELECT",
        10: "START", 11: "MENU", 13: "L2", 14: "R2"}
@@ -214,6 +207,7 @@ def save_hiscore(v):
 class Game:
     def __init__(self, screen):
         self.screen = screen
+        self.display = None               # the window surface, when there is one
         self.clock = pygame.time.Clock()
         self.f_big = load_font(60)
         self.f_mid = load_font(30)
@@ -1041,6 +1035,8 @@ class Game:
                 self.hints([("A", "SELECT"), ("B", "MAIN MENU")], panel.bottom + 22, W // 2)
         if self.fade > 0:
             self.dim(int(255 * self.fade))
+        if self.display is not None:
+            self.display.blit(self.screen, (0, 0))
         pygame.display.flip()
 
 
@@ -1054,20 +1050,43 @@ class Game:
         pygame.quit()
 
 
-def main():
+def main(argv):
+    if "--help" in argv or "-h" in argv:
+        print(__doc__.strip())
+        return
+
+    def opt(name, default=None):
+        if name in argv:
+            i = argv.index(name)
+            if i + 1 < len(argv):
+                return argv[i + 1]
+        return default
+
+    global DEMO
+    DEMO = "--demo" in argv
+    seed = opt("--seed")
+    if seed is not None:
+        random.seed(int(seed))
+    start_mode = opt("--mode")
+
     pygame.mixer.pre_init(RATE, -16, 2, 512)
     pygame.init()
-    flags = 0 if "--windowed" in sys.argv else pygame.FULLSCREEN
-    screen = pygame.display.set_mode((W, H), flags)
+    flags = 0 if "--windowed" in argv else pygame.FULLSCREEN
+    display = pygame.display.set_mode((W, H), flags)
     pygame.mouse.set_visible(False)
+    # Desktop window surfaces (macOS) carry per-pixel alpha, and blitting
+    # antialiased text straight onto them paints the text as solid blocks.
+    # Draw on a plain surface instead and copy it over in one blit.
+    screen = pygame.Surface((W, H))
     pygame.joystick.init()
     game = Game(screen)
+    game.display = display
     game.joys = [pygame.joystick.Joystick(i) for i in range(pygame.joystick.get_count())]
-    if START_MODE in ("1p", "cpu", "2p"):
-        game.mode = START_MODE
+    if start_mode in ("1p", "cpu", "2p"):
+        game.mode = start_mode
         game.start_game()
     game.run()
 
 
 if __name__ == "__main__":
-    main()
+    main(sys.argv)
