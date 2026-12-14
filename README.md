@@ -301,14 +301,15 @@ On the keyboard screen, A types the highlighted key, B deletes (hold it and, aft
 
 What you send is kept in `words.json` in the config folder (its words, which word follows which, and the last 200 messages), so it carries over to new chats.
 
-**Language** in the settings picks the language you chat in: English or Dutch (Nederlands). It's English until you change it. In Dutch:
+**Language** in the settings picks the language of Pocket Coder: English or Dutch (Nederlands). It's English until you change it. In Dutch:
 
 - The suggestions, next-word guesses, autocorrect and ready-made prompts are Dutch, and the word guesser is told to guess in Dutch. English words still count as words, so "game over" isn't "fixed", but they rank below the Dutch ones. Two common words written as one ("balsnelheid") are left alone too.
 - The agent answers in Dutch, and gives a new game Dutch text on its screens. It keeps the language of a game that already exists.
 - The keyboard gets an **éë** key next to `#+=`, which opens a page of accented letters. You rarely need it: typing a word without its accents finds it ("ideee" offers "ideeën"), and autocorrect puts them in ("geinstalleerd" becomes "geïnstalleerd"). "een" stays as it is, with "één" on the bar. A capital ij becomes IJ ("IJs").
 - Pocket Coder learns from your Dutch messages separately, in `words-nl.json`.
+- The menus, settings, approval cards, button hints and status line are Dutch too. Error messages, such as those from an API, stay in English, and so does what the agent's tools report to the model.
 
-The menus, the approval cards and the error messages stay in English.
+The texts are in `UI_NL` in `pocketcoder.pygame`. A new text on a screen goes through `tr("...")` and needs a line there; a test names the ones that are missing.
 
 When the cursor rests between words for a moment, Pocket Coder also asks the word guesser for the next word, sending the draft and the last few thousand characters of the chat. By default that's Claude Haiku 5.5; **Word-guess API** below points it at a server of your own. Its guesses go first on the bar when they arrive (usually after about a second), so they follow the whole sentence and the conversation, and they still count as you start typing that word. While the bar is highlighted it doesn't change under you until the draft does. With Claude Haiku these requests cost little ($0.10 / $0.50 per million tokens; roughly a third of a cent per message) and are added to the cost in the top bar. **Word guesses** in the menu turns them off. Both switches are kept in `settings.json`.
 

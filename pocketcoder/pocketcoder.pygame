@@ -67,7 +67,8 @@ Settings: Language sets the language you chat in, English or Dutch
 (Nederlands): the word suggestions, autocorrect, word guesses and ready-made
 prompts, and what the agent answers in. In Dutch the keyboard gets a key for
 accents (éë), and words typed without theirs get them: "ideeen" becomes
-"ideeën". English words still count as words there. The menus stay English.
+"ideeën". English words still count as words there. The menus and approval
+cards are in that language too; error messages stay English.
 
 Command line:
   --help                show this help and exit
@@ -230,6 +231,22 @@ C_DEL = (255, 128, 120)
 
 
 # ---------------------------------------------------------------- helpers ----
+_ui = {}                       # the screens' texts in the language in use; empty: English
+
+
+def use_language(lang):
+    """The language of the screens from now on."""
+    global _ui
+    _ui = LANGUAGES[lang].ui
+
+
+def tr(text, **values):
+    """A text for the screen in the user's language, its {names} filled in. Never
+    for what goes to the model. Texts without a translation stay English."""
+    text = _ui.get(text, text)
+    return text.format(**values) if values else text
+
+
 def clamp(v, lo, hi):
     return max(lo, min(hi, v))
 
@@ -1266,7 +1283,7 @@ class Tools:
     # ---------------------------------------------------------- bash
     def bash(self, args):
         if args.get("restart"):
-            self.transcript.add("tool", "restart shell", status="ok", detail=[])
+            self.transcript.add("tool", tr("restart shell"), status="ok", detail=[])
             return "The shell was restarted. Each command runs in a fresh shell anyway.", False
         cmd = args.get("command")
         if not isinstance(cmd, str) or not cmd.strip():
@@ -1274,7 +1291,7 @@ class Tools:
         item = self.transcript.add("tool", "$ " + cmd.strip().split("\n")[0], status="run",
                                    detail=cmd.strip().split("\n")[1:4])
         if not is_safe_command(cmd, self.workspace, self.config_dir):
-            answer = self.ask("command", "Run this command?", cmd.strip().split("\n"))
+            answer = self.ask("command", tr("Run this command?"), cmd.strip().split("\n"))
             if answer == "no":
                 self.transcript.update(item, status="denied")
                 raise Denied()
@@ -1336,7 +1353,8 @@ class Tools:
 
     def view(self, path, view_range=None):
         real = self.resolve(path)
-        item = self.transcript.add("tool", "read " + self.rel(real), status="ok", detail=[])
+        item = self.transcript.add("tool", tr("read {file}", file=self.rel(real)),
+                                   status="ok", detail=[])
         if os.path.isdir(real):
             lines = []
             base = real.rstrip(os.sep).count(os.sep)
@@ -1351,15 +1369,15 @@ class Tools:
                 if len(lines) > 400:
                     lines.append("... (more files)")
                     break
-            self.transcript.update(item, note=f"{len(lines)} files")
+            self.transcript.update(item, note=tr("{n} files", n=len(lines)))
             return f"Files in {real} (2 levels):\n" + "\n".join(lines)
         if not os.path.exists(real):
-            self.transcript.update(item, status="err", note="not found")
+            self.transcript.update(item, status="err", note=tr("not found"))
             raise ValueError(f"{path} does not exist.")
         with open(real, "rb") as f:
             data = f.read(4 * 1024 * 1024)
         if b"\0" in data[:4096]:
-            self.transcript.update(item, note="binary")
+            self.transcript.update(item, note=tr("binary"))
             return f"{path} is a binary file of {os.path.getsize(real)} bytes."
         lines = data.decode("utf-8", "replace").split("\n")
         start, end = 1, len(lines)
@@ -1374,11 +1392,12 @@ class Tools:
             if start > len(lines):
                 raise ValueError(f"The file has only {len(lines)} lines.")
         body = "\n".join(f"{n:6}\t{lines[n - 1]}" for n in range(start, end + 1))
-        note = f"lines {start}-{end}" if view_range else f"{len(lines)} lines"
+        note = (tr("lines {a}-{b}", a=start, b=end) if view_range
+                else tr("{n} lines", n=len(lines)))
         if len(body) > VIEW_LIMIT:
             body = body[:VIEW_LIMIT] + ("\n... [cut: view a smaller line range with "
                                         "view_range]")
-            note += ", cut"
+            note += tr(", cut")
         self.transcript.update(item, note=note)
         return body
 
@@ -1417,9 +1436,8 @@ class Tools:
             raise ValueError(f"{path} is a folder.")
         exists = os.path.exists(real)
         n = text.count("\n") + 1
-        title = (f"Overwrite {self.rel(real)}?" if exists
-                 else f"Create {self.rel(real)}?")
-        preview = [f"{n} lines, {len(text.encode('utf-8'))} bytes"] + \
+        title = tr("Overwrite {file}?" if exists else "Create {file}?", file=self.rel(real))
+        preview = [tr("{n} lines, {size} bytes", n=n, size=len(text.encode("utf-8")))] + \
             ["+ " + line for line in text.split("\n")[:14]]
         self.check_self_edit(real, text)
         self._approve_edit(real, title, preview)
@@ -1428,8 +1446,9 @@ class Tools:
         with open(real, "w", encoding="utf-8") as f:
             f.write(text)
         self.backed_up.add(real)
-        self.transcript.add("tool", ("wrote " if exists else "created ") + self.rel(real),
-                            status="ok", detail=[], note=f"{n} lines")
+        self.transcript.add("tool", tr("wrote {file}" if exists else "created {file}",
+                                       file=self.rel(real)),
+                            status="ok", detail=[], note=tr("{n} lines", n=n))
         return f"{'Overwrote' if exists else 'Created'} {path} ({n} lines)."
 
     def _read_text(self, real, path):
@@ -1465,16 +1484,16 @@ class Tools:
                              f"{', '.join(lines)}); include more context so it is unique.")
         at = text.index(old)
         line_no = text[:at].count("\n") + 1
-        preview = [f"line {line_no}"] + ["- " + s for s in old.split("\n")[:8]] + \
+        preview = [tr("line {n}", n=line_no)] + ["- " + s for s in old.split("\n")[:8]] + \
             ["+ " + s for s in new.split("\n")[:8]]
         result = text[:at] + new + text[at + len(old):]
         self.check_self_edit(real, result)
-        self._approve_edit(real, f"Edit {self.rel(real)}?", preview)
+        self._approve_edit(real, tr("Edit {file}?", file=self.rel(real)), preview)
         self.backup(real)
         self._write_text(real, result)
         removed, added = old.count("\n") + 1, new.count("\n") + 1 if new else 0
-        self.transcript.add("tool", "edited " + self.rel(real), status="ok",
-                            detail=[], note=f"line {line_no}: -{removed} +{added}")
+        self.transcript.add("tool", tr("edited {file}", file=self.rel(real)), status="ok",
+                            detail=[], note=f"{tr('line {n}', n=line_no)}: -{removed} +{added}")
         lines = result.split("\n")
         lo = max(0, line_no - 4)
         hi = min(len(lines), line_no + new.count("\n") + 3)
@@ -1500,14 +1519,15 @@ class Tools:
             raise ValueError("insert_line must be a line number (0 = top).") from None
         if not 0 <= line <= len(lines):
             raise ValueError(f"insert_line must be between 0 and {len(lines)}.")
-        preview = [f"after line {line}"] + ["+ " + s for s in new.split("\n")[:14]]
+        preview = [tr("after line {n}", n=line)] + ["+ " + s for s in new.split("\n")[:14]]
         result = "\n".join(lines[:line] + new.split("\n") + lines[line:])
         self.check_self_edit(real, result)
-        self._approve_edit(real, f"Insert into {self.rel(real)}?", preview)
+        self._approve_edit(real, tr("Insert into {file}?", file=self.rel(real)), preview)
         self.backup(real)
         self._write_text(real, result)
-        self.transcript.add("tool", "edited " + self.rel(real), status="ok", detail=[],
-                            note=f"+{new.count(chr(10)) + 1} after line {line}")
+        self.transcript.add("tool", tr("edited {file}", file=self.rel(real)), status="ok",
+                            detail=[], note=f"+{new.count(chr(10)) + 1} "
+                                            + tr("after line {n}", n=line))
         return f"Inserted {new.count(chr(10)) + 1} lines after line {line} of {path}."
 
 
@@ -1661,7 +1681,7 @@ class Agent:
                 continue
             users = [i.get("text", "") for i in data.get("items") or []
                      if isinstance(i, dict) and i.get("kind") == "user"]
-            title = " ".join((users[0] if users else "(no messages)").split())
+            title = " ".join((users[0] if users else tr("(no messages)")).split())
             out.append({"path": path, "title": title, "when": when, "count": len(users)})
         return out
 
@@ -1819,7 +1839,7 @@ class Agent:
                     block.get("name"), "an edit")
             elif kind == "fallback":
                 to = (block.get("to") or {}).get("model", "another model")
-                self.transcript.add("info", f"Continuing on {to}.")
+                self.transcript.add("info", tr("Continuing on {model}.", model=to))
 
         def on_delta(index, block, kind, text):
             item = shown.get(index)
@@ -1884,7 +1904,7 @@ class Agent:
                     continue
                 if not uses:
                     if stop == "max_tokens":
-                        self.transcript.add("info", "The answer hit the length limit.")
+                        self.transcript.add("info", tr("The answer hit the length limit."))
                     break
                 if stop == "max_tokens":
                     results = [self.result(b, "Your output was cut off by max_tokens "
@@ -1906,18 +1926,19 @@ class Agent:
                 if self.cancel.is_set():
                     raise Cancelled()
                 if stopped:
-                    self.transcript.add("info", "Stopped. Tell the agent what to do instead.")
+                    self.transcript.add("info", tr("Stopped. Tell the agent what to do "
+                                                   "instead."))
                     break
             else:
-                self.transcript.add("info", f"Paused after {MAX_STEPS} steps. Send "
-                                    "\"continue\" to keep going.")
+                self.transcript.add("info", tr("Paused after {n} steps. Send \"continue\" "
+                                               "to keep going.", n=MAX_STEPS))
         except Cancelled:
-            self.transcript.add("info", "Stopped.")
+            self.transcript.add("info", tr("Stopped."))
         except ApiError as e:
             self.transcript.add("error", str(e))
             if e.status == 400 and not e.billing:
-                self.transcript.add("info", "If this keeps happening, start a new chat "
-                                    "from the menu.")
+                self.transcript.add("info", tr("If this keeps happening, start a new chat "
+                                               "from the menu."))
         except Exception as e:                       # never leave the UI stuck
             self.transcript.add("error", f"Something went wrong ({type(e).__name__}: {e}).")
             log(self.config_dir, traceback.format_exc())
@@ -3913,20 +3934,176 @@ QUICK_NL = [
     "Maak je laatste wijziging ongedaan.",
 ]
 
+MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+# What the screens say, in Dutch: the English text -> the Dutch one (see tr).
+UI_NL = {
+    # button hints and keys
+    "type": "typ", "delete": "wis", "space": "spatie", "word": "woord", "shift": "shift",
+    "send": "stuur", "stop": "stop", "page up": "pagina omhoog", "page down": "omlaag",
+    "newest": "nieuwste", "menu": "menu", "write": "schrijf", "allow": "toestaan",
+    "no": "nee", "allow all edits": "alle wijzigingen toestaan",
+    "allow all commands": "alle opdrachten toestaan", "continue": "verder",
+    "back": "terug", "change": "wijzig", "choose": "kies", "open": "open",
+    "save & back": "bewaar en terug", "done": "klaar", "cancel": "annuleer",
+    "restore": "herstel", "check again": "opnieuw kijken", "quit": "afsluiten",
+    "SPACE": "SPATIE", "DEL": "WIS", "SEND": "STUUR",
+    # the top bar, the status line and the chat
+    "low": "laag", "medium": "gemiddeld", "high": "hoog", "xhigh": "zeer hoog",
+    "edits": "wijzigen", "commands": "uitvoeren",
+    "Chat": "Chat", "Error": "Fout", "Setup": "Instellen", "Message": "Bericht",
+    "Thinking": "Denkt na", "Writing": "Schrijft", "Working": "Bezig",
+    "Stopping": "Stopt", "Waiting for you": "Wacht op jou",
+    "Preparing a command": "Bereidt een opdracht voor",
+    "Preparing an edit": "Bereidt een wijziging voor",
+    "context {n}k tokens ({pct}%)": "context {n}k tokens ({pct}%)",
+    "{n} lines up": "{n} regels omhoog", "(cut off)": "(afgebroken)",
+    "failed": "mislukt", "declined": "geweigerd",
+    "What should we build?": "Wat gaan we maken?",
+    "Ask the agent to explain, fix or change the games\n"
+    "in {folder}, or to make a new one.\n"
+    "You approve every change before it happens.":
+        "Laat de agent de games in {folder}\n"
+        "uitleggen, verbeteren of aanpassen, of een nieuwe maken.\n"
+        "Elke wijziging gebeurt pas als jij die goedkeurt.",
+    "write a message": "schrijf een bericht",
+    "No coding API yet: sending a message opens the Coding API screen":
+        "Nog geen API: een bericht sturen opent het scherm om er een te kiezen",
+    "Games here: {games}": "Games hier: {games}",
+    "Ask something...": "Vraag iets...",
+    "L1 / R1  earlier messages and ready-made prompts":
+        "L1 / R1  eerdere berichten en kant-en-klare vragen",
+    "restart shell": "shell herstarten", "read {file}": "gelezen: {file}",
+    "wrote {file}": "overschreven: {file}", "created {file}": "gemaakt: {file}",
+    "edited {file}": "gewijzigd: {file}", "{n} files": "{n} bestanden",
+    "not found": "niet gevonden", "binary": "binair", "lines {a}-{b}": "regels {a}-{b}",
+    "{n} lines": "{n} regels", ", cut": ", ingekort",
+    "Continuing on {model}.": "Gaat verder met {model}.",
+    "The answer hit the length limit.": "Het antwoord was te lang en is afgebroken.",
+    "Stopped. Tell the agent what to do instead.":
+        "Gestopt. Vertel de agent wat je wel wilt.",
+    "Paused after {n} steps. Send \"continue\" to keep going.":
+        "Gepauzeerd na {n} stappen. Stuur \"ga verder\" om door te gaan.",
+    "Stopped.": "Gestopt.",
+    "If this keeps happening, start a new chat from the menu.":
+        "Blijft dit gebeuren, begin dan een nieuwe chat via het menu.",
+    # approval cards
+    "Run this command?": "Deze opdracht uitvoeren?", "Edit {file}?": "Wijzigen: {file}?",
+    "Overwrite {file}?": "Overschrijven: {file}?", "Create {file}?": "Nieuw bestand: {file}?",
+    "Insert into {file}?": "Invoegen in {file}?", "line {n}": "regel {n}",
+    "after line {n}": "na regel {n}", "{n} lines, {size} bytes": "{n} regels, {size} bytes",
+    "... {n} more lines": "... nog {n} regels",
+    # messages at the bottom
+    "Stop the agent first (B).": "Stop eerst de agent (B).",
+    "The agent is still working. B stops it.": "De agent is nog bezig. B stopt hem.",
+    "{name} needs a server URL.": "{name} heeft een server-URL nodig.",
+    "{name} needs an API key.": "{name} heeft een API-sleutel nodig.",
+    "Opening the Coding API screen.": "Het scherm daarvoor gaat open.",
+    "Word guesses stopped: {why}": "AI-woordsuggesties gestopt: {why}",
+    "No fallback version saved yet.": "Er is nog geen reserveversie bewaard.",
+    "Could not restore: {why}": "Herstellen is niet gelukt: {why}",
+    "Restored, but starting again failed. X tries once more.":
+        "Hersteld, maar opnieuw starten mislukte. X probeert het nog eens.",
+    "Type something first, or pick a prompt with L1 / R1.":
+        "Typ eerst iets, of kies een vraag met L1 / R1.",
+    "Chat continued": "Je gaat verder met deze chat",
+    "Could not open that chat.": "Die chat kan niet worden geopend.",
+    # the menu and the past chats
+    "MENU": "MENU", "Back to the keyboard": "Terug naar het toetsenbord",
+    "keep writing your message": "verder schrijven aan je bericht",
+    "Back to the chat": "Terug naar de chat", "read the conversation": "het gesprek lezen",
+    "Write a message": "Schrijf een bericht",
+    "open the message screen": "opent het toetsenbord", "New chat": "Nieuwe chat",
+    "this one goes to the past chats": "deze gaat naar de eerdere chats",
+    "Past chats": "Eerdere chats",
+    "the last {n}, to continue one": "de laatste {n}, om mee verder te gaan",
+    "Settings": "Instellingen",
+    "language, effort, approvals, word guesses, APIs":
+        "taal, denkwerk, toestemming, suggesties, API's",
+    "Quit": "Afsluiten", "the chat is saved": "de chat wordt bewaard",
+    "No past chats yet. New chat in the menu keeps this one here.":
+        "Nog geen eerdere chats. Nieuwe chat in het menu bewaart deze hier.",
+    "A continues a chat; this one is kept too":
+        "A gaat verder met een chat; de huidige blijft ook bewaard",
+    "(no messages)": "(geen berichten)", "{n} message": "{n} bericht",
+    "{n} messages": "{n} berichten",
+    "Jan": "jan", "Feb": "feb", "Mar": "mrt", "Apr": "apr", "May": "mei", "Jun": "jun",
+    "Jul": "jul", "Aug": "aug", "Sep": "sep", "Oct": "okt", "Nov": "nov", "Dec": "dec",
+    # the settings
+    "Every setting in one place": "Alle instellingen bij elkaar", "on": "aan", "off": "uit",
+    "Coding API": "API voor programmeren",
+    "coding runs on {name}": "programmeren gaat via {name}",
+    "Word-guess API": "API voor woordsuggesties",
+    "guesses come from {name}": "suggesties komen van {name}",
+    "Effort": "Denkwerk",
+    "left / right: how hard Claude thinks": "links / rechts: hoe diep Claude nadenkt",
+    "Allow all edits": "Alle wijzigingen toestaan",
+    "skip the approval card for file changes": "niet meer vragen bij wijzigingen in bestanden",
+    "Allow all commands": "Alle opdrachten toestaan",
+    "skip the approval card for commands": "niet meer vragen bij opdrachten",
+    "Language": "Taal",
+    "for the menus, the keyboard's words, the prompts and the agent's answers":
+        "van de menu's, de woorden, de kant-en-klare vragen en de antwoorden",
+    "Word guesses": "AI-woordsuggesties",
+    "the Word-guess API's provider guesses the next word":
+        "de API voor woordsuggesties raadt het volgende woord",
+    "Autocorrect": "Autocorrectie",
+    "a space fixes the gold word; B right after undoes it":
+        "een spatie zet het gouden woord erin; B direct erna maakt dat ongedaan",
+    # the API screens
+    "Provider": "Aanbieder", "provider": "aanbieder", "models": "modellen",
+    "Server URL": "Server-URL", "API key": "API-sleutel", "Model": "Model",
+    "Claude": "Claude", "OpenAI": "OpenAI", "Custom 1": "Eigen server 1",
+    "Custom 2": "Eigen server 2", "Custom 3": "Eigen server 3",
+    "Custom 4": "Eigen server 4", "Custom 5": "Eigen server 5",
+    "(no server URL yet)": "(nog geen server-URL)", "(not set)": "(niet ingevuld)",
+    "(empty: {model})": "(leeg: {model})", "(pick from the server)": "(kies uit de lijst)",
+    "Guesses come from this provider, with its own key and model:":
+        "Suggesties komen van deze aanbieder, met een eigen sleutel en model:",
+    "Coding runs on this provider, with its own key and model:":
+        "Programmeren gaat via deze aanbieder, met een eigen sleutel en model:",
+    "OpenRouter: the {n} most used, then the rest by name":
+        "OpenRouter: de {n} meest gebruikte, dan de rest op naam",
+    "Loading models from {name}": "Modellen ophalen bij {name}",
+    "The server lists no models.": "De server geeft geen modellen op.",
+    "A: type the model name by hand": "A: typ zelf de naam van het model",
+    # the setup screen
+    "No API configured yet": "Nog geen API ingesteld",
+    "Pocket Coder needs a provider to code with: Claude,\n"
+    "OpenAI, or a server of your own (Custom 1-5). A opens the\n"
+    "Coding API screen to pick one and set its key and model.":
+        "Pocket Coder heeft een aanbieder nodig: Claude, OpenAI of\n"
+        "een eigen server. A opent het scherm om er een te kiezen\n"
+        "en de sleutel en het model in te vullen.",
+    "With Claude, type its key into the Coding API\n"
+    "screen's key field (A opens it from here). The\n"
+    "key is kept in settings.json, in plain text.":
+        "Voor Claude typ je de sleutel bij API-sleutel in dat\n"
+        "scherm (A opent het). De sleutel wordt leesbaar\n"
+        "bewaard in settings.json.",
+    "A server of your own needs no key.\n\n"
+    "With Claude, usage is billed to that key: the top bar shows\n"
+    "what this chat has cost so far. A server that reports what\n"
+    "requests cost is tracked too; the others show $0.00.":
+        "Een eigen server heeft geen sleutel nodig.\n\n"
+        "Bij Claude betaal je voor het gebruik: bovenin staat wat\n"
+        "deze chat tot nu toe kost. Geeft een server zelf de kosten\n"
+        "door, dan tellen die ook mee; anders staat er $0.00.",
+}
+
 # The languages to chat in (Settings: Language): the suggestions' built-in words, the
 # ready-made prompts, and what the agent and the word guesser are told about it.
 Language = collections.namedtuple("Language", "key name common app next_words fallback "
-                                  "contractions bare_fixes spelling stop quick agent_note guess_note")
+                                  "contractions bare_fixes spelling stop quick agent_note guess_note ui")
 LANGUAGES = {
     "en": Language("en", "English", COMMON_WORDS, [], NEXT_WORDS, MID_FALLBACK,
-                   CONTRACTIONS, BARE_FIXES, {}, PHRASE_STOP, QUICK, "", ""),
+                   CONTRACTIONS, BARE_FIXES, {}, PHRASE_STOP, QUICK, "", "", {}),
     "nl": Language("nl", "Nederlands", COMMON_WORDS_NL, APP_WORDS_NL, NEXT_WORDS_NL,
                    ("de", "het", "een"), CONTRACTIONS_NL, BARE_FIXES_NL, SPELLING_NL,
                    PHRASE_STOP_NL, QUICK_NL,
                    " (they set Pocket Coder to Dutch, so use Dutch unless they clearly "
                    "write in another language)",
                    " The user chats in Dutch, with English words for some game and "
-                   "programming terms."),
+                   "programming terms.", UI_NL),
 }
 
 DEMO_ITEMS = [
@@ -4006,6 +4183,7 @@ class App:
         self.gmodel_sel = 0
         self.allow_all_dirty = False
         self.load_settings()
+        use_language(self.settings["language"])
         self.words = self.make_words()
         self.kb.accent_key = self.settings["language"] != "en"
         self.field = Draft(self.words)     # the message being written
@@ -4091,18 +4269,23 @@ class App:
         self.agent.price = PRICE if self.settings["code_provider"] == "claude" \
             else (0.0, 0.0, 0.0, 0.0)
 
+    @staticmethod
+    def provider_needs(prov):
+        """What a provider that isn't ready yet is missing."""
+        return tr("{name} needs a server URL." if prov.startswith("custom")
+                  else "{name} needs an API key.", name=tr(PROVIDER_NAMES[prov]))
+
     def retarget_agent(self):
         """The Coding API settings changed: point the agent at them."""
         a = self.agent
         if a is None:
             return
         if a.running:
-            self.say("Stop the agent first (B).")
+            self.say(tr("Stop the agent first (B)."))
             return
         prov = self.settings["code_provider"]
         if not self.provider_ready(prov):     # keep the old API until it is set up
-            self.say(f"{PROVIDER_NAMES[prov]} needs "
-                     + ("a server URL." if prov.startswith("custom") else "an API key."))
+            self.say(self.provider_needs(prov))
             return
         a.api = self.make_api()
         if prov == "claude":
@@ -4128,6 +4311,8 @@ class App:
         """Chat in another language from now on; the draft and the chat stay."""
         self.settings["language"] = lang
         self.save_settings()
+        use_language(lang)
+        self.rows_cache.clear()
         self.words = self.make_words()
         self.field.use_words(self.words)
         self.refresh_words()
@@ -4145,7 +4330,7 @@ class App:
         provider that isn't ready yet: no guesses."""
         def stopped(why):                     # runs on the guesser's thread
             log(self.config_dir, "Word guesses stopped: " + why)
-            self.toast = ("Word guesses stopped: " + why, time.time() + 8)
+            self.toast = (tr("Word guesses stopped: {why}", why=why), time.time() + 8)
         prov = self.settings["guess_provider"]
         if not self.provider_ready(prov):
             self.guesser = None
@@ -4311,6 +4496,7 @@ class App:
 
     def hints(self, hints, x, cy, right=W - 12):
         for key, label in hints:
+            label = tr(label)
             w = self.glyph_width(key) + 5 + self.font(12).size(label)[0]
             if x + w > right:
                 break
@@ -4344,7 +4530,7 @@ class App:
         edge = W - 12
         if self.agent:
             shown = shown_cost(self.agent.cost, self.agent.tokens)
-            pill = f"{self.agent.effort}  ·  {shown}"
+            pill = f"{tr(self.agent.effort)}  ·  {shown}"
             w = self.font(12, True).size(pill)[0] + 22
             rect = pygame.Rect(edge - w, TOP_H // 2 - 11, w, 22)
             pygame.draw.rect(s, C_PANEL, rect, border_radius=11)
@@ -4354,7 +4540,7 @@ class App:
             flags = [f for f, on in (("edits", self.agent.auto_edits),
                                      ("commands", self.agent.auto_commands)) if on]
             if flags:
-                edge = self.text("auto: " + "+".join(flags), 11, C_GOLD,
+                edge = self.text("auto: " + "+".join(tr(f) for f in flags), 11, C_GOLD,
                                  (edge, TOP_H // 2), "midright").x - 10
         if crumb:
             x = self.text("/", 15, C_DIM2, (x + 10, TOP_H // 2), "midleft").right
@@ -4402,11 +4588,11 @@ class App:
         elif kind == "assistant":
             rows = self.markdown_rows(text)
             if item.get("cut"):
-                rows.append(("(cut off)", "dim"))
+                rows.append((tr("(cut off)"), "dim"))
         elif kind == "think":
             t = " ".join(text.split())
             if not t:
-                t = "Thinking..."
+                t = tr("Thinking") + "..."
             elif not item.get("done") and not item.get("cut"):
                 t = "..." + t[-160:] if len(t) > 160 else t
             rows.append((ellipsize(self.font(13), "* " + t, CHAT_W - 10), "think"))
@@ -4414,8 +4600,8 @@ class App:
             status = item.get("status", "ok")
             note = item.get("note", "")
             title = item.get("text", "")
-            tag = {"ok": "", "err": "  failed", "denied": "  declined", "run": "  ..."}[
-                status if status in ("ok", "err", "denied", "run") else "ok"]
+            tag = {"err": "  " + tr("failed"), "denied": "  " + tr("declined"),
+                   "run": "  ..."}.get(status, "")
             room = CHAT_W - 24 - (self.font(12).size(note)[0] + 12 if note else 0)
             rows.append((ellipsize(mono, title, room) + tag,
                          "tool_" + (status if status in ("err", "denied") else "ok"), note))
@@ -4609,7 +4795,7 @@ class App:
         again, so a broken edit can't keep Pocket Coder from working."""
         fb = self.fallback_path()
         if not os.path.isfile(fb):
-            self.say("No fallback version saved yet.")
+            self.say(tr("No fallback version saved yet."))
             return
         try:
             dest = os.path.join(self.config_dir, "backups",
@@ -4618,16 +4804,16 @@ class App:
             shutil.copyfile(SELF_PATH, dest)      # the broken version, kept
             shutil.copyfile(fb, SELF_PATH)
         except OSError as e:
-            self.say("Could not restore: " + str(e))
+            self.say(tr("Could not restore: {why}", why=e))
             return
         log(self.config_dir, "restored the fallback version over " + SELF_PATH)
         try:
             os.execv(sys.executable, [sys.executable] + sys.argv)
         except OSError:
-            self.say("Restored, but starting again failed. X tries once more.")
+            self.say(tr("Restored, but starting again failed. X tries once more."))
 
     def draw_error(self):
-        self.chrome("Error")
+        self.chrome(tr("Error"))
         lines = [l for l in self.err_text.strip().split("\n") if l.strip()][-16:]
         f = self.font(12)
         y = TOP_H + 12
@@ -4687,7 +4873,7 @@ class App:
             self.snd.play("back")
         if i.hit("a", "start"):
             if a.running:
-                self.say("The agent is still working. B stops it.")
+                self.say(tr("The agent is still working. B stops it."))
             else:
                 self.open_compose()
         if i.hit("select", "menu"):
@@ -4717,7 +4903,7 @@ class App:
         self.guess_context = chat[-GUESS_CONTEXT:]
 
     def draw_chat(self):
-        self.chrome("Chat", bar=(0, 0, 0))
+        self.chrome(tr("Chat"), bar=(0, 0, 0))
         rows = self.all_rows()
         if not rows:
             self.draw_empty()
@@ -4733,25 +4919,25 @@ class App:
 
     def draw_empty(self):
         cx = W // 2
-        self.text("What should we build?", 22, C_TEXT, (cx, 120), "center", bold=True)
-        lines = ["Ask the agent to explain, fix or change the games",
-                 f"in {self.workspace}, or to make a new one.",
-                 "You approve every change before it happens."]
-        for n, line in enumerate(lines):
+        self.text(tr("What should we build?"), 22, C_TEXT, (cx, 120), "center", bold=True)
+        lines = tr("Ask the agent to explain, fix or change the games\n"
+                   "in {folder}, or to make a new one.\n"
+                   "You approve every change before it happens.", folder=self.workspace)
+        for n, line in enumerate(lines.split("\n")):
             self.text(line, 14, C_DIM, (cx, 160 + n * 22), "center")
         rect = pygame.Rect(cx - 150, 250, 300, 44)
         pygame.draw.rect(self.screen, C_SEL, rect, border_radius=12)
         pygame.draw.rect(self.screen, C_ACCENT, rect, 2, border_radius=12)
         self.glyph("A", rect.x + 70, rect.centery)
-        self.text("write a message", 15, C_TEXT, (rect.x + 96, rect.centery), "midleft",
+        self.text(tr("write a message"), 15, C_TEXT, (rect.x + 96, rect.centery), "midleft",
                   bold=True)
         prov = self.settings["code_provider"]
         if not self.provider_ready(prov):
-            self.text("No coding API yet: sending a message opens the "
-                      "Coding API screen", 13, C_GOLD, (cx, 308), "center")
+            self.text(tr("No coding API yet: sending a message opens the "
+                         "Coding API screen"), 13, C_GOLD, (cx, 308), "center")
         if self.games:
             shown = ", ".join(self.games[:6]) + (" ..." if len(self.games) > 6 else "")
-            self.text(ellipsize(self.font(13), "Games here: " + shown, W - 60), 13,
+            self.text(ellipsize(self.font(13), tr("Games here: {games}", games=shown), W - 60), 13,
                       C_DIM2, (cx, 330), "center")
 
     def draw_status(self):
@@ -4764,14 +4950,15 @@ class App:
                 pygame.draw.circle(self.screen, scale_col(C_CLAY, 0.25 + 0.75 * n / 6),
                                    (cx + int(7 * math.cos(ang)),
                                     y + STATUS_H // 2 + int(7 * math.sin(ang))), 2)
-            self.text(ellipsize(self.font(13), a.status or "Working", 380), 13, C_CLAY,
+            self.text(ellipsize(self.font(13), tr(a.status or "Working"), 380), 13, C_CLAY,
                       (cx + 18, y + STATUS_H // 2), "midleft", bold=True)
         elif a.last_input:
             pct = a.last_input / 1_000_000 * 100
-            self.text(f"context {a.last_input // 1000}k tokens ({pct:.0f}%)", 12, C_DIM2,
+            self.text(tr("context {n}k tokens ({pct}%)", n=a.last_input // 1000,
+                         pct=f"{pct:.0f}"), 12, C_DIM2,
                       (CHAT_X + 4, y + STATUS_H // 2), "midleft")
         if self.scroll:
-            self.text(f"{self.scroll} lines up", 12, C_DIM2, (W - 16, y + STATUS_H // 2),
+            self.text(tr("{n} lines up", n=self.scroll), 12, C_DIM2, (W - 16, y + STATUS_H // 2),
                       "midright")
 
     # ---------------------------------------------------------- compose
@@ -4926,13 +5113,11 @@ class App:
 
     def send(self):
         if not self.draft.strip():
-            self.say("Type something first, or pick a prompt with L1 / R1.")
+            self.say(tr("Type something first, or pick a prompt with L1 / R1."))
             return
         prov = self.settings["code_provider"]
         if not self.provider_ready(prov):     # no key yet: set one up right here
-            self.say(PROVIDER_NAMES[prov] + " needs "
-                     + ("a server URL." if prov.startswith("custom") else "an API key.")
-                     + " Opening the Coding API screen.")
+            self.say(self.provider_needs(prov) + " " + tr("Opening the Coding API screen."))
             self.open_capi()
             self.api_back = "compose"         # the draft waits for the key
             return
@@ -4948,7 +5133,7 @@ class App:
     def draw_compose(self):
         # the crumb carries the quick prompt's place and, near the limit, the length
         prompts = self.quick_prompts()
-        crumb = "Message"
+        crumb = tr("Message")
         if self.quick >= 0 and prompts:
             crumb += f"  ·  prompt {self.quick % len(prompts) + 1}/{len(prompts)}"
         if len(self.draft) >= MAX_DRAFT * 0.9:
@@ -4973,8 +5158,8 @@ class App:
                 cx = box.x + 14 + f.size(self.draft[a:self.cursor])[0] + 1
                 pygame.draw.rect(s, C_ACCENT, (cx, box.y + 10 + (at - top) * 22, 2, 19))
         else:
-            self.text("Ask something...", 17, C_DIM2, (box.x + 14, box.y + 10))
-            self.text("L1 / R1  earlier messages and ready-made prompts", 12, C_DIM2,
+            self.text(tr("Ask something..."), 17, C_DIM2, (box.x + 14, box.y + 10))
+            self.text(tr("L1 / R1  earlier messages and ready-made prompts"), 12, C_DIM2,
                       (box.x + 14, box.bottom - 10), "bottomleft")
         # the bars: best word in the middle; Y takes it, the thin line above
         # offers the next words as phrases, each in its own box
@@ -5042,7 +5227,7 @@ class App:
                             C_KEYBG)
                     pygame.draw.rect(s, fill, rect, border_radius=8)
                     color = C_DIM if special else C_TEXT2
-                label = kb.label(key)
+                label = tr(kb.label(key)) if special else kb.label(key)
                 self.text(label, 11 if special else 17, color, rect.center, "center",
                           bold=True)
 
@@ -5097,7 +5282,8 @@ class App:
                 lines.append(ellipsize(mono, line.replace("\t", "    "), code.w - 20))
         max_lines = (bottom - y) // 17
         if len(lines) > max_lines:
-            lines = lines[:max_lines - 1] + [f"... {len(lines) - max_lines + 1} more lines"]
+            lines = lines[:max_lines - 1] + [
+                tr("... {n} more lines", n=len(lines) - max_lines + 1)]
         for line in lines:
             color = (C_ADD if line.startswith("+ ") else C_DEL if line.startswith("- ")
                      else C_GOLD if req["kind"] == "command" else C_DIM)
@@ -5111,15 +5297,16 @@ class App:
     def menu_items(self):
         items = []
         if self.menu_return == "compose":
-            items.append(("back", "Back to the keyboard", "keep writing your message"))
-        items.append(("chat", "Back to the chat", "read the conversation"))
+            items.append(("back", tr("Back to the keyboard"),
+                          tr("keep writing your message")))
+        items.append(("chat", tr("Back to the chat"), tr("read the conversation")))
         if self.menu_return != "compose":
-            items.append(("write", "Write a message", "open the message screen"))
+            items.append(("write", tr("Write a message"), tr("open the message screen")))
         return items + [
-            ("new", "New chat", "this one goes to the past chats"),
-            ("past", "Past chats", f"the last {Agent.PAST_MAX}, to continue one"),
-            ("settings", "Settings", "effort, approvals, word guesses, APIs"),
-            ("quit", "Quit", "the chat is saved"),
+            ("new", tr("New chat"), tr("this one goes to the past chats")),
+            ("past", tr("Past chats"), tr("the last {n}, to continue one", n=Agent.PAST_MAX)),
+            ("settings", tr("Settings"), tr("language, effort, approvals, word guesses, APIs")),
+            ("quit", tr("Quit"), tr("the chat is saved")),
         ]
 
     def handle_menu(self):
@@ -5145,7 +5332,7 @@ class App:
             self.state = "chat"
         elif key == "write":
             if a.running:
-                self.say("The agent is still working. B stops it.")
+                self.say(tr("The agent is still working. B stops it."))
                 self.state = "chat"
             else:
                 self.open_compose()
@@ -5155,15 +5342,15 @@ class App:
                 self.scroll = 0
                 self.rows_cache.clear()
                 self.state = "chat"
-                self.say("New chat", "ok")
+                self.say(tr("New chat"), "ok")
             else:
-                self.say("Stop the agent first (B).")
+                self.say(tr("Stop the agent first (B)."))
         elif key == "settings":
             self.open_settings()
             return
         elif key == "past":
             if a.running:
-                self.say("Stop the agent first (B).")
+                self.say(tr("Stop the agent first (B)."))
                 return
             self.past = a.past_chats()
             self.past_sel = 0
@@ -5194,15 +5381,15 @@ class App:
                 self.rows_cache.clear()
                 self.refresh_words()
                 self.state = "chat"
-                self.say("Chat continued", "ok")
+                self.say(tr("Chat continued"), "ok")
             else:
-                self.say("Could not open that chat.")
+                self.say(tr("Could not open that chat."))
 
     def draw_past(self):
-        self.chrome("Past chats")
+        self.chrome(tr("Past chats"))
         s = self.screen
         if not self.past:
-            self.text("No past chats yet. New chat in the menu keeps this one here.",
+            self.text(tr("No past chats yet. New chat in the menu keeps this one here."),
                       14, C_DIM, (W // 2, H // 2), "center")
             self.footer([("B", "back")])
             return
@@ -5210,7 +5397,7 @@ class App:
         box = pygame.Rect(16, TOP_H + 10, W - 32, 34 + len(self.past) * pitch + 6)
         pygame.draw.rect(s, C_PANEL, box, border_radius=12)
         pygame.draw.rect(s, C_LINE, box, 1, border_radius=12)
-        self.text("A continues a chat; this one is kept too", 13, C_DIM2,
+        self.text(tr("A continues a chat; this one is kept too"), 13, C_DIM2,
                   (box.x + 14, box.y + 10))
         for n, chat in enumerate(self.past):
             r = pygame.Rect(box.x + 10, box.y + 30 + n * pitch, box.w - 20, pitch - 4)
@@ -5219,8 +5406,11 @@ class App:
                 pygame.draw.rect(s, C_ACCENT, r, 2, border_radius=9)
             self.text(ellipsize(self.font(15, True), chat["title"], r.w - 28), 15, C_TEXT,
                       (r.x + 14, r.y + 3), bold=True)
-            sub = time.strftime("%d %b %H:%M", time.localtime(chat["when"]))
-            sub += f"  ·  {chat['count']} message" + ("" if chat["count"] == 1 else "s")
+            when = time.localtime(chat["when"])
+            sub = (f"{when.tm_mday:02d} {tr(MONTHS[when.tm_mon - 1])} "
+                   f"{when.tm_hour:02d}:{when.tm_min:02d}  ·  "
+                   + tr("{n} message" if chat["count"] == 1 else "{n} messages",
+                        n=chat["count"]))
             self.text(sub, 12, C_DIM, (r.x + 14, r.y + pitch // 2))
         self.footer([("A", "continue"), ("B", "back")])
 
@@ -5230,23 +5420,25 @@ class App:
         word-guessing settings and both API screens."""
         st = self.settings
         a = self.agent
+        def switch(on):
+            return tr("on") if on else tr("off")
         return [
-            ("capi", "Coding API",
-             f"coding runs on {PROVIDER_NAMES[st['code_provider']]}"),
-            ("gapi", "Word-guess API",
-             f"guesses come from {PROVIDER_NAMES[st['guess_provider']]}"),
-            ("effort", f"Effort: {a.effort if a else DEFAULT_EFFORT}",
-             "left / right: how hard Claude thinks"),
-            ("edits", f"Allow all edits: {'on' if a and a.auto_edits else 'off'}",
-             "skip the approval card for file changes"),
-            ("commands", f"Allow all commands: {'on' if a and a.auto_commands else 'off'}",
-             "skip the approval card for commands"),
-            ("language", f"Language: {LANGUAGES[st['language']].name}",
-             "the keyboard's words, the prompts and the agent's answers"),
-            ("guesses", f"Word guesses: {'on' if st['word_guesses'] else 'off'}",
-             "the Word-guess API's provider guesses the next word"),
-            ("autocorrect", f"Autocorrect: {'on' if st['autocorrect'] else 'off'}",
-             "a space fixes the gold word; B right after undoes it"),
+            ("capi", tr("Coding API"),
+             tr("coding runs on {name}", name=tr(PROVIDER_NAMES[st["code_provider"]]))),
+            ("gapi", tr("Word-guess API"),
+             tr("guesses come from {name}", name=tr(PROVIDER_NAMES[st["guess_provider"]]))),
+            ("effort", tr("Effort") + ": " + tr(a.effort if a else DEFAULT_EFFORT),
+             tr("left / right: how hard Claude thinks")),
+            ("edits", tr("Allow all edits") + ": " + switch(a and a.auto_edits),
+             tr("skip the approval card for file changes")),
+            ("commands", tr("Allow all commands") + ": " + switch(a and a.auto_commands),
+             tr("skip the approval card for commands")),
+            ("language", tr("Language") + ": " + LANGUAGES[st["language"]].name,
+             tr("for the menus, the keyboard's words, the prompts and the agent's answers")),
+            ("guesses", tr("Word guesses") + ": " + switch(st["word_guesses"]),
+             tr("the Word-guess API's provider guesses the next word")),
+            ("autocorrect", tr("Autocorrect") + ": " + switch(st["autocorrect"]),
+             tr("a space fixes the gold word; B right after undoes it")),
         ]
 
     def open_settings(self):
@@ -5305,14 +5497,14 @@ class App:
         self.snd.play("ok")
 
     def draw_settings(self):
-        self.chrome("Settings")
+        self.chrome(tr("Settings"))
         s = self.screen
         items = self.settings_items()
         pitch = 40
         box = pygame.Rect(16, TOP_H + 10, W - 32, 34 + len(items) * pitch + 6)
         pygame.draw.rect(s, C_PANEL, box, border_radius=12)
         pygame.draw.rect(s, C_LINE, box, 1, border_radius=12)
-        self.text("Every setting in one place", 13, C_DIM2, (box.x + 14, box.y + 10))
+        self.text(tr("Every setting in one place"), 13, C_DIM2, (box.x + 14, box.y + 10))
         for n, (key, label, sub) in enumerate(items):
             r = pygame.Rect(box.x + 10, box.y + 30 + n * pitch, box.w - 20, pitch - 4)
             if n == self.set_sel:
@@ -5337,7 +5529,7 @@ class App:
         rect = pygame.Rect(110, top, W - 220, height)
         pygame.draw.rect(s, C_PANEL, rect, border_radius=14)
         pygame.draw.rect(s, C_LINE, rect, 1, border_radius=14)
-        title = "MENU"
+        title = tr("MENU")
         self.text(title, 12, C_DIM, (rect.x + 20, rect.y + 14), bold=True)
         for n, (key, label, sub) in enumerate(items):
             r = pygame.Rect(rect.x + 10, rect.y + 34 + n * pitch, rect.w - 20, pitch - 4)
@@ -5355,11 +5547,11 @@ class App:
         providers only), its key, and this screen's model for it."""
         kind = self.api_kind
         prov = self.settings[kind + "_provider"]
-        fields = [(kind + "_provider", "Provider")]
+        fields = [(kind + "_provider", tr("Provider"))]
         if prov.startswith("custom"):
-            fields.append((prov + "_url", "Server URL"))
-        fields.append((prov + "_key", "API key"))
-        fields.append((kind + "_" + prov + "_model", "Model"))
+            fields.append((prov + "_url", tr("Server URL")))
+        fields.append((prov + "_key", tr("API key")))
+        fields.append((kind + "_" + prov + "_model", tr("Model")))
         return fields
 
     def api_state(self):
@@ -5509,17 +5701,17 @@ class App:
             return "api.anthropic.com"
         if prov == "openai":
             return "api.openai.com"
-        return self.settings[prov + "_url"] or "(no server URL yet)"
+        return self.settings[prov + "_url"] or tr("(no server URL yet)")
 
     def draw_gproviders(self):
         kind = self.api_kind
-        title = "Word guesses / provider" if kind == "guess" else "Coding API / provider"
-        self.chrome(title)
+        title = tr("Word guesses" if kind == "guess" else "Coding API")
+        self.chrome(title + " / " + tr("provider"))
         s = self.screen
         rect = pygame.Rect(110, TOP_H + 12, W - 220, H - FOOT_H - TOP_H - 32)
         pygame.draw.rect(s, C_PANEL, rect, border_radius=14)
         pygame.draw.rect(s, C_LINE, rect, 1, border_radius=14)
-        self.text("Provider", 12, C_DIM, (rect.x + 20, rect.y + 14), bold=True)
+        self.text(tr("Provider"), 12, C_DIM, (rect.x + 20, rect.y + 14), bold=True)
         mono = self.font(12, mono=True)
         for n, prov in enumerate(PROVIDERS):
             r = pygame.Rect(rect.x + 10, rect.y + 32 + n * 38, rect.w - 20, 34)
@@ -5528,7 +5720,7 @@ class App:
                 pygame.draw.rect(s, C_SEL, r, border_radius=8)
                 pygame.draw.rect(s, C_ACCENT, r, 2, border_radius=8)
             mark = "  ←" if prov == self.settings[kind + "_provider"] else ""
-            self.text(ellipsize(self.font(14), PROVIDER_NAMES[prov] + mark, r.w - 16),
+            self.text(ellipsize(self.font(14), tr(PROVIDER_NAMES[prov]) + mark, r.w - 16),
                       14, C_TEXT if sel else C_TEXT2, (r.x + 10, r.y + 2))
             self.text(ellipsize(mono, self.provider_hint(prov), r.w - 16), 12,
                       C_DIM, (r.x + 10, r.y + 19), mono=True)
@@ -5589,12 +5781,12 @@ class App:
             self.snd.play("back")
 
     def draw_guessapi(self):
-        self.draw_apiscreen("Word guesses",
-                            "Guesses come from this provider, with its own key and model:")
+        self.draw_apiscreen(tr("Word guesses"), tr(
+            "Guesses come from this provider, with its own key and model:"))
 
     def draw_capi(self):
-        self.draw_apiscreen("Coding API",
-                            "Coding runs on this provider, with its own key and model:")
+        self.draw_apiscreen(tr("Coding API"), tr(
+            "Coding runs on this provider, with its own key and model:"))
 
     def draw_apiscreen(self, title, note):
         self.chrome(title)
@@ -5633,45 +5825,48 @@ class App:
         if editing:
             return self.gapi_buf, C_TEXT
         if name == kind + "_provider":
-            return PROVIDER_NAMES[prov], C_ACCENT
+            return tr(PROVIDER_NAMES[prov]), C_ACCENT
         value = self.settings[name]
         if value:
             return value, C_TEXT
         if name == prov + "_url":
-            return "(not set)", C_GOLD                 # a custom server needs its URL
+            return tr("(not set)"), C_GOLD                 # a custom server needs its URL
         if name == prov + "_key":
-            return "(not set)", C_GOLD if prov == "openai" else C_DIM
+            return tr("(not set)"), C_GOLD if prov == "openai" else C_DIM
         if prov == "claude":
-            return "(empty: " + (GUESS_MODEL if kind == "guess" else MODEL) + ")", C_DIM
+            return tr("(empty: {model})", model=GUESS_MODEL if kind == "guess"
+                      else MODEL), C_DIM
         if prov == "openai":
-            return "(not set)", C_GOLD
+            return tr("(not set)"), C_GOLD
         if self.settings[prov + "_url"]:
-            return "(pick from the server)", C_DIM
-        return "(not set)", C_DIM
+            return tr("(pick from the server)"), C_DIM
+        return tr("(not set)"), C_DIM
 
     def draw_gmodes(self):
         kind = self.api_kind
         prov = self.settings[kind + "_provider"]
-        title = "Word guesses / models" if kind == "guess" else "Coding API / models"
-        self.chrome(title)
+        title = tr("Word guesses" if kind == "guess" else "Coding API")
+        self.chrome(title + " / " + tr("models"))
         s = self.screen
         rect = pygame.Rect(110, TOP_H + 12, W - 220, H - FOOT_H - TOP_H - 32)
         pygame.draw.rect(s, C_PANEL, rect, border_radius=14)
         pygame.draw.rect(s, C_LINE, rect, 1, border_radius=14)
         models = self.gmodels
         if models is None and not self.gmodels_err:
-            self.text("Loading models from " + self.provider_hint(prov), 14, C_TEXT2,
+            self.text(tr("Loading models from {name}", name=self.provider_hint(prov)),
+                      14, C_TEXT2,
                       rect.center, "center")
         elif self.gmodels_err or not models:
-            reason = self.gmodels_err or "The server lists no models."
+            reason = self.gmodels_err or tr("The server lists no models.")
             self.text(ellipsize(self.font(13), reason, rect.w - 32), 13, C_GOLD,
                       (rect.x + 16, rect.y + 16))
-            self.text("A: type the model name by hand", 13, C_DIM2,
+            self.text(tr("A: type the model name by hand"), 13, C_DIM2,
                       (rect.x + 16, rect.y + 42))
         else:
             hint = self.provider_hint(prov)
             if is_openrouter(hint):
-                hint = f"OpenRouter: the {TOP_MODELS} most used, then the rest by name"
+                hint = tr("OpenRouter: the {n} most used, then the rest by name",
+                          n=TOP_MODELS)
             self.text(ellipsize(self.font(12), hint, rect.w - 32),
                       12, C_DIM, (rect.x + 16, rect.y + 10))
             start = clamp(self.gmodel_sel - 3, 0, max(0, len(models) - 8))
@@ -5698,32 +5893,28 @@ class App:
             self.running = False
 
     def draw_setup(self):
-        self.chrome("Setup")
+        self.chrome(tr("Setup"))
         x = 28
-        self.text("No API configured yet", 22, C_TEXT, (x, 60), bold=True)
-        lines = [
-            "Pocket Coder needs a provider to code with: Claude,",
-            "OpenAI, or a server of your own (Custom 1-5). A opens the",
-            "Coding API screen to pick one and set its key and model.",
-        ]
-        for n, line in enumerate(lines):
+        self.text(tr("No API configured yet"), 22, C_TEXT, (x, 60), bold=True)
+        lines = tr("Pocket Coder needs a provider to code with: Claude,\n"
+                   "OpenAI, or a server of your own (Custom 1-5). A opens the\n"
+                   "Coding API screen to pick one and set its key and model.")
+        for n, line in enumerate(lines.split("\n")):
             self.text(line, 14, C_TEXT2, (x, 100 + n * 21))
         box = pygame.Rect(x - 6, 172, W - 2 * x + 12, 88)
         pygame.draw.rect(self.screen, C_PANEL, box, border_radius=10)
-        cmds = ["With Claude, type its key into the Coding API",
-                "screen's key field (A opens it from here). The",
-                "key is kept in settings.json, in plain text."]
-        for n, line in enumerate(cmds):
+        cmds = tr("With Claude, type its key into the Coding API\n"
+                  "screen's key field (A opens it from here). The\n"
+                  "key is kept in settings.json, in plain text.")
+        for n, line in enumerate(cmds.split("\n")):
             self.text(ellipsize(self.font(14), line, box.w - 24), 14,
                       C_TEXT2, (box.x + 12, box.y + 10 + n * 21))
-        more = [
-            "A server of your own needs no key.",
-            "",
-            "With Claude, usage is billed to that key: the top bar shows",
-            "what this chat has cost so far. A server that reports what",
-            "requests cost is tracked too; the others show $0.00.",
-        ]
-        for n, line in enumerate(more):
+        more = tr("A server of your own needs no key.\n"
+                  "\n"
+                  "With Claude, usage is billed to that key: the top bar shows\n"
+                  "what this chat has cost so far. A server that reports what\n"
+                  "requests cost is tracked too; the others show $0.00.")
+        for n, line in enumerate(more.split("\n")):
             self.text(line, 14, C_DIM, (x, 266 + n * 21))
         self.footer([("A", "check again"), ("SELECT", "quit")])
 

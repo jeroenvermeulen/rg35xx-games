@@ -3,12 +3,14 @@
 The app is a .pygame file, so it is loaded by path instead of imported. The
 agent loop runs against a local fake of the Messages API that streams
 server-sent events, so no API key or network is needed."""
+import ast
 import contextlib
 import http.server
 import importlib.util
 import io
 import json
 import os
+import re
 import sys
 import tempfile
 import threading
@@ -2227,11 +2229,79 @@ class DutchTests(unittest.TestCase):
 
     def tearDown(self):
         self.d.cleanup()
+        pc.use_language("en")                  # the screens' language is app-wide
 
     def app(self):
         return pc.App(pygame.Surface((pc.W, pc.H)), headless=True, workspace=str(self.d.ws),
                       read_root=str(self.d.base), config_dir=str(self.d.cfg),
                       api_url="http://127.0.0.1:9/v1/messages")
+
+    def test_every_screen_text_has_a_translation(self):
+        """The texts given to tr(), the button hints and the status line, read
+        from the source: each has a Dutch version with the same {names}."""
+        tree = ast.parse(Path(APP).read_text(encoding="utf-8"))
+        texts = set(pc.EFFORTS) | set(pc.PROVIDER_NAMES.values()) | set(pc.MONTHS)
+
+        def strings(node):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                return {node.value}
+            if isinstance(node, ast.IfExp):
+                return strings(node.body) | strings(node.orelse)
+            return set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                name = getattr(node.func, "id", getattr(node.func, "attr", ""))
+                if name == "tr" and node.args:
+                    texts |= strings(node.args[0])
+                elif name in ("footer", "hints"):
+                    for t in ast.walk(node):
+                        if isinstance(t, ast.Tuple) and len(t.elts) == 2:
+                            texts |= strings(t.elts[1])
+            elif isinstance(node, ast.Assign) and getattr(
+                    node.targets[0], "attr", "") == "status":
+                texts |= strings(node.value) - {""}
+        self.assertGreater(len(texts), 100)
+        self.assertEqual(sorted(texts - set(pc.UI_NL)), [])
+        for en, nl in pc.UI_NL.items():
+            names = [sorted(set(re.findall(r"\{(\w+)\}", t))) for t in (en, nl)]
+            self.assertEqual(*names, en)
+
+    def test_the_menus_are_dutch_and_switch_back(self):
+        app = self.dutch_app()
+        self.assertIn("Instellingen", [label for _, label, _ in app.menu_items()])
+        self.assertIn("Alle wijzigingen toestaan: uit",
+                      [label for _, label, _ in app.settings_items()])
+        app.set_language("en")
+        self.assertIn("Settings", [label for _, label, _ in app.menu_items()])
+
+    def test_the_approval_card_is_dutch_but_the_model_gets_english(self):
+        app = self.dutch_app()
+        (self.d.ws / "g").mkdir()
+        (self.d.ws / "g" / "g.pygame").write_text("a = 1\n")
+        asked = []
+
+        def ask(kind, title, lines):
+            asked.append((title, lines[0]))
+            return "yes"
+        tools = app.agent.tools
+        tools.ask = ask
+        path = str(self.d.ws / "g" / "g.pygame")
+        out = tools.run({"name": "str_replace_based_edit_tool", "input": {
+            "command": "str_replace", "path": path, "old_str": "a = 1", "new_str": "a = 2"}})
+        self.assertEqual(asked, [("Wijzigen: g/g.pygame?", "regel 1")])
+        self.assertTrue(out[0].startswith("Edited "), out[0])
+        tools.run({"name": "bash", "input": {"command": "touch x"}})
+        self.assertEqual(asked[-1], ("Deze opdracht uitvoeren?", "touch x"))
+
+    def test_every_dutch_screen_draws(self):
+        app = self.dutch_app()
+        app.setup_demo("chat")
+        app.past = [{"path": "x", "title": "Maak een spel", "when": 0, "count": 1}]
+        app.past_sel = 0
+        for state in ("chat", "compose", "menu", "settings", "past", "guessapi", "capi",
+                      "gproviders", "gmodes", "setup", "error"):
+            app.state = state
+            app.draw()
 
     def dutch_app(self):
         app = self.app()
@@ -2250,7 +2320,7 @@ class DutchTests(unittest.TestCase):
         app.set_sel = [k for k, *_ in app.settings_items()].index("language")
         app.input.pressed = {"a"}
         app.handle_settings()
-        self.assertEqual(app.settings_items()[app.set_sel][1], "Language: Nederlands")
+        self.assertEqual(app.settings_items()[app.set_sel][1], "Taal: Nederlands")
         self.assertEqual(app.draft, "maak de ba")            # the draft stays
         self.assertIs(app.field.words, app.words)
         self.assertIn("Dutch", app.agent.system)
