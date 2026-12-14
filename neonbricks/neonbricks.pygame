@@ -552,7 +552,7 @@ class Brick:
 
 
 class Ball:
-    __slots__ = ("x", "y", "vx", "vy", "speed", "stuck", "caught", "stuck_off", "stuck_t", "trail")
+    __slots__ = ("x", "y", "vx", "vy", "speed", "stuck", "caught", "stuck_off", "stuck_t", "trail", "curve")
 
     def __init__(self, x, y, speed):
         self.x, self.y = x, y
@@ -563,6 +563,7 @@ class Ball:
         self.stuck_off = 0.0
         self.stuck_t = 0.0
         self.trail = []
+        self.curve = 0.0  # spin: turn rate in rad/s, set by a moving paddle
 
     def set_angle(self, a, speed=None):
         s = speed or math.hypot(self.vx, self.vy) or self.speed
@@ -731,7 +732,7 @@ class Game:
                     self.grid[r][c] = b
                     if b.kind != "steel":
                         self.breakable += 1
-        self.base_speed = min(270 + 15 * (n - 1), 480)
+        self.base_speed = min(210 + 25 * (n - 1), 480)
         self.max_speed = self.base_speed * 1.4
         self.layer_dirty = True
         self.banner_t = 2.0
@@ -948,6 +949,14 @@ class Game:
         spd = b.speed * self.slow_factor()
         mag = math.hypot(b.vx, b.vy) or 1.0
         b.vx, b.vy = b.vx / mag * spd, b.vy / mag * spd
+        if b.curve:
+            # curve ball: rotate the velocity a bit each frame, spin fades out
+            a = b.curve * dt
+            ca, sa = math.cos(a), math.sin(a)
+            b.vx, b.vy = b.vx * ca - b.vy * sa, b.vx * sa + b.vy * ca
+            b.curve *= math.exp(-dt * 1.3)
+            if abs(b.curve) < 0.05:
+                b.curve = 0.0
         b.trail.append((b.x, b.y))
         if len(b.trail) > 6:
             b.trail.pop(0)
@@ -995,6 +1004,9 @@ class Game:
             b.speed = min(b.speed + 4, self.max_speed)
             b.set_angle(math.radians(rel * 60))
             b.y = PADDLE_Y - r
+            # moving paddle puts spin on the ball (bends against paddle motion)
+            spin = -clamp(self.pvel / PADDLE_SPEED, -1.6, 1.6)
+            b.curve = spin * 1.1 if abs(spin) > 0.2 else 0.0
             self.combo = 0
             self.auto_off = random.uniform(-half * 0.7, half * 0.7)
             self.snd.play("paddle")
@@ -1363,7 +1375,8 @@ class Game:
         for b in self.balls:
             for i, (tx, ty) in enumerate(b.trail):
                 rr = 1 + i * BALL_R // len(b.trail)
-                pygame.draw.circle(f, scale(C_BALL, 0.15 + i * 0.08), (int(tx), int(ty)), rr)
+                tc = mix(C_BALL, (255, 80, 220), min(1.0, abs(b.curve))) if b.curve else C_BALL
+                pygame.draw.circle(f, scale(tc, 0.15 + i * 0.08), (int(tx), int(ty)), rr)
             f.blit(gs, (int(b.x) - go, int(b.y) - go), special_flags=add)
             pygame.draw.circle(f, C_BALL, (int(b.x), int(b.y)), BALL_R)
             pygame.draw.circle(f, (255, 255, 255), (int(b.x) - 1, int(b.y) - 1), 2)
