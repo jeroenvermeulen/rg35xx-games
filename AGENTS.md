@@ -100,6 +100,35 @@ window or starting audio. When you add or change a command line option, add
 it to the app's docstring too, so `--help` stays complete. New apps follow
 the same pattern from the start.
 
+## Every app quits on Menu+Start
+
+Every app must let the user force-quit it with Menu+Start (Select+Start works
+too), in either press order, from any screen. The check runs before the app's
+own handling of Menu and Start, so the combo wins over, say, Pocket Coder's
+menu or Teletekst's help. New apps follow this from the start, and document
+the combo in their help or hints ("Select/Menu+Start quit").
+
+Buttons on this device: Select=9, Start=10, Menu=11. Two patterns, depending
+on how the app reads input:
+
+- An `Input` class that polls events (Neon Bricks, ROM Shelf, Pocket Coder,
+  PocketTracker, Amber): a `quit_combo()` checked in the main loop right
+  after `input.poll()`:
+
+  ```python
+  def quit_combo(self):
+      return ((self.down("select", "menu") and self.hit("start"))
+              or (self.down("start") and self.hit("select", "menu")))
+  ```
+
+- An app that handles `JOYBUTTONDOWN` events directly (Snake, Teletekst):
+  a `held` set, checked on every button down:
+
+  ```python
+  if "START" in self.held and ({"SELECT", "MENU"} & self.held):
+      self.running = False
+  ```
+
 ## Reaching the device
 
 The RG35XX-2024 runs Knulli. Use adb when it's plugged in over USB. SSH needs a
