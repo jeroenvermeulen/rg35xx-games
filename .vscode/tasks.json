@@ -2,6 +2,18 @@
     "version": "2.0.0",
     "tasks": [
         {
+            "label": "Amber: windowed",
+            "type": "shell",
+            "command": ".venv/bin/python amber/amber.pygame --windowed",
+            "problemMatcher": []
+        },
+        {
+            "label": "Maple Hop: windowed",
+            "type": "shell",
+            "command": ".venv/bin/python maplehop/maplehop.pygame --windowed",
+            "problemMatcher": []
+        },        
+        {
             "label": "Neon Bricks: windowed",
             "type": "shell",
             "command": ".venv/bin/python neonbricks/neonbricks.pygame --windowed",
@@ -35,12 +47,6 @@
             "label": "Pocket Tracker: windowed",
             "type": "shell",
             "command": ".venv/bin/python pockettracker/pockettracker.pygame --windowed",
-            "problemMatcher": []
-        },
-        {
-            "label": "Amber: windowed",
-            "type": "shell",
-            "command": ".venv/bin/python amber/amber.pygame --windowed",
             "problemMatcher": []
         },
         {
