@@ -483,3 +483,20 @@ How it works:
 - **Undo.** On the device, copy the `.before-images-*` backup over `gamelist.xml` (with EmulationStation stopped: `/etc/init.d/S31emulationstation stop`, then `start`).
 
 Notes on this device (Knulli, Batocera 42, RG35XX): over USB, `adb devices` shows it as serial `0123456789`, model `Nexus_4`. Those are Knulli's placeholder USB values. `adb exec-out` doesn't work, so read binary files with `adb shell base64 FILE`. Anything started from `adb shell` is killed when the session closes, so EmulationStation is restarted with `setsid -f sh -c '/etc/init.d/S31emulationstation start' </dev/null >/dev/null 2>&1; sleep 2`. If the screen stays black after a run, run that command. Knulli's built-in scraper (TheGamesDB / ArcadeDB) found almost nothing for these ROM sets, which is why this script exists.
+
+## Making a handheld feel new
+
+Before giving a handheld away, [tools/fresh_start.sh](tools/fresh_start.sh) clears what the last owner left behind and keeps the games and apps. It removes play counts, last played, play time and favorites from the menus, game saves, screenshots, the apps' high scores and settings, Pocket Tracker's downloads, ROM Shelf's last search, Pocket Coder's chats and learned words, RetroArch's history, and logs. [tools/fresh_start_device.py](tools/fresh_start_device.py) does the work on the device, and its `--help` gives the full list.
+
+```sh
+export KNULLI_HOST=root@192.168.1.225 SSHPASS="$(cat ~/.config/knulli/sshpass-225)"
+./tools/fresh_start.sh                         # list what would go, changes nothing
+./tools/fresh_start.sh --apply                 # back up, then clear
+./tools/fresh_start.sh --apply --adb           # over USB instead
+```
+
+- **Backup.** `--apply` first copies everything it will change to `~/knulli-backups/<host>-<time>.tar.gz` on the computer. To undo, unpack it on the device from `/` with EmulationStation stopped.
+- **Options.** `--keep-saves`, `--keep-favorites`, and `--forget-api-key` (also delete Pocket Coder's `settings.json`, which holds the API keys; without it, the keys stay and are never copied into the backup).
+- **Only reported.** Wi-Fi networks, the hostname and RetroAchievements or scraper logins are listed (passwords as "(set)") but not changed. Change them in the device's own menus. Forget Wi-Fi last, because it ends the SSH connection.
+- **Pygame apps.** In each app's folder it removes files named like `save.json`, `settings.json`, `hiscore.txt`, `record` or `highscores.json`, plus `downloads/`. Check the dry-run list for a new game that keeps something else under one of those names. Pocket Coder's API keys (`settings.json`) and its `fallback/` copy of itself stay.
+- **Half-removed apps.** A folder in `roms/pygame` or `roms/tools` with no `.pygame`, `.py` or `.sh` file in it is deleted. So are the menu entries of apps whose file is gone, along with menu images that only they used.
