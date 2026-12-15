@@ -32,6 +32,7 @@ Options:
                       is never listed
   --keep-saves        keep /userdata/saves
   --keep-favorites    keep the favorites in the menus
+  --keep-chats        keep Pocket Coder's chats (chat.json and chats/)
   --forget-api-key    also delete Pocket Coder's settings.json (API keys)
   --root DIR          treat DIR as /userdata (for testing)
   -h, --help          show this text
@@ -191,12 +192,13 @@ def plan_pygame_apps(plan):
         plan.rm(path)
 
 
-def plan_pocketcoder(plan, forget_api_key):
+def plan_pocketcoder(plan, forget_api_key, keep_chats=False):
     conf = plan.p("system", ".pocketcoder")
     if not os.path.isdir(conf):
         return
     for name in sorted(os.listdir(conf)):
-        if name == "fallback" or (name == "settings.json" and not forget_api_key):
+        if name == "fallback" or (name == "settings.json" and not forget_api_key) \
+                or (keep_chats and name in ("chat.json", "chats")):
             continue                 # fallback/: its last good copy of itself
         plan.rm(os.path.join(conf, name))
     if not forget_api_key and os.path.exists(os.path.join(conf, "settings.json")):
@@ -222,7 +224,8 @@ def report_accounts(plan):
             pass
 
 
-def make_plan(root, keep_saves=False, keep_favorites=False, forget_api_key=False):
+def make_plan(root, keep_saves=False, keep_favorites=False, forget_api_key=False,
+              keep_chats=False):
     plan = Plan(root)
     plan_half_removed(plan)
     plan_menus(plan, keep_favorites)
@@ -236,7 +239,7 @@ def make_plan(root, keep_saves=False, keep_favorites=False, forget_api_key=False
         plan.rm(plan.p("system", name))
     plan_retroarch(plan)
     plan_pygame_apps(plan)
-    plan_pocketcoder(plan, forget_api_key)
+    plan_pocketcoder(plan, forget_api_key, keep_chats)
     report_accounts(plan)
     return plan
 
@@ -263,12 +266,14 @@ def main(argv=None):
     ap.add_argument("--keep-saves", action="store_true")
     ap.add_argument("--keep-favorites", action="store_true")
     ap.add_argument("--forget-api-key", action="store_true")
+    ap.add_argument("--keep-chats", action="store_true")
     ap.add_argument("--root", default="/userdata")
     args = ap.parse_args(argv)
     if args.help:
         print(__doc__.strip())
         return 0
-    plan = make_plan(args.root, args.keep_saves, args.keep_favorites, args.forget_api_key)
+    plan = make_plan(args.root, args.keep_saves, args.keep_favorites, args.forget_api_key,
+                     args.keep_chats)
 
     rel = lambda path: os.path.relpath(path, args.root)
     for path, _text, what in plan.edits:

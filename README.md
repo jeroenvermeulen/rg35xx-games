@@ -501,7 +501,7 @@ export KNULLI_HOST=root@192.168.1.225 SSHPASS="$(cat ~/.config/knulli/sshpass-22
 ```
 
 - **Backup.** `--apply` first copies everything it will change to `~/knulli-backups/<host>-<time>.tar.gz` on the computer. To undo, unpack it on the device from `/` with EmulationStation stopped.
-- **Options.** `--keep-saves`, `--keep-favorites`, and `--forget-api-key` (also delete Pocket Coder's `settings.json`, which holds the API keys; without it, the keys stay and are never copied into the backup).
+- **Options.** `--keep-saves`, `--keep-favorites`, `--keep-chats` (keep Pocket Coder's chats, for example as a demo of how a game was made), and `--forget-api-key` (also delete Pocket Coder's `settings.json`, which holds the API keys; without it, the keys stay and are never copied into the backup).
 - **Only reported.** Wi-Fi networks, the hostname and RetroAchievements or scraper logins are listed (passwords as "(set)") but not changed. Change them in the device's own menus. Forget Wi-Fi last, because it ends the SSH connection.
 - **Pygame apps.** In each app's folder it removes files named like `save.json`, `settings.json`, `hiscore.txt`, `record` or `highscores.json`, plus `downloads/`. Check the dry-run list for a new game that keeps something else under one of those names. Pocket Coder's API keys (`settings.json`) and its `fallback/` copy of itself stay.
 - **Half-removed apps.** A folder in `roms/pygame` or `roms/tools` with no `.pygame`, `.py` or `.sh` file in it is deleted. So are the menu entries of apps whose file is gone, along with menu images that only they used.

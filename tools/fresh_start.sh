@@ -10,7 +10,8 @@
 #   KNULLI_HOST=root@192.168.1.225 SSHPASS="$(cat ~/.config/knulli/sshpass-225)" \
 #       ./tools/fresh_start.sh --apply
 #
-# Other options are passed on: --keep-saves, --keep-favorites, --forget-api-key.
+# Other options are passed on: --keep-saves, --keep-favorites, --keep-chats,
+# --forget-api-key.
 # With --apply, everything that changes is first saved to
 # ~/knulli-backups/<host>-<time>.tar.gz on this computer (never Pocket Coder's
 # settings.json with the API keys), and EmulationStation is stopped while the
@@ -26,8 +27,8 @@ for arg in "$@"; do
   case "$arg" in
     --adb) USE_ADB=1 ;;
     --apply) APPLY=1 ;;
-    --keep-saves|--keep-favorites|--forget-api-key) PASS+=("$arg") ;;
-    -h|--help) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --keep-saves|--keep-favorites|--keep-chats|--forget-api-key) PASS+=("$arg") ;;
+    -h|--help) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown option: $arg"; exit 1 ;;
   esac
 done
