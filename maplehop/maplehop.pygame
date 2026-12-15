@@ -1,3 +1,25 @@
+"""
+Maple Hop - help a red panda cross an autumn forest.
+
+Dodge the cars, ride the logs across the rivers, and wait when the red lights
+flash and the train horn sounds. Every row is a point; the best run is kept in
+the file "record" next to the game. Made with Pocket Coder on the handheld.
+
+Controls:
+  D-pad           hop (in menus: up/down to move)
+  A               pick
+  B               back / quit from the menu
+  Start           pause, resume
+  Y               music on/off (while paused)
+  Select+Start    quit, from any screen (Menu+Start too, either order)
+
+Command line options:
+  -h, --help      show this text and exit
+"""
+import sys
+if __name__ == "__main__" and any(a in ("-h", "--help") for a in sys.argv[1:]):
+    print(__doc__.strip())
+    sys.exit(0)
 import pygame as p, random as R, math, os, array
 from functools import lru_cache
 os.chdir(os.path.dirname(os.path.abspath(__file__)))
@@ -280,7 +302,7 @@ while running:
                 choice=(choice-dy)%len(options());sound('hop')
         if e.type==p.JOYBUTTONDOWN:
             b=e.button;buttons.add(b)
-            if {9,10}<=buttons:running=False;break
+            if 10 in buttons and buttons&{9,11}:running=False;break   # Select/Menu+Start quit
             if mode=='play':
                 if b==10:mode='pause';choice=0;held=queue=None
                 continue

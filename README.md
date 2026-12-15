@@ -419,11 +419,16 @@ There's no deploy script yet. On the device it lives in `/userdata/roms/pygame/a
 
 ## Maple Hop
 
-A road-and-river crossing game that Pocket Coder wrote on game-joppe (it started out as "crossyroad"). A red panda hops through an autumn forest: dodge the cars, ride the logs across the rivers, and wait when the red lights flash and the train horn sounds. D-pad hops, up and down move through the menus, A picks, Start pauses, Select+Start quits. The menu text is in Dutch.
+A road-and-river crossing game that Pocket Coder wrote on game-joppe (it started out as "crossyroad"). A red panda hops through an autumn forest: dodge the cars, ride the logs across the rivers, and wait when the red lights flash and the train horn sounds. D-pad hops, up and down move through the menus, A picks, B goes back, Start pauses, Y turns the music on or off while paused, and Select+Start or Menu+Start quits. The menu entry's description is in Dutch; the game itself is in English. `--help` lists the controls.
 
 The sound effects are synthesized at startup. The music is `music.mp3` (Kevin MacLeod, CC BY 4.0, see `CREDITS.txt`), and the best score goes to a file named `record` next to the game, which isn't in the repo. `cover.png` was rendered on the device and is kept in the repo (`git add -f`), because the game has no screenshot mode; `tools/update_cover.sh maplehop` renders it again.
 
 There's no deploy script yet. On the device it lives in `/userdata/roms/pygame/maplehop/`, with an entry in the Pygame `gamelist.xml`.
+To install a new version, copy `maplehop.pygame` over the one on the device, after checking that the device copy hasn't changed (see `AGENTS.md`). To try it on a computer:
+
+```sh
+.venv/bin/python maplehop/maplehop.pygame
+```
 
 ## Teletekst
 
