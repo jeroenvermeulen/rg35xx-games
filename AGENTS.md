@@ -24,6 +24,7 @@ device copy. Deploying without checking first throws away the on-device edits.
    | `pockettracker/pockettracker.pygame` | `/userdata/roms/pygame/pockettracker/pockettracker.pygame` |
    | `retrotrivia/*` | `/userdata/roms/pygame/retrotrivia/*` (no deploy script yet) |
    | `amber/amber.pygame` | `/userdata/roms/pygame/amber/amber.pygame` (no deploy script yet) |
+| `maplehop/*` | `/userdata/roms/pygame/maplehop/*` (no deploy script yet) |
    | `teletekst/teletekst.pygame` | `/userdata/roms/pygame/teletekst/teletekst.pygame` |
 
    For a while ROM Shelf and Pocket Coder were installed under Tools, and
@@ -78,7 +79,8 @@ device copy. Deploying without checking first throws away the on-device edits.
    | `teletekst/` | `tests.test_teletekst` |
    | `tools/install_in_pygame.py` | `tests.test_install_in_pygame` |
 
-   A program with no test file (Neon Bricks, Retro Trivia, Amber) has no
+   A program with no test file (Neon Bricks, Neon Snake, Retro Trivia, Amber,
+   Maple Hop) has no
    tests to run.
 
 If the device can't be reached (it's often not on Wi-Fi, and may not be plugged

@@ -417,6 +417,14 @@ There's no deploy script yet. On the device it lives in `/userdata/roms/pygame/a
 .venv/bin/python amber/amber.pygame --screenshot cover.png --title   # the menu image
 ```
 
+## Maple Hop
+
+A road-and-river crossing game that Pocket Coder wrote on game-joppe (it started out as "crossyroad"). A red panda hops through an autumn forest: dodge the cars, ride the logs across the rivers, and wait when the red lights flash and the train horn sounds. D-pad hops, up and down move through the menus, A picks, Start pauses, Select+Start quits. The menu text is in Dutch.
+
+The sound effects are synthesized at startup. The music is `music.mp3` (Kevin MacLeod, CC BY 4.0, see `CREDITS.txt`), and the best score goes to a file named `record` next to the game, which isn't in the repo. `cover.png` was rendered on the device and is kept in the repo (`git add -f`), because the game has no screenshot mode; `tools/update_cover.sh maplehop` renders it again.
+
+There's no deploy script yet. On the device it lives in `/userdata/roms/pygame/maplehop/`, with an entry in the Pygame `gamelist.xml`.
+
 ## Teletekst
 
 A viewer for NOS Teletekst that Pocket Coder wrote on the handheld. It loads pages live from `teletekst-data.nos.nl` over Wi-Fi and draws them in the teletext colours and block graphics, 40x25 cells on the 640x480 screen. A page stays cached for a minute and the page on screen reloads itself every minute.
