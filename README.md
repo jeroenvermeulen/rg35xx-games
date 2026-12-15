@@ -424,11 +424,13 @@ A road-and-river crossing game that Pocket Coder wrote on game-joppe (it started
 The sound effects are synthesized at startup. The music is `music.mp3` (Kevin MacLeod, CC BY 4.0, see `CREDITS.txt`), and the best score goes to a file named `record` next to the game, which isn't in the repo. `cover.png` was rendered on the device and is kept in the repo (`git add -f`), because the game has no screenshot mode; `tools/update_cover.sh maplehop` renders it again.
 
 There's no deploy script yet. On the device it lives in `/userdata/roms/pygame/maplehop/`, with an entry in the Pygame `gamelist.xml`.
-To install a new version, copy `maplehop.pygame` over the one on the device, after checking that the device copy hasn't changed (see `AGENTS.md`). To try it on a computer:
+To install a new version, copy `maplehop.pygame` over the one on the device, after checking that the device copy hasn't changed (see `AGENTS.md`). To try it on a computer, in a window, with the keyboard (arrow keys hop, Space picks, Enter or Esc pauses, M turns the music on or off while paused, Backspace+Enter quits):
 
 ```sh
-.venv/bin/python maplehop/maplehop.pygame
+.venv/bin/python maplehop/maplehop.pygame --windowed
 ```
+
+The keyboard only counts when no controller is connected, because Knulli also sends every controller button as a key press. Off the handheld, the text uses DejaVu Sans, Verdana or Arial, whichever the computer has.
 
 ## Teletekst
 

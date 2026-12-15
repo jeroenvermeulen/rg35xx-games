@@ -5,16 +5,18 @@ Dodge the cars, ride the logs across the rivers, and wait when the red lights
 flash and the train horn sounds. Every row is a point; the best run is kept in
 the file "record" next to the game. Made with Pocket Coder on the handheld.
 
-Controls:
-  D-pad           hop (in menus: up/down to move)
-  A               pick
-  B               back / quit from the menu
-  Start           pause, resume
-  Y               music on/off (while paused)
-  Select+Start    quit, from any screen (Menu+Start too, either order)
+Controls          handheld          keyboard (when no controller is connected)
+  hop             D-pad             arrow keys (in menus: up/down to move)
+  pick            A                 Space / Z
+  back / quit     B                 X
+  pause, resume   Start             Enter / Esc
+  music on/off    Y (paused)        M (paused)
+  quit            Select+Start      Backspace+Enter, or close the window
+                  (Menu+Start too, either order, from any screen)
 
 Command line options:
   -h, --help      show this text and exit
+  --windowed      run in a window instead of fullscreen (for a computer)
 """
 import sys
 if __name__ == "__main__" and any(a in ("-h", "--help") for a in sys.argv[1:]):
@@ -25,7 +27,8 @@ from functools import lru_cache
 os.chdir(os.path.dirname(os.path.abspath(__file__)))
 p.mixer.pre_init(44100,-16,2,512)
 p.init()
-s=p.display.set_mode((640,480),p.FULLSCREEN)
+p.display.set_caption('Maple Hop')
+s=p.display.set_mode((640,480),0 if '--windowed' in sys.argv[1:] else p.FULLSCREEN)
 clock=p.time.Clock()
 p.joystick.init()
 pads=[p.joystick.Joystick(i) for i in range(p.joystick.get_count())]
@@ -52,7 +55,10 @@ def sound(n):
     if n in fx:fx[n].play()
 ink='#212442';cream='#fff6cf';gold='#ffce42'
 @lru_cache(None)
-def font(size):return p.font.Font('/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf',size)
+def font(size):
+    path='/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf'          # on the handheld
+    if os.path.exists(path):return p.font.Font(path,size)
+    return p.font.SysFont('dejavusans,verdana,arial',size,bold=True)
 def label(msg,y,size,col=cream,x=320):
     f=font(size);im=f.render(str(msg),True,col);rect=im.get_rect(center=(x,y))
     s.blit(f.render(str(msg),True,ink),rect.move(0,3));s.blit(im,rect)
@@ -287,21 +293,46 @@ def menu_card(y):
                 poly(s,ink,[(x,cy-7),(x+d*9,cy),(x,cy+7)])
     label('↑ ↓   Move       A   Select',181+y,16,'#c1ceed')
 
+# The keyboard stands in for a controller: keys become the same button numbers.
+KEYS={p.K_SPACE:3,p.K_z:3,p.K_x:4,p.K_m:5,p.K_BACKSPACE:9,p.K_RETURN:10,p.K_ESCAPE:10}
+ARROWS={p.K_UP:(0,1),p.K_DOWN:(0,-1),p.K_LEFT:(-1,0),p.K_RIGHT:(1,0)}
+arrows=[];hat=(0,0)
+def events():
+    """This frame's input as (kind, value): ('quit', None), ('hat', (dx, dy)),
+    ('down', button) or ('up', button). Keys count only when no controller is
+    connected, because Knulli also sends every pad button as a key press."""
+    global hat
+    out=[]
+    for e in p.event.get():
+        if e.type==p.QUIT:out.append(('quit',None))
+        elif e.type==p.JOYHATMOTION:out.append(('hat',e.value))
+        elif e.type==p.JOYBUTTONDOWN:out.append(('down',e.button))
+        elif e.type==p.JOYBUTTONUP:out.append(('up',e.button))
+        elif e.type in (p.KEYDOWN,p.KEYUP) and not pads:
+            down=e.type==p.KEYDOWN
+            if e.key in ARROWS:
+                if e.key in arrows:arrows.remove(e.key)
+                if down:arrows.append(e.key)
+                new=ARROWS[arrows[-1]] if arrows else (0,0)   # the last arrow held wins
+                if new!=hat:hat=new;out.append(('hat',new))
+            elif e.key in KEYS:out.append(('down' if down else 'up',KEYS[e.key]))
+    return out
+
 reset();mode='title';held=None;buttons=set();running=True;choice=0
 while running:
     dt=min(.05,clock.tick(60)/1000)
-    for e in p.event.get():
-        if e.type==p.QUIT:running=False
-        if e.type==p.JOYBUTTONUP:buttons.discard(e.button)
-        if e.type==p.JOYHATMOTION:
-            dx,dy=e.value
+    for kind,value in events():
+        if kind=='quit':running=False
+        if kind=='up':buttons.discard(value)
+        if kind=='hat':
+            dx,dy=value
             if mode=='play':
                 held=(0,dy) if dy else ((dx,0) if dx else None)
                 if held:queue=held
             elif dy and (mode!='dead' or deadtime>.45):
                 choice=(choice-dy)%len(options());sound('hop')
-        if e.type==p.JOYBUTTONDOWN:
-            b=e.button;buttons.add(b)
+        if kind=='down':
+            b=value;buttons.add(b)
             if 10 in buttons and buttons&{9,11}:running=False;break   # Select/Menu+Start quit
             if mode=='play':
                 if b==10:mode='pause';choice=0;held=queue=None
